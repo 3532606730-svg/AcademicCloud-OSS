@@ -1,0 +1,22 @@
+.ProseMirror .shared-word-mark {
+  cursor: pointer;
+  border-radius: 2px;
+  background-color: color-mix(in srgb, var(--review-color) 13%, transparent);
+  box-shadow: inset 0 -2px var(--review-color);
+}
+.ProseMirror .shared-word-mark:hover,
+.ProseMirror .shared-word-mark.is-active {
+  background-color: color-mix(in srgb, var(--review-color) 32%, transparent);
+  outline: 1px solid var(--review-color);
+}
+.shared-word-comment { --review-color: #dfaa31; }
+.shared-word-format { --review-color: #a37eda; }
+.shared-word-move { --review-color: #408bd4; }
+.shared-word-insert { --review-color: #15966c; }
+.ProseMirror .shared-word-delete {
+  --review-color: #d94652;
+  text-decoration: line-through;
+  text-decoration-color: var(--review-color);
+  box-shadow: none;
+}
+.shared-word-widget { user-select: none; white-space: pre-wrap; overflow-wrap: anywhere; }

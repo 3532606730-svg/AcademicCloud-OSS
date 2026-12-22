@@ -1,0 +1,11 @@
+.ms-figure { position:relative; margin:.75em 0; text-indent:0; break-inside:avoid; overflow-wrap:anywhere; }
+.ms-figure img { display:inline-block; max-width:100%; height:auto; vertical-align:middle; }
+.ms-figure figcaption { margin-top:.35em; font-size:.9em; line-height:1.45; white-space:pre-wrap; }
+.ms-figure .tt-btn { position:absolute; top:0; inset-inline-end:0; background:var(--wb-surface, white); }
+@media (hover:hover) {
+  .ms-figure:not(:hover,:focus-within) .tt-btn { opacity:0; }
+}
+.ms-figure-dialog form > label { display:grid; gap:2px; }
+.ms-figure-preview img { max-height:22vh; object-fit:contain; }
+.ms-figure-preview .ms-figure { margin:0; }
+.ProseMirror-selectednode .ms-figure { outline:2px solid var(--wb-accent, #24589a); outline-offset:3px; }

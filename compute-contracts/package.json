@@ -1,0 +1,68 @@
+{
+  "name": "@academiccloud/compute-contracts",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0 <25"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./dist/index.js"
+    },
+    "./text-index": {
+      "types": "./src/text-index.ts",
+      "default": "./dist/text-index.js"
+    },
+    "./han-fold": {
+      "types": "./src/han-fold.ts",
+      "default": "./dist/han-fold.js"
+    },
+    "./chronology": {
+      "types": "./src/chronology.ts",
+      "default": "./dist/chronology.js"
+    },
+    "./collation": {
+      "types": "./src/collation.ts",
+      "default": "./dist/collation.js"
+    },
+    "./local-research": {
+      "types": "./src/local-research.ts",
+      "default": "./dist/local-research.js"
+    },
+    "./manuscript-page-layout": {
+      "types": "./src/manuscript-page-layout.ts",
+      "default": "./dist/manuscript-page-layout.js"
+    },
+    "./manuscript-footnote-layout": {
+      "types": "./src/manuscript-footnote-layout.ts",
+      "default": "./dist/manuscript-footnote-layout.js"
+    },
+    "./manuscript-types": {
+      "types": "./src/manuscript-types.ts",
+      "default": "./dist/manuscript-types.js"
+    },
+    "./manuscript-export": {
+      "types": "./src/manuscript-export.ts",
+      "default": "./dist/manuscript-export.js"
+    }
+  },
+  "types": "./src/index.ts",
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "build": "tsc -p tsconfig.build.json"
+  },
+  "dependencies": {
+    "fast-xml-parser": "^5.12.1",
+    "image-size": "^2.3.0",
+    "jpeg-js": "0.4.4",
+    "pngjs": "7.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/pngjs": "6.0.5",
+    "tsx": "^4.23.12"
+  },
+  "license": "AGPL-3.0-only"
+}

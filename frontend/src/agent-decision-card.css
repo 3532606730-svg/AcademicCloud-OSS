@@ -1,0 +1,136 @@
+.agent-decision {
+  position: relative;
+  border: 1px solid var(--theme-border, var(--line, #d6d6d6));
+  border-inline-start: 3px solid var(--theme-accent, var(--accent, #2c5c9f));
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: var(--theme-subtle, #f8f9fb);
+  box-shadow: var(--theme-shadow-card, 0 1px 3px rgb(18 28 45 / 6%));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: border-color var(--dur-fast, 150ms) var(--ease-standard, ease),
+    background-color var(--dur-fast, 150ms) var(--ease-standard, ease),
+    box-shadow var(--dur-fast, 150ms) var(--ease-standard, ease);
+}
+.agent-decision:hover {
+  border-color: var(--theme-border-strong, #b8c2d0);
+  border-inline-start-color: var(--theme-accent, var(--accent, #2c5c9f));
+}
+.agent-decision h4 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.agent-decision p {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--theme-text-secondary, #4a5561);
+  line-height: 1.55;
+}
+/* Values are shown verbatim as data: a proposal body is never interpreted as markup or a link. */
+.agent-decision pre {
+  margin: 0;
+  max-height: 180px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--theme-border-soft, #e5e9f0);
+  background: var(--theme-sunken, #eef1f4);
+}
+.agent-decision dl {
+  display: grid;
+  grid-template-columns: fit-content(45%) minmax(0, 1fr);
+  gap: 6px 12px;
+  margin: 2px 0 0;
+  align-items: start;
+}
+.agent-decision-field { display: contents; }
+.agent-decision dt {
+  overflow-wrap: anywhere;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--theme-text-muted, #626e7c);
+  padding-top: 2px;
+}
+.agent-decision dd { margin: 0; overflow-wrap: anywhere; font-size: 12.5px; }
+.agent-decision p.agent-translation-warning {
+  padding: 7px 9px;
+  border-inline-start: 3px solid var(--theme-warning, #b7791f);
+  color: var(--theme-text, #252a31);
+}
+.agent-decision .agent-decision-preview .agent-decision-field:has(pre) { display: block; grid-column: 1 / -1; }
+.agent-decision .agent-decision-preview pre { margin-top: 4px; font: inherit; line-height: 1.65; }
+.agent-decision-technical summary { cursor: pointer; font-size: 12px; color: var(--theme-text-muted, #626e7c); }
+.agent-decision-technical pre { margin-top: 6px; }
+.agent-decision-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 6px;
+}
+.global-assistant .agent-decision-confirm,
+.agent-decision-confirm {
+  padding: 6px 14px;
+  border: 1px solid var(--theme-accent, #2c5c9f);
+  border-radius: 7px;
+  background: var(--theme-accent, #2c5c9f);
+  color: var(--theme-on-accent, #fff);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  box-shadow: 0 1px 2px rgb(15 23 42 / 14%);
+  cursor: pointer;
+}
+.global-assistant .agent-decision-confirm:hover:not(:disabled),
+.agent-decision-confirm:hover:not(:disabled) {
+  background: var(--theme-accent-hover, #234c86);
+  border-color: var(--theme-accent-hover, #234c86);
+  color: var(--theme-on-accent, #fff);
+}
+.global-assistant .agent-decision-reject,
+.agent-decision-reject {
+  padding: 6px 12px;
+  border: 1px solid var(--theme-border-strong, #cbd2dc);
+  border-radius: 7px;
+  background: var(--theme-surface, #fff);
+  color: var(--theme-text-secondary, #4a5561);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  cursor: pointer;
+}
+.global-assistant .agent-decision-reject:hover:not(:disabled),
+.agent-decision-reject:hover:not(:disabled) {
+  border-color: var(--theme-danger-border, #efc7c8);
+  background: var(--theme-danger-soft, #fcefef);
+  color: var(--theme-danger, #b3262c);
+}
+.agent-decision[data-state="approved"] {
+  border-color: var(--theme-success, #386347);
+  border-inline-start-color: var(--theme-success, #386347);
+  background: var(--theme-success-soft, #edf4ef);
+}
+.agent-decision[data-state="revoked"],
+.agent-decision[data-state="rejected"] {
+  border-color: var(--theme-danger-border, #efc7c8);
+  border-inline-start-color: var(--theme-danger, #b3262c);
+  opacity: 0.88;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .agent-decision {
+    animation: agent-decision-in var(--dur-normal, 220ms) var(--ease-decel, cubic-bezier(0.16, 1, 0.3, 1));
+  }
+}
+@keyframes agent-decision-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .agent-decision { animation: none; transition: none; }
+}

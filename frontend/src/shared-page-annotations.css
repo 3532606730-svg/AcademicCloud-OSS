@@ -1,0 +1,30 @@
+.shared-passage-comparison { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr)); gap:.5rem 1rem; min-width:0; }
+.shared-passage-comparison h4, .shared-passage-comparison > p, .shared-passage-comparison > small { grid-column:1 / -1; }
+.shared-passage-comparison h4, .shared-passage-comparison h5 { margin:.4rem 0; }
+.shared-passage-comparison p { white-space:pre-wrap; overflow-wrap:anywhere; }
+.shared-passage-comparison del { background:color-mix(in srgb, #b84536 15%, transparent); text-decoration:line-through; }
+.shared-passage-comparison ins { background:color-mix(in srgb, #427458 20%, transparent); text-decoration:underline; }
+.shared-page-annotations {
+  display: grid;
+  gap: .75rem;
+  justify-items: start;
+  min-width: 0;
+  padding-block: .75rem;
+  overflow-wrap: anywhere;
+}
+.shared-page-fields, .shared-page-compose {
+  display: flex;
+  gap: .75rem;
+  flex-wrap: wrap;
+  align-items: end;
+}
+.shared-page-annotations label { display: grid; gap: .25rem; }
+.shared-page-fields select { max-width: 100%; }
+.shared-page-fields input[type="number"] { width: 8rem; }
+.shared-page-annotations p, .shared-page-annotations ul { margin: 0; }
+.shared-page-annotations ul { display: grid; gap: .75rem; padding-inline-start: 1.25rem; }
+.shared-page-annotations li > p { margin-block: .25rem; white-space: pre-wrap; }
+.shared-page-annotations blockquote { margin: .3rem 0; border-inline-start: 2px solid var(--border, #cbd2dc); padding-inline-start: .65rem; }
+.shared-page-compose { width: min(100%, 42rem); }
+.shared-page-compose > label, .shared-page-compose > blockquote { flex-basis: 100%; }
+.shared-page-compose textarea { width: 100%; min-height: 4rem; }

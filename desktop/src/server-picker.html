@@ -1,0 +1,18 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; base-uri 'none'; form-action 'none'">
+<title>AcademicCloud · 连接数据库</title>
+<style>
+:root{color-scheme:light dark;font:14px "Segoe UI","Microsoft Yahei UI",sans-serif;color:light-dark(#302f2c,#e6e6e4);background:light-dark(#fafaf9,#202020)}
+body{margin:28px auto;max-width:390px;padding:0 28px}h1{font-size:21px;font-weight:600;margin:0 0 8px}
+p{color:light-dark(#696761,#bbb);font-size:13px;line-height:1.6;margin:6px 0 15px}
+[hidden]{display:none}label{display:block;margin:14px 0}input,button,select{font:inherit;color:inherit;border:1px solid #8885;padding:8px 11px;border-radius:7px;background:transparent}
+input,select{display:block;width:100%;box-sizing:border-box;margin-top:6px}option{background:Canvas;color:CanvasText}button{cursor:pointer}button:hover{background:#8882}button:disabled{opacity:.6}button[type=submit]{background:light-dark(#363633,#eee);color:light-dark(white,#222);margin-left:auto}footer{display:flex;gap:8px}output{display:block;margin:14px 0;min-height:22px;font-size:13px}fieldset{border:0;padding:0;margin:0}
+</style>
+<h1>连接数据库</h1><p>请使用机构或个人部署的 AcademicCloud 地址。各数据库的账号和研究资料独立保存。</p>
+<form><fieldset><label id="saved" hidden>已保存的数据库<select></select></label>
+<label>服务器地址<input id="origin" type="url" placeholder="https://…" required autocomplete="off"></label>
+<label>显示名称（可选）<input id="name" maxlength="80" autocomplete="off"></label>
+<output aria-live="polite"></output>
+<footer><button type="button" id="import">导入配置</button><button type="button" id="test">测试连接</button><button type="submit">连接</button></footer>
+</fieldset></form><p>测试仅检查服务是否可用，不发送账号信息。请确认地址可信后再登录。</p>
+<script src="./server-picker.js"></script></html>

@@ -1,0 +1,31 @@
+.resource-relations { min-width: 0; font-size: var(--ui-font-size, 13px); }
+.resource-relations p { margin: 6px 0; }
+.resource-relations-list, .resource-relations-candidates { list-style: none; padding: 0; margin: 4px 0; }
+.resource-relations-list > li { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 5px 0; border-bottom: 1px solid var(--border, #dde1e7); }
+.resource-relation-kind { flex: 0 0 auto; color: var(--text-secondary, #535c6b); font-size: 12px; }
+.resource-relation-open, .resource-relations-candidates button { flex: 1; min-width: 0; text-align: start; overflow-wrap: anywhere; }
+.resource-relations bdi:lang(mn-Mong) { display: inline-block; writing-mode: vertical-lr; text-orientation: mixed; height: 58px; max-width: 100%; overflow: hidden; font-family: "Mongolian Baiti", "Noto Sans Mongolian", serif; font-size: 17px; line-height: 1.45; letter-spacing: normal; }
+.resource-relations bdi:lang(bo) { font-family: "Microsoft Himalaya", "Noto Serif Tibetan", serif; font-size: 20px; line-height: 1.8; }
+.resource-relations bdi:lang(ar) { font-family: "Segoe UI", "Noto Naskh Arabic", sans-serif; }
+.resource-relations button { font: inherit; color: inherit; background: transparent; border: 1px solid var(--border, #cfd5de); border-radius: 3px; padding: 4px 6px; cursor: pointer; }
+.resource-relations button:hover:not(:disabled), .resource-relations button[aria-pressed=true] { background: #e6edf9; }
+.resource-relations button:disabled { opacity: .55; cursor: default; }
+.resource-relations-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0; }
+.resource-relations-actions label { display: flex; align-items: center; gap: 4px; }
+.resource-relations input[type=checkbox] { width: 14px; height: 14px; flex: 0 0 14px; }
+.resource-relations-form { display: grid; gap: 6px; border-top: 1px solid var(--border, #dde1e7); padding-top: 6px; }
+.resource-relations-form label { display: grid; gap: 4px; }
+.resource-relations-form input, .resource-relations-form select { width: 100%; min-width: 0; box-sizing: border-box; font: inherit; padding: 5px; }
+.resource-relations-candidates { max-height: 190px; overflow: auto; }
+.resource-relations-candidates button { width: 100%; }
+.resource-relations-guard { border: 1px solid #b67c22; padding: 6px; }
+@media (max-width: 700px) {
+  .resource-relations button, .resource-relations-form input, .resource-relations-form select, .resource-relations-actions label { min-height: 44px; }
+  .resource-relations button { min-width: 44px; }
+  .resource-relations-list > li { flex-wrap: wrap; }
+}
+.resource-provenance { display: grid; gap: 8px; padding-block-end: 12px; border-bottom: 1px solid var(--line); }
+.resource-provenance :is(h4, p) { margin: 0; }
+.resource-provenance__note { white-space: pre-wrap; overflow-wrap: anywhere; }
+.resource-provenance textarea { width: 100%; min-width: 0; min-height: 72px; box-sizing: border-box; resize: vertical; }
+.resource-provenance__via { display: block; color: var(--muted); }

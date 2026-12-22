@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "AcademicCloud Literature Clipper",
+  "version": "1.0.0",
+  "description": "Save a reference and selected excerpt as a local CSL-JSON file for your AcademicCloud research project.",
+  "permissions": ["activeTab", "scripting"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Save to AcademicCloud"
+  }
+}

@@ -1,0 +1,7 @@
+{"version":1,"label":"Crossref","baseUrl":"https://api.crossref.org",
+ "search":{"method":"GET","path":"/works","params":{"query.bibliographic":"{query}","rows":"{pageSize}","offset":"{offset}"},
+  "pageSize":20,"pagination":{"kind":"offset"},"maxPages":2,"auth":{"kind":"none"}},
+ "results":{"items":"/message/items","total":"/message/total-results",
+  "fields":{"id":"/DOI","title":"/title/0","creators":{"each":"/author","join":["/given","/family"]},
+   "date":"/issued/date-parts/0","container":"/container-title/0","doi":"/DOI","url":"/URL"}},
+ "licence":{"fulltext":"link","aiProcessing":"allowed","cache":"none"}}

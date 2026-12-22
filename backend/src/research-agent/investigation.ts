@@ -1,0 +1,140 @@
+import { ReadProgress } from "./read-progress.js";
+import { MAX_INVESTIGATION_QUESTIONS } from "./contracts.js";
+import type { CoreExecutionContext, ModelPart, ProviderEvent, ProviderStep, RunEnvelope, ToolDefinition } from "./contracts.js";
+import { providerDigest, ResearchProviderError, TOOL_CALL_RECEIPTS } from "./provider-model.js";
+import { researchStepOutputTokens } from "./run-executor.js";
+import { parseBoundedToolObject } from "./tool-input.js";
+import { advertisedResearchTools, ResearchReadPaused, SCOPED_TOOLS_INSTRUCTION_ID, type RegisteredResearchTool, type ResearchToolRegistry } from "./tool-registry.js";
+
+export const INVESTIGATE = "investigate_sources";
+const reads = new Set(["global_hybrid_search", "list_project_sources", "list_deep_research_runs", "read_indexed_pages",
+  "read_current_page", "read_current_selection", "search_indexed_passages"]);
+export function investigationReads(tools: readonly ToolDefinition[], envelope: RunEnvelope) {
+  const { navigation } = envelope.workspace;
+  return tools.filter(tool => {
+    if (tool.effect !== "read" || !reads.has(tool.name)) return false;
+    if (tool.name === "list_project_sources") return !!(navigation.projectId || navigation.collectionId || navigation.researchProjectId || envelope.scope.kind === "project");
+    if (tool.name === "list_deep_research_runs") return !!navigation.savedSearchId;
+    return true;
+  });
+}
+export const investigationPrefix = (callId: string) => `investigate-${providerDigest(callId).slice(0, 24)}-`;
+const schema = { type: "object", required: ["questions"], additionalProperties: false, properties: {
+  questions: { type: "array", minItems: 1, maxItems: MAX_INVESTIGATION_QUESTIONS, uniqueItems: true, items: { type: "string", minLength: 1, maxLength: 2000 } },
+} };
+type Calls = { callId: string; name: string; digest: string }[];
+type Tools = Pick<ResearchToolRegistry, "registry" | "execute" | "resolveToolResult">;
+type Inference = (step: ProviderStep, branch: number) => AsyncIterable<ProviderEvent>;
+type Assignment = { evidence: string[]; question: string; answer: string; calls: Calls; status: "reported" | "incomplete" };
+export type InvestigationResult = { reports: Assignment[]; mode?: "parallel"|"serial" };
+
+export function investigationTool(getTools: () => Tools, run: (context: CoreExecutionContext, questions: string[]) =>
+  Promise<{value: InvestigationResult; receiptIds: string[]}>): RegisteredResearchTool {
+  return {
+    definition: { name: INVESTIGATE, version: "investigate_v1", effect: "read", replay: "reauthorize_read",
+      description: "Delegate research to independent assistants in parallel. This is the only way to commission independent work. Send one self-contained question per assistant in a single call. Each has access to the same selected search and authorized originals.",
+      inputSchema: schema, outputSchema: { type: "object", required: ["reports"] },
+      requiredPermissions: ["workspace:read"], timeoutMs: 120000, maxOutputBytes: 262144 },
+    parse(input) {
+      const parsed = parseBoundedToolObject(input, schema) as {questions: string[]};
+      const questions = parsed.questions.map(q => q.trim());
+      if (questions.includes("") || new Set(questions).size !== questions.length) throw new ResearchProviderError("invalid_input");
+      return { questions };
+    },
+    async execute(context, input) {
+      const result = await run(context, (input as {questions: string[]}).questions);
+      return { ok: true, ...result, operationReceiptId: null };
+    },
+    async revalidate(context, _input, result) {
+      if (!result.ok) return;
+      const tools = getTools();
+      for (const report of (result.value as InvestigationResult).reports) for (const call of report.calls) {
+        if (!reads.has(call.name)) throw new ResearchProviderError("tool_not_allowed");
+        const saved = await tools.resolveToolResult(context, {callId: call.callId, name: call.name});
+        if (saved.redacted || providerDigest(saved.result) !== call.digest) throw new ResearchProviderError("source_changed");
+      }
+    },
+  };
+}
+
+/** Each question has a separate, read-only transcript. Deterministic step IDs replay the Core
+ * ledger after interruption. The enclosing tool owns the only checkpoint in the main dialogue. */
+export async function investigate(context: CoreExecutionContext, envelope: RunEnvelope, questions: string[], tools: Tools, infer: Inference, mode: "parallel" | "serial" = "parallel") {
+  const available = investigationReads(advertisedResearchTools(tools.registry, envelope, SCOPED_TOOLS_INSTRUCTION_ID), envelope);
+  if (!available.length || !questions.length || questions.length > MAX_INVESTIGATION_QUESTIONS) throw new ResearchProviderError("tool_not_allowed");
+  const checkBoundary = () => {
+    context.signal.throwIfAborted();
+    if (context.pauseRequested?.()) throw new ResearchReadPaused();
+  };
+  const group = investigationPrefix(context.toolCallId);
+  const read = async (question: string, index: number): Promise<Assignment> => {
+    const messages: ProviderStep["messages"] = [{ role: "user", parts: [{kind:"text", text: question}] }];
+    const calls: Calls = [];
+    const receipts = new Set<string>();
+    const progress = new ReadProgress(true);
+    for (let i = 1; i < envelope.budget.maxModelSteps; i++) {
+      checkBoundary();
+      const stepId = `${group}${index + 1}-${i}`;
+      const parts: ModelPart[] = [];
+      let answer = "", finish: string | undefined;
+      for await (const event of infer({envelope, messages, stepId, systemInstructionId: SCOPED_TOOLS_INSTRUCTION_ID,
+        tools: available, continuationId: null, maxOutputTokens: researchStepOutputTokens(envelope.budget)}, index + 1)) {
+        if (event.kind === "error") throw new ResearchProviderError(event.error.code);
+        if (event.kind === "tool_call" || event.kind === "reasoning") parts.push(event);
+        if (event.kind === "text_delta") answer += event.text;
+        if (event.kind === "finish") finish = event.reason;
+      }
+      if (!finish) throw new ResearchProviderError("outcome_unknown");
+      if (finish !== "tool_calls") {
+        const complete = receipts.size > 0 && finish === "stop" && !!answer.trim() && answer.length <= 12000;
+        return { question, calls, evidence: [...receipts], status: complete ? "reported" : "incomplete", answer: answer.slice(0,12000).toWellFormed() };
+      }
+      messages.push({ role:"assistant", parts });
+      for (const call of parts) {
+        if (call.kind !== "tool_call") continue;
+        checkBoundary();
+        if (!available.some(tool => tool.name === call.name)) throw new ResearchProviderError("tool_not_allowed");
+        const result = await tools.execute({...context, toolCallId:call.callId}, call.name, call.input);
+        if (!result.ok && ["lease_lost","cancelled","timeout","outcome_unknown","budget_exhausted"].includes(result.error.code))
+          throw new ResearchProviderError(result.error.code);
+        calls.push({callId:call.callId, name:call.name, digest:providerDigest(result)});
+        if (result.ok) for (const id of result.receiptIds) receipts.add(id);
+        progress.observe(call.name, call.input, result, true);
+        if (progress.stopped)
+          return {question, calls, evidence: [...receipts], status: "incomplete", answer: ""};
+        messages.push({role:"tool", parts:[{kind:"tool_result", name:call.name, callId:call.callId, result}]});
+      }
+    }
+    throw new ResearchProviderError("budget_exhausted");
+  };
+  const incomplete = (error: unknown) => error instanceof ResearchProviderError &&
+    ["provider_failure", "invalid_provider_output", "timeout", "outcome_unknown"].includes(error.code);
+  const results: PromiseSettledResult<Assignment>[] = [];
+  if (mode === "parallel") results.push(...await Promise.allSettled(questions.map(read)));
+  else for (const [index, question] of questions.entries()) {
+    checkBoundary();
+    try { results.push({status:"fulfilled", value:await read(question, index)}); }
+    catch (reason) {
+      if (!incomplete(reason)) throw reason;
+      results.push({status:"rejected",reason});
+    }
+  }
+  context.signal.throwIfAborted();
+  // Failure or cancellation takes precedence over a concurrent pause.
+  const fatal = results.find(r => r.status === "rejected" && !(r.reason instanceof ResearchReadPaused)
+    && !incomplete(r.reason));
+  if (fatal?.status === "rejected") throw fatal.reason;
+  const reports = results.map((result, index): Assignment => {
+    if (result.status === "fulfilled") return result.value;
+    if (incomplete(result.reason)) {
+      return {question: questions[index]!, evidence: [], calls: [], status: "incomplete", answer: ""};
+    }
+    throw result.reason;
+  });
+  const receipts = new Set<string>();
+  for (let i = 0; receipts.size < TOOL_CALL_RECEIPTS && reports.some(r => r.evidence.length > i); i++) {
+    for (const report of reports) if (report.evidence[i]) receipts.add(report.evidence[i]!);
+  }
+  // Each underlying read retains its own receipt and is revalidated even if there are too many to inline.
+  return {value: {reports,mode}, receiptIds: [...receipts].slice(0, TOOL_CALL_RECEIPTS)};
+}

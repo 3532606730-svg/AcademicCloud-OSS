@@ -1,0 +1,17 @@
+.collation-readings {
+  border-collapse: collapse;
+  table-layout: fixed;
+  width: 100%;
+  max-width: 48rem;
+  overflow-wrap: anywhere;
+}
+.collation-readings :is(th, td) {
+  text-align: start;
+  border-bottom: 1px solid var(--theme-border, #d5e0ed);
+  padding: .42rem .6rem;
+  vertical-align: top;
+}
+.collation-readings thead { background: var(--theme-subtle, #f6f8fa); }
+.collation-readings thead th:first-child { width: 44%; }
+.collation-readings tbody th { font-weight: 400; color: var(--theme-text-secondary, inherit); }
+.collation-readings tbody td { font-weight: 600; white-space: pre-wrap; }

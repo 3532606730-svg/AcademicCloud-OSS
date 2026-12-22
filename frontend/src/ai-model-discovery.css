@@ -1,0 +1,7 @@
+.ai-model-discovery { display: grid; gap: 12px; min-width: 0; border-top: 1px solid #ececec; margin-top: 24px; padding-top: 22px; overflow-wrap: anywhere; }
+.ai-model-discovery > p { color: #666b70; font-size: 13px; line-height: 1.65; }
+.ai-model-discovery [role="alert"] { color: #a03935; }
+.ai-model-discovery-list { max-height: 240px; overflow: auto; overscroll-behavior: contain; margin: 0; padding: 8px 16px; border: 1px solid #e5e5e3; border-radius: 10px; background: #fafaf9; list-style: none; }
+.ai-model-discovery-list li { padding-block: 9px; border-bottom: 1px solid #ececec; }
+.ai-model-discovery-list li:last-child { border-bottom: 0; }
+.ai-model-discovery-list code { color: #45494d; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }

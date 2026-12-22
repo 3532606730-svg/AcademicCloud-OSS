@@ -1,0 +1,938 @@
+import { catalogSnapshot, catalogSnapshotVersion, recordCatalogChange } from "./change-record.js";
+import { libraryAccess } from "../library/access.js";
+import type { CatalogFieldDiff, CatalogPreviewCategory, CatalogCollisionStatus, CatalogRenameStatus, CatalogPreviewItem, CatalogPreview, CatalogApplySelection, CatalogApplyResult } from "../contracts/catalogue.js";
+export type { CatalogPreviewCategory, CatalogCollisionStatus, CatalogRenameStatus, CatalogPreviewWarning, CatalogPreviewItem, CatalogPreview, CatalogApplySelection, CatalogApplyResult } from "../contracts/catalogue.js";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+
+import {
+  CATALOG_BATCH_SCHEMA_VERSION,
+  CATALOG_EXPORT_REQUEST_SCHEMA_VERSION,
+  CATALOG_FILENAME_POLICY_VERSION,
+  canonicalCatalogJson,
+  type CatalogBatchManifest,
+  type CatalogExportRequest,
+  type CatalogSourceIdentity,
+} from "@academiccloud/compute-contracts";
+
+import type { AuthenticatedAccount } from "../auth/auth-service.js";
+import {
+  changedBibliographicFields,
+  type BibliographicFieldName,
+  type BibliographicProfile,
+  type BibliographicProfileInput,
+  type BibliographicFieldAuthority,
+} from "../bibliography/bibliography.js";
+import type { StoredFile } from "../drive/file.js";
+import { isSelectedHoldings, MAX_SELECTED_HOLDINGS, sourceMatchesFile, type SelectedHolding } from "../drive/document-source.js";
+import { objectMatchesFile, readSuggestionBibliography, sourceMatches } from "../suggestions/suggestion-evidence.js";
+import { catalogSourceIdentity, sameCatalogSourceIdentity, sameStoredContent } from "../drive/source-identity.js";
+import type { Library, LibraryHolding } from "../library/library.js";
+import { MATERIAL_TYPES, type MaterialType, type CanonicalMetadata, type CanonicalMetadataInput } from "../metadata/metadata.js";
+import type { Persistence, RepositorySet } from "../persistence/contracts.js";
+import type { StorageAdapter, StorageObjectMetadata } from "../storage/storage-adapter.js";
+import { recordAuditEvent } from "../audit/audit-service.js";
+import {
+  CATALOG_PATCH_FIELDS, catalogFieldValue, patchBibliography,
+  CatalogContractError,
+  MAX_CATALOG_BATCH_RESOURCES,
+  MAX_CATALOG_RESULTS_BYTES,
+  parseCatalogResultsDocument,
+  type CatalogResultsDocument,
+  type ImportedCatalogResult,
+} from "./contracts.js";
+import { catalogBibliographyInput as bibliographyInput, catalogMetadataInput as metadataInput, compileCatalogBibliography, type CatalogMetadataDraft } from "./catalog-plan.js";
+import type { CatalogBatchHistoryPage, CatalogBatchHistoryRow, CatalogUndoResult } from "./history.js";
+import {
+  CATALOG_INTERNAL_SOURCE_EXCLUSIONS,
+  findCatalogInternalSourceExclusion,
+  type CatalogInternalSourceExclusion,
+} from "./internal-resource-exclusions.js";
+
+const PDF_MEDIA_TYPE = "application/pdf";
+const EXPORT_CAPABILITY_BYTES = 32;
+const EXPORT_CAPABILITY_MILLISECONDS = 24 * 60 * 60 * 1_000;
+const MAX_ACTIVE_EXPORT_CAPABILITIES = 8;
+const SOURCE_AUTHORIZATION_SECONDS = 15 * 60;
+export const CATALOG_PLAN_TTL_MILLISECONDS = 30 * 60 * 1_000;
+export const MAX_ACTIVE_CATALOG_PLANS = 4;
+export const MAX_CATALOG_PLAN_MEMORY_BYTES = 32 * 1024 * 1024;
+
+export type CatalogBatchErrorCode = "invalid_input" | "not_found" | "stale" | "conflict" | "storage_unavailable" | "plan_expired" | "plan_too_large";
+
+export class CatalogBatchError extends Error {
+  constructor(readonly code: CatalogBatchErrorCode, options?: ErrorOptions) {
+    super(code, options);
+    this.name = "CatalogBatchError";
+  }
+}
+
+interface ExportCapability {
+  batchId: string;
+  libraryId: string;
+  actorAccountId: string;
+  tokenDigest: string;
+  expiresAt: Date;
+  resources: ReadonlyMap<string, CatalogSourceIdentity>;
+}
+
+interface PlannedItem {
+  public: CatalogPreviewItem;
+  library: Library | null;
+  holding: LibraryHolding | null;
+  file: StoredFile | null;
+  currentMetadata: CanonicalMetadata | null;
+  currentBibliography: BibliographicProfile | null;
+  nextMetadata: CatalogMetadataDraft | null;
+  nextBibliography: BibliographicProfileInput | null;
+  snapshotVersion?: string;
+  suggestion?: { runId: string; sourceId: string; status: "ready" | "ambiguous" };
+}
+
+interface StoredCatalogPlan {
+  actorId: string;
+  libraryId: string;
+  expiresAt: Date;
+  memoryBytes: number;
+  items: ReadonlyMap<string, PlannedItem>;
+  completed: Map<string, { result: CatalogApplyResult; materialType: MaterialType | undefined }>;
+}
+
+function sha256(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function safeEqualDigest(expected: string, token: string): boolean {
+  const actual = sha256(token);
+  return expected.length === actual.length && timingSafeEqual(Buffer.from(expected), Buffer.from(actual));
+}
+
+function storageMatches(file: StoredFile, metadata: StorageObjectMetadata | null): boolean {
+  if (!metadata || file.sizeBytes === null || metadata.sizeBytes !== file.sizeBytes) return false;
+  if (metadata.mediaType && file.mediaType && metadata.mediaType.toLowerCase() !== file.mediaType.toLowerCase()) return false;
+  return metadata.checksum === null || file.checksum === null || metadata.checksumAlgorithm !== file.checksumAlgorithm
+    || metadata.checksum === file.checksum;
+}
+
+function changedLegacyFields(left: CanonicalMetadataInput | null, right: CatalogMetadataDraft): BibliographicFieldName[] {
+  const fields: Array<[BibliographicFieldName, unknown, unknown]> = [
+    ["canonicalTitle", left?.canonicalTitle, right.canonicalTitle],
+    ["subtitle", left?.subtitle, right.subtitle],
+    ["alternativeTitles", left?.alternativeTitles ?? [], right.alternativeTitles],
+    ["dateStatement", left?.dateStatement, right.dateStatement],
+    ["identifiers", left?.identifiers ?? [], right.identifiers],
+  ];
+  return fields.filter(([, before, after]) => canonicalCatalogJson(before) !== canonicalCatalogJson(after)).map(([name]) => name);
+}
+
+function changedMetadataLabels(left: CanonicalMetadataInput | null, right: CatalogMetadataDraft): string[] {
+  const names: string[] = [...changedLegacyFields(left, right)];
+  if (left?.materialType !== right.materialType) names.unshift("materialType");
+  if (canonicalCatalogJson(left?.typeFields ?? {}) !== canonicalCatalogJson(right.typeFields)) names.push("typeFields");
+  return names;
+}
+
+function changedBibliographyLabels(left: BibliographicProfile | null, right: BibliographicProfileInput): string[] {
+  const before = bibliographyInput(left);
+  const labels: string[] = [];
+  for (const key of ["materialClass", "contributors", "publication", "series", "volume", "language", "carrierEdition", "sourceEdition"] as const) {
+    if (canonicalCatalogJson(before?.[key]) !== canonicalCatalogJson(right[key])) labels.push(key);
+  }
+  return labels;
+}
+
+function publicCounts(items: CatalogPreviewItem[]): CatalogPreview["counts"] {
+  const counts = { AUTO: 0, REVIEW: 0, UNKNOWN: 0, EXCLUDED: 0, STALE: 0, COLLISION: 0, UNCHANGED: 0 };
+  for (const item of items) counts[item.category.toUpperCase() as keyof typeof counts] += 1;
+  return counts;
+}
+
+function currentSuggestion(repositories: RepositorySet, holding: LibraryHolding, file: StoredFile, domain: string) {
+  const run = repositories.suggestions.findLatestRun(domain, holding.libraryId, file.id);
+  const job = repositories.derivedJobs.findLatest("metadata_suggestion", holding.libraryId, file.id);
+  if (!run || run.recordId !== holding.recordId || !sourceMatches(run, file)
+    || run.status !== "ready" && run.status !== "ambiguous"
+    || job && (job.state !== "succeeded" || job.resultRef !== run.id || job.inputVersion !== run.sourceFingerprint.value)) {
+    throw new CatalogBatchError("stale");
+  }
+  return { ...run, status: run.status };
+}
+
+export class CatalogBatchService {
+  readonly #persistence: Persistence;
+  readonly #storage: StorageAdapter;
+  readonly #coreBaseUrl: string;
+  readonly #now: () => Date;
+  readonly #createId: () => string;
+  readonly #createToken: () => string;
+  readonly #excludedCatalogSources: readonly CatalogInternalSourceExclusion[];
+  readonly #capabilities = new Map<string, ExportCapability>();
+  readonly #plans = new Map<string, StoredCatalogPlan>();
+
+  constructor(options: {
+    persistence: Persistence;
+    storage: StorageAdapter;
+    coreBaseUrl: string;
+    now?: () => Date;
+    createId?: () => string;
+    createToken?: () => string;
+    excludedCatalogSources?: readonly CatalogInternalSourceExclusion[];
+  }) {
+    this.#persistence = options.persistence;
+    this.#storage = options.storage;
+    this.#coreBaseUrl = options.coreBaseUrl.replace(/\/$/u, "");
+    this.#now = options.now ?? (() => new Date());
+    this.#createId = options.createId ?? randomUUID;
+    this.#createToken = options.createToken ?? (() => randomBytes(EXPORT_CAPABILITY_BYTES).toString("base64url"));
+    this.#excludedCatalogSources = options.excludedCatalogSources ?? CATALOG_INTERNAL_SOURCE_EXCLUSIONS;
+  }
+
+  async prepareExport(actor: AuthenticatedAccount, libraryId: string, fileIds: unknown): Promise<CatalogExportRequest> {
+    const ids = this.#parseIds(fileIds);
+    const snapshot = this.#persistence.runInTransaction((repositories) => {
+      const library = this.#requireOwnerManager(actor, libraryId, repositories);
+      return ids.map((resourceId) => {
+        const holding = repositories.libraries.findHoldingByFile(library.id, resourceId);
+        const file = holding ? repositories.files.findByDomainId(library.ownerDomainId, resourceId) : null;
+        if (!holding || !file || file.state !== "active" || file.mediaType?.toLowerCase() !== PDF_MEDIA_TYPE || file.sizeBytes === null) {
+          throw new CatalogBatchError("not_found");
+        }
+        return { holding, file, identity: catalogSourceIdentity(file) };
+      });
+    });
+    const eligibleSnapshot = snapshot.filter((item) => !findCatalogInternalSourceExclusion(
+      item.file.id,
+      item.identity,
+      this.#excludedCatalogSources,
+    ));
+    if (eligibleSnapshot.length < 1) throw new CatalogBatchError("invalid_input");
+    for (const item of eligibleSnapshot) {
+      let metadata: StorageObjectMetadata | null;
+      try {
+        metadata = await this.#storage.statObject(item.file.objectKey);
+      } catch (error: unknown) {
+        throw new CatalogBatchError("storage_unavailable", { cause: error });
+      }
+      if (!storageMatches(item.file, metadata)) throw new CatalogBatchError("stale");
+    }
+    const createdAt = this.#now();
+    const batchId = this.#createId();
+    const resources = eligibleSnapshot
+      .map(({ file, identity }) => ({
+        resourceId: file.id,
+        sourceIdentity: identity,
+        currentFilename: file.displayName,
+        mediaType: PDF_MEDIA_TYPE as "application/pdf",
+        sizeBytes: file.sizeBytes!,
+        pageCount: null,
+        evidenceFile: `resources/${file.id}.json`,
+      }))
+      .sort((left, right) => left.resourceId.localeCompare(right.resourceId, "en"));
+    const manifest: CatalogBatchManifest = {
+      schemaVersion: CATALOG_BATCH_SCHEMA_VERSION,
+      batchId,
+      createdAt: createdAt.toISOString(),
+      namingPolicyVersion: CATALOG_FILENAME_POLICY_VERSION,
+      evidencePolicy: {
+        firstPages: 15,
+        lastPages: 5,
+        maxPages: 20,
+        maxCharactersPerPage: 16_384,
+        maxCharactersPerResource: 262_144,
+        selectiveOcr: true,
+        includesSourceBytes: false,
+      },
+      resources,
+    };
+    const token = this.#createToken();
+    const expiresAt = new Date(createdAt.getTime() + EXPORT_CAPABILITY_MILLISECONDS);
+    this.#pruneCapabilities(createdAt);
+    if (this.#capabilities.size >= MAX_ACTIVE_EXPORT_CAPABILITIES) {
+      const oldest = [...this.#capabilities.values()].sort((left, right) => left.expiresAt.getTime() - right.expiresAt.getTime())[0];
+      if (oldest) this.#capabilities.delete(oldest.batchId);
+    }
+    this.#capabilities.set(batchId, {
+      batchId,
+      libraryId,
+      actorAccountId: actor.id,
+      tokenDigest: sha256(token),
+      expiresAt,
+      resources: new Map(resources.map((entry) => [entry.resourceId, entry.sourceIdentity])),
+    });
+    return {
+      schemaVersion: CATALOG_EXPORT_REQUEST_SCHEMA_VERSION,
+      manifest,
+      sourceManifestSha256: sha256(canonicalCatalogJson(manifest)),
+      sourceAccess: { coreBaseUrl: this.#coreBaseUrl, capabilityToken: token, expiresAt: expiresAt.toISOString() },
+    };
+  }
+
+  async authorizeExportSource(batchId: string, resourceId: string, token: string) {
+    const now = this.#now();
+    this.#pruneCapabilities(now);
+    const capability = this.#capabilities.get(batchId);
+    const expected = capability?.resources.get(resourceId);
+    if (!capability || !expected || capability.expiresAt <= now || !safeEqualDigest(capability.tokenDigest, token)) {
+      throw new CatalogBatchError("not_found");
+    }
+    const file = this.#persistence.runInTransaction((repositories) => {
+      const access = libraryAccess(repositories, capability.libraryId, { id: capability.actorAccountId, role: "owner" });
+      const holding = repositories.libraries.findHoldingByFile(capability.libraryId, resourceId);
+      const current = access && holding ? repositories.files.findByDomainId(access.library.ownerDomainId, resourceId) : null;
+      if (!access?.canCatalogue
+        || !current || current.state !== "active" || !sameCatalogSourceIdentity(expected, catalogSourceIdentity(current))) {
+        throw new CatalogBatchError("stale");
+      }
+      return current;
+    });
+    let metadata: StorageObjectMetadata | null;
+    try {
+      metadata = await this.#storage.statObject(file.objectKey);
+    } catch (error: unknown) {
+      throw new CatalogBatchError("storage_unavailable", { cause: error });
+    }
+    if (!storageMatches(file, metadata)) throw new CatalogBatchError("stale");
+    try {
+      const source = await this.#storage.createDownloadAuthorization({
+        objectKey: file.objectKey,
+        downloadFilename: "academiccloud-catalog-source.pdf",
+        disposition: "inline",
+        expiresInSeconds: SOURCE_AUTHORIZATION_SECONDS,
+      });
+      return {
+        method: "GET" as const,
+        url: source.url,
+        expiresAt: source.expiresAt.toISOString(),
+        sizeBytes: file.sizeBytes,
+        mediaType: PDF_MEDIA_TYPE as "application/pdf",
+      };
+    } catch (error: unknown) {
+      throw new CatalogBatchError("storage_unavailable", { cause: error });
+    }
+  }
+
+  preview(actor: AuthenticatedAccount, libraryId: string, value: unknown): CatalogPreview {
+    this.#requireOwnerManager(actor, libraryId, this.#persistence.repositories);
+    const document = this.#parseDocument(value);
+    const plans = this.#persistence.runInTransaction((repositories) => this.#previewInRepositories(actor, libraryId, document, repositories));
+    return this.#storePlan(actor, libraryId, document.batchId, sha256(canonicalCatalogJson(document)), plans);
+  }
+
+  /** Direct review uses the exact stored proposal. No source capability or externally supplied bibliography is needed. */
+  previewSuggestions(actor: AuthenticatedAccount, libraryId: string, selected: SelectedHolding[]): CatalogPreview {
+    this.#requireOwnerManager(actor, libraryId, this.#persistence.repositories);
+    if (!Array.isArray(selected) || !selected.length || selected.length > MAX_CATALOG_BATCH_RESOURCES)
+      throw new CatalogBatchError("invalid_input");
+    for (let i = 0; i < selected.length; i += MAX_SELECTED_HOLDINGS) {
+      if (!isSelectedHoldings(selected.slice(i, i + MAX_SELECTED_HOLDINGS))) throw new CatalogBatchError("invalid_input");
+    }
+    this.#parseIds(selected.map(item => item.resourceId));
+    const batchId = this.#createId();
+    const plans = this.#persistence.runInTransaction(repositories => {
+      const library = this.#requireOwnerManager(actor, libraryId, repositories);
+      return selected.map(({resourceId, artifactId, artifactVersionId, sourceId}) => {
+        const holding = repositories.libraries.findHoldingByFile(libraryId, resourceId);
+        const file = holding && repositories.files.findByDomainId(library.ownerDomainId, resourceId);
+        if (!holding || file?.state !== "active" || file.mediaType?.toLowerCase() !== PDF_MEDIA_TYPE) throw new CatalogBatchError("not_found");
+        const source = repositories.files.findCurrentDocumentSource(resourceId);
+        if (holding.artifactId !== artifactId || holding.versionId !== artifactVersionId || !sourceId ||
+          source?.sourceId !== sourceId || !sourceMatchesFile(source, file)) throw new CatalogBatchError("stale");
+        const run = currentSuggestion(repositories, holding, file, library.ownerDomainId);
+        const proposal = readSuggestionBibliography(run, repositories);
+        if (!proposal?.canonical) throw new CatalogBatchError("stale");
+        const canonical = { ...proposal.canonical };
+        const set: Record<string, unknown> = {};
+        for (const field of CATALOG_PATCH_FIELDS) {
+          const value = catalogFieldValue(canonical, field);
+          if (value == null || Array.isArray(value) && !value.length || field === "materialClass" && value === "unknown") continue;
+          set[field] = value;
+        }
+        const sourceIdentity = catalogSourceIdentity(file);
+        const pages = [...new Set(proposal.fields.flatMap(field => field.sourcePageIndex === null ? [] : [field.sourcePageIndex - 1]))].sort((a,b) => a - b);
+        if (pages.some(page => run.window.pageCount === null || page >= run.window.pageCount || !run.window.pageIndices.includes(page + 1)))
+          throw new CatalogBatchError("stale");
+        const result: ImportedCatalogResult = {
+          resourceId, sourceIdentity, disposition: "review", confidence: proposal.overallConfidence, notes: null,
+          bibliographic: patchBibliography({ set, clear: [], filenameStyle: "preserve_original" }),
+          evidence: { origin: "library", executionState: "ready", state: "unverified", pages, notes: null, warnings: proposal.warnings },
+        };
+        const plan = this.#planItem(actor, libraryId, { batchId }, result, repositories,
+          { sourceIdentity, currentFilename: file.displayName, pageCount: run.window.pageCount });
+        plan.suggestion = { runId: run.id, sourceId, status: run.status };
+        for (const field of plan.public.fields) {
+          const key = field.field === "materialType" ? "materialClass" : field.field;
+          const citations = proposal.fields.filter(entry => entry.fieldName === key || key === "contributors" && entry.fieldName.startsWith("contributor."));
+          if (citations.length) field.sourcePages = [...new Set(citations.flatMap(entry => entry.sourcePageIndex === null ? [] : [entry.sourcePageIndex]))];
+        }
+        return plan;
+      });
+    });
+    return this.#storePlan(actor, libraryId, batchId, sha256(canonicalCatalogJson(plans.map(item => item.public.previewVersion))), plans);
+  }
+
+  #storePlan(actor: AuthenticatedAccount, libraryId: string, batchId: string, documentDigest: string, plans: PlannedItem[]): CatalogPreview {
+    const now = this.#now();
+    this.#prunePlans(now);
+    // Account conservatively for strings and object overhead as well as the
+    // serialized values; both count and aggregate memory have hard bounds.
+    const memoryBytes = Buffer.byteLength(JSON.stringify(plans), "utf8") * 4;
+    if (memoryBytes > MAX_CATALOG_PLAN_MEMORY_BYTES) throw new CatalogBatchError("plan_too_large");
+    const usedBytes = () => [...this.#plans.values()].reduce((sum, plan) => sum + plan.memoryBytes, 0);
+    while (this.#plans.size >= MAX_ACTIVE_CATALOG_PLANS || usedBytes() + memoryBytes > MAX_CATALOG_PLAN_MEMORY_BYTES) {
+      const oldest = this.#plans.keys().next().value;
+      if (!oldest) break;
+      this.#plans.delete(oldest);
+    }
+    const planId = randomBytes(32).toString("base64url");
+    const expiresAt = new Date(now.getTime() + CATALOG_PLAN_TTL_MILLISECONDS);
+    this.#plans.set(planId, {
+      actorId: actor.id, libraryId, expiresAt, memoryBytes,
+      items: new Map(plans.map((entry) => [entry.public.resourceId, entry])), completed: new Map(),
+    });
+    // Do not hand callers mutable references to the authoritative cached plan.
+    const items = structuredClone(plans.map((entry) => entry.public));
+    return { batchId, documentDigest, planId,
+      expiresAt: expiresAt.toISOString(), counts: publicCounts(items), items };
+  }
+
+  async apply(
+    actor: AuthenticatedAccount,
+    libraryId: string,
+    planId: unknown,
+    selections: unknown,
+  ): Promise<CatalogApplyResult[]> {
+    if (typeof planId !== "string" || !/^[A-Za-z0-9_-]{43}$/u.test(planId)) throw new CatalogBatchError("invalid_input");
+    const selected = this.#parseSelections(selections);
+    this.#prunePlans(this.#now());
+    const plan = this.#plans.get(planId);
+    this.#requireOwnerManager(actor, libraryId, this.#persistence.repositories);
+    if (!plan) throw new CatalogBatchError("plan_expired");
+    if (plan.actorId !== actor.id || plan.libraryId !== libraryId) throw new CatalogBatchError("not_found");
+    const results: CatalogApplyResult[] = [];
+    for (const selection of selected) {
+      try {
+        const target = plan.items.get(selection.resourceId);
+        if (target?.suggestion && target.file && !plan.completed.has(selection.resourceId)
+          && target.public.category === "review" && selection.acknowledgeEvidence === true) {
+          if (target.public.previewVersion !== selection.previewVersion) throw new CatalogBatchError("stale");
+          const object = await this.#storage.statObject(target.file.objectKey);
+          if (this.#plans.get(planId) !== plan || plan.expiresAt <= this.#now()) throw new CatalogBatchError("stale");
+          if (!objectMatchesFile(object, target.file)) throw new CatalogBatchError("stale");
+        }
+        const result = this.#persistence.runInTransaction((repositories) => {
+          const library = this.#requireOwnerManager(actor, libraryId, repositories);
+          const planned = plan.items.get(selection.resourceId);
+          const item = planned?.public;
+          if (!planned || !item || item.previewVersion !== selection.previewVersion) throw new CatalogBatchError("stale");
+          // Undo can arrive from another client while source verification is in flight.
+          if (repositories.catalogBatchHistory.batch(actor.id, libraryId, planId)?.stoppedAt) throw new CatalogBatchError("stale");
+          const completed = plan.completed.get(selection.resourceId);
+          if (completed) {
+            if (completed.materialType !== selection.materialType) throw new CatalogBatchError("conflict");
+            return { ...completed.result, replayed: true as const };
+          }
+          if (item.category === "stale") throw new CatalogBatchError("stale");
+          if (item.category === "collision") return { resourceId: item.resourceId, status: "collision" as const, displayName: item.currentFilename };
+          if (item.category === "unknown" || item.category === "excluded") throw new CatalogBatchError("invalid_input");
+          const needsType = Boolean(planned.suggestion && planned.nextMetadata?.materialType === null);
+          if (needsType !== (selection.materialType !== undefined)) throw new CatalogBatchError("invalid_input");
+          const holding = repositories.libraries.findHoldingByFile(libraryId, item.resourceId);
+          const file = holding ? repositories.files.findByDomainId(library.ownerDomainId, item.resourceId) : null;
+          if (!holding || !file || file.state !== "active") throw new CatalogBatchError("stale");
+          const metadata = repositories.metadata.findMetadata(library.ownerDomainId, holding.recordId);
+          const bibliography = repositories.bibliography.findProfile(library.ownerDomainId, holding.recordId);
+          const authorities = repositories.bibliography.listFieldAuthorities(library.ownerDomainId, holding.recordId);
+          const before = catalogSnapshot(holding,file,metadata,bibliography,authorities);
+          if (planned.snapshotVersion !== before.version) {
+            throw new CatalogBatchError("stale");
+          }
+          if (item.category === "unchanged") return { resourceId: item.resourceId, status: "unchanged" as const, displayName: item.currentFilename };
+          if (item.requiresAcknowledgement.humanConflict && selection.acknowledgeHumanConflict !== true
+            || item.requiresAcknowledgement.clear && selection.acknowledgeClear !== true
+            || item.requiresAcknowledgement.evidence && selection.acknowledgeEvidence !== true) {
+            return { resourceId: item.resourceId, status: "acknowledgement_required" as const, displayName: item.currentFilename };
+          }
+          if (item.renameStatus === "proposed" && item.proposedFilename) {
+            const collision = repositories.files.findAvailableByDomainName(library.ownerDomainId, file.folderId, item.proposedFilename);
+            if (collision && collision.id !== file.id) return { resourceId: item.resourceId, status: "collision" as const, displayName: file.displayName };
+          }
+          if (!planned.file || !planned.holding || !planned.library || !planned.nextMetadata || !planned.nextBibliography) {
+            throw new CatalogBatchError("stale");
+          }
+          const suggestion = planned.suggestion;
+          if (suggestion) {
+            const source = repositories.files.findCurrentDocumentSource(item.resourceId);
+            const latest = currentSuggestion(repositories, holding, file, library.ownerDomainId);
+            if (source?.sourceId !== suggestion.sourceId || !sourceMatchesFile(source, file) ||
+              latest.id !== suggestion.runId || latest.status !== suggestion.status) throw new CatalogBatchError("stale");
+          }
+          this.#applyPlan(actor, planned, repositories, selection.materialType);
+          const appliedFile = repositories.files.findByDomainId(library.ownerDomainId, file.id)!;
+          const changes = item.fields.filter(field => field.proposedAuthority === "human" || ["set","clear","conflict"].includes(field.operation))
+            .map(field => ({field:field.field,before:field.currentValue ?? null,after:field.proposedValue ?? null}));
+          if (selection.materialType) changes.push({ field: "materialType", before: null, after: selection.materialType });
+          recordCatalogChange(repositories,actor.id,planId,library.ownerDomainId,holding,appliedFile,before,this.#now(),changes);
+          if (suggestion) {
+            if (!repositories.suggestions.updateStatus(library.ownerDomainId, suggestion.runId, suggestion.status, "accepted")) {
+              throw new CatalogBatchError("conflict");
+            }
+            repositories.catalogBatchHistory.recordAcceptance(actor.id, libraryId, planId, item.resourceId, suggestion.runId, suggestion.status);
+          }
+          return {
+            resourceId: item.resourceId,
+            status: "applied" as const,
+            displayName: item.renameStatus === "proposed" ? item.proposedFilename : item.currentFilename,
+          };
+        });
+        if (result.status === "applied" || result.status === "unchanged") {
+          plan.completed.set(selection.resourceId, { result, materialType: selection.materialType });
+        }
+        results.push(result);
+      } catch (error: unknown) {
+        const code = error instanceof CatalogBatchError ? error.code : "conflict";
+        results.push({
+          resourceId: selection.resourceId,
+          status: code === "stale" ? "stale" : code === "not_found" ? "not_found" : code === "invalid_input" ? "invalid_input" : "conflict",
+          displayName: null,
+        });
+      }
+    }
+    return results;
+  }
+
+  history(actor: AuthenticatedAccount, libraryId: string, cursor: number | null = null): CatalogBatchHistoryPage {
+    const repositories = this.#persistence.repositories;
+    this.#requireManager(actor, libraryId, repositories);
+    if (cursor !== null && (!Number.isSafeInteger(cursor) || cursor < 1)) throw new CatalogBatchError("invalid_input");
+    return repositories.catalogBatchHistory.history(actor.id, libraryId, cursor);
+  }
+
+  historyRows(actor: AuthenticatedAccount, libraryId: string, batchId: string): CatalogBatchHistoryRow[] {
+    return this.#persistence.runInTransaction(repositories => {
+      this.#requireManager(actor, libraryId, repositories);
+      const ids = repositories.catalogBatchHistory.resources(actor.id, libraryId, batchId);
+      if (!ids.length && !repositories.catalogBatchHistory.batch(actor.id,libraryId,batchId)) throw new CatalogBatchError("not_found");
+      return ids.flatMap(resourceId => {
+        const change = repositories.catalogBatchHistory.get(actor.id, libraryId, batchId, resourceId)!;
+        const holding = repositories.libraries.findHoldingByFile(libraryId, resourceId);
+        if (holding?.recordId !== change.recordId || repositories.files.findByDomainId(change.domainId, resourceId)?.state !== "active") return [];
+        return [{ resourceId, beforeName: change.before.filename, afterName: change.afterName, fields: change.fields, undone: change.undone }];
+      });
+    });
+  }
+
+  undo(actor: AuthenticatedAccount, libraryId: string, batchId: string): CatalogUndoResult[] {
+    const repositories = this.#persistence.repositories;
+    this.#requireManager(actor, libraryId, repositories);
+    if (!/^(?:[A-Za-z0-9_-]{43}|[a-f0-9]{64})$/u.test(batchId)) throw new CatalogBatchError("invalid_input");
+    const stopped = this.#persistence.runInTransaction(tx => {
+      this.#requireManager(actor,libraryId,tx);
+      if (!tx.catalogBatchHistory.batch(actor.id,libraryId,batchId)) throw new CatalogBatchError("not_found");
+      const now = this.#now();
+      return tx.catalogBatchHistory.stop(actor.id,libraryId,batchId,now.toISOString()).map(job => {
+        if (!tx.derivedJobs.fail(job.jobId,job.attemptId,"compute_authorization_changed",now)) throw new CatalogBatchError("conflict");
+        return {resourceId:job.resourceId,displayName:null,status:"stopped" as const};
+      });
+    });
+    const ids = repositories.catalogBatchHistory.resources(actor.id, libraryId, batchId);
+    const results = ids.map((resourceId): CatalogUndoResult => {
+      try {
+        return this.#persistence.runInTransaction(transaction => this.#undoItem(actor, libraryId, batchId, resourceId, transaction));
+      } catch {
+        return { resourceId, displayName: null, status: "conflict" };
+      }
+    });
+    return [...stopped,...results];
+  }
+
+  #undoItem(actor: AuthenticatedAccount, libraryId: string, batchId: string, resourceId: string, repositories: RepositorySet): CatalogUndoResult {
+    const library = this.#requireManager(actor, libraryId, repositories);
+    const { catalogBatchHistory: history, bibliography: profiles } = repositories;
+    const change = history.get(actor.id, libraryId, batchId, resourceId);
+    const domain = library.ownerDomainId;
+    const holding = repositories.libraries.findHoldingByFile(libraryId, resourceId);
+    const file = holding ? repositories.files.findByDomainId(domain, resourceId) : null;
+    if (!change || change.domainId !== domain || holding?.recordId !== change.recordId || file?.state !== "active") {
+      return { resourceId, displayName: null, status: "unavailable" };
+    }
+    const { displayName } = file;
+    if (change.undone) return { resourceId, displayName, status: "already_undone" };
+    const recordId = holding.recordId;
+    const metadata = repositories.metadata.findMetadata(domain, recordId);
+    const profile = profiles.findProfile(domain, recordId);
+    const authorities = profiles.listFieldAuthorities(domain, recordId);
+    if (catalogSnapshotVersion(holding, file, metadata, profile, authorities) !== change.afterVersion) {
+      return { resourceId, displayName, status: "changed" };
+    }
+    const before = change.before;
+    if (before.filename !== displayName) {
+      const collision = repositories.files.findAvailableByDomainName(domain, file.folderId, before.filename);
+      if (collision && collision.id !== resourceId) return { resourceId, displayName, status: "collision" };
+    }
+    const now = this.#now();
+    history.startUndo(change);
+    if (metadata && canonicalCatalogJson(before.metadata) !== canonicalCatalogJson(metadataInput(metadata))) {
+      repositories.metadata.restoreForBatchUndo(metadata, before.metadata, actor.id, now);
+    }
+    if (profile && canonicalCatalogJson(before.bibliography) !== canonicalCatalogJson(bibliographyInput(profile))) {
+      profiles.restoreForBatchUndo(profile, before.bibliography, actor.id, now);
+    }
+    profiles.clearFieldAuthorities(domain, recordId, authorities);
+    for (const field of before.authorities) {
+      profiles.setFieldAuthority({ recordId, ownerDomainId: domain, fieldName: field.fieldName, scopeKey: field.scopeKey, source: field.source,
+        ...(field.sourceRunId && { sourceRunId: field.sourceRunId }), ...(field.actorAccountId && { actorAccountId: field.actorAccountId }),
+        now: new Date(field.establishedAt) });
+    }
+    if (before.filename !== displayName && !repositories.files.updateForDomain({ ...file, displayName: before.filename, updatedAt: now }, "active", file.revision)) {
+      throw new CatalogBatchError("conflict");
+    }
+    history.finishUndo(change, now.toISOString());
+    recordAuditEvent(repositories, { action: "libraries.metadata_update", actorKind: "account", actorAccountId: actor.id,
+      targetId: recordId, outcome: "succeeded", reason: null, occurredAt: now });
+    return { resourceId, displayName: before.filename, status: "undone" };
+  }
+
+  #parseDocument(value: unknown): CatalogResultsDocument {
+    try {
+      if (Buffer.byteLength(JSON.stringify(value), "utf8") > MAX_CATALOG_RESULTS_BYTES) throw new CatalogBatchError("invalid_input");
+    } catch (error: unknown) {
+      throw new CatalogBatchError("invalid_input", { cause: error });
+    }
+    let document: CatalogResultsDocument;
+    try {
+      document = parseCatalogResultsDocument(value);
+    } catch (error: unknown) {
+      if (error instanceof CatalogContractError) throw new CatalogBatchError("invalid_input", { cause: error });
+      throw error;
+    }
+    if (sha256(canonicalCatalogJson(document.sourceManifest)) !== document.sourceManifestSha256) {
+      throw new CatalogBatchError("invalid_input");
+    }
+    const manifests = new Map(document.sourceManifest.resources.map((entry) => [entry.resourceId, entry]));
+    for (const result of document.results) {
+      const manifest = manifests.get(result.resourceId)!;
+      if (!sameCatalogSourceIdentity(manifest.sourceIdentity, result.sourceIdentity)) throw new CatalogBatchError("invalid_input");
+    }
+    return document;
+  }
+
+  #previewInRepositories(actor: AuthenticatedAccount, libraryId: string, document: CatalogResultsDocument, repositories: RepositorySet): PlannedItem[] {
+    this.#requireOwnerManager(actor, libraryId, repositories);
+    const manifests = new Map(document.sourceManifest.resources.map((entry) => [entry.resourceId, entry]));
+    const plans = document.results.map((result) => this.#planItem(actor, libraryId, document, result, repositories, manifests.get(result.resourceId)!));
+    const targets = new Map<string, PlannedItem[]>();
+    for (const plan of plans) {
+      const filename = plan.public.proposedFilename;
+      if (!filename || !plan.file || !plan.public.identityMatch) continue;
+      // SQLite NOCASE folds ASCII only; the namespace is per folder, not the
+      // entire Library. Match the actual storage-name uniqueness contract.
+      const key = canonicalCatalogJson([plan.file.folderId, filename.replace(/[A-Z]/gu, (letter) => letter.toLowerCase())]);
+      targets.set(key, [...targets.get(key) ?? [], plan]);
+    }
+    for (const group of targets.values()) {
+      if (group.length < 2) continue;
+      const first = group[0]!.file!;
+      const collision: CatalogCollisionStatus = group.every((entry) => sameStoredContent(first, entry.file!))
+        ? "exact_duplicate" : "name_collision";
+      for (const plan of group) {
+        plan.public.collisionStatus = collision;
+        plan.public.renameStatus = collision;
+        plan.public.category = "collision";
+        plan.public.previewVersion = createHash("sha256")
+          .update(canonicalCatalogJson([plan.public.previewVersion, "batch-target-collision", collision]))
+          .digest("base64url");
+      }
+    }
+    return plans;
+  }
+
+  #planItem(
+    actor: AuthenticatedAccount,
+    libraryId: string,
+    document: Pick<CatalogResultsDocument, "batchId">,
+    result: ImportedCatalogResult,
+    repositories: RepositorySet,
+    manifestResource: Pick<CatalogBatchManifest["resources"][number], "currentFilename" | "sourceIdentity" | "pageCount">,
+  ): PlannedItem {
+    const library = this.#requireOwnerManager(actor, libraryId, repositories);
+    const evidence = result.evidence ?? { executionState: "unknown" as const, state: "unverified" as const, pages: [], notes: result.notes };
+    if (manifestResource.pageCount === null) {
+      evidence.state = evidence.executionState === "failed" ? "failed" : "insufficient";
+    }
+    const reviewDetails = {
+      fields: [] as CatalogFieldDiff[], evidence,
+      requiresAcknowledgement: { humanConflict: false, clear: false, evidence: true },
+    };
+    const holding = repositories.libraries.findHoldingByFile(libraryId, result.resourceId);
+    const file = holding ? repositories.files.findByDomainId(library.ownerDomainId, result.resourceId) : null;
+    const identityMatch = Boolean(file && file.state === "active"
+      && sameCatalogSourceIdentity(manifestResource.sourceIdentity, catalogSourceIdentity(file))
+      && sameCatalogSourceIdentity(result.sourceIdentity, catalogSourceIdentity(file)));
+    const currentFilename = file?.displayName ?? manifestResource.currentFilename;
+    if (!identityMatch || !file || !holding) {
+      const previewVersion = createHash("sha256").update(canonicalCatalogJson([document.batchId, result.resourceId, "stale"])).digest("base64url");
+      return {
+        public: {
+          ...reviewDetails,
+          resourceId: result.resourceId, currentFilename, proposedFilename: null,
+          canonicalTitle: result.bibliographic?.canonicalTitle ?? null, responsibility: null, year: null,
+          materialClass: result.bibliographic?.profile.materialClass ?? null, disposition: result.disposition,
+          confidence: result.confidence, notes: result.notes, identityMatch: false, collisionStatus: "none",
+          renameStatus: "no_rename", metadataChanges: [], warnings: [], category: "stale", previewVersion,
+        },
+        library, holding, file, currentMetadata: null, currentBibliography: null, nextMetadata: null, nextBibliography: null,
+      };
+    }
+    const currentMetadata = repositories.metadata.findMetadata(library.ownerDomainId, holding.recordId);
+    const currentBibliography = repositories.bibliography.findProfile(library.ownerDomainId, holding.recordId);
+    const authorities = repositories.bibliography.listFieldAuthorities(library.ownerDomainId, holding.recordId);
+    const snapshotVersion = catalogSnapshotVersion(holding, file, currentMetadata, currentBibliography, authorities);
+    const internalExclusion = findCatalogInternalSourceExclusion(
+      result.resourceId,
+      catalogSourceIdentity(file),
+      this.#excludedCatalogSources,
+    );
+    if (internalExclusion) {
+      const previewVersion = createHash("sha256").update(canonicalCatalogJson([
+        document.batchId,
+        result.resourceId,
+        internalExclusion.reason,
+        catalogSourceIdentity(file),
+      ])).digest("base64url");
+      return {
+        public: {
+          ...reviewDetails,
+          resourceId: result.resourceId, currentFilename, proposedFilename: null, canonicalTitle: null,
+          responsibility: null, year: null, materialClass: null, disposition: result.disposition,
+          confidence: result.confidence, notes: result.notes, identityMatch: true, collisionStatus: "none",
+          renameStatus: "no_rename", metadataChanges: [], warnings: ["internal_test_resource_excluded"],
+          category: "excluded", previewVersion,
+        },
+        library, holding, file, currentMetadata, currentBibliography, nextMetadata: null, nextBibliography: null,
+      };
+    }
+    if (result.disposition === "unknown" || !result.bibliographic) {
+      const previewVersion = this.#previewVersion(document, result, file, currentMetadata, currentBibliography, null, "none");
+      return {
+        public: {
+          ...reviewDetails,
+          resourceId: result.resourceId, currentFilename, proposedFilename: null, canonicalTitle: null,
+          responsibility: null, year: null, materialClass: null, disposition: result.disposition,
+          confidence: result.confidence, notes: result.notes, identityMatch: true, collisionStatus: "none",
+          renameStatus: "no_rename", metadataChanges: [], warnings: [], category: "unknown", previewVersion,
+        },
+        library, holding, file, currentMetadata, currentBibliography, nextMetadata: null, nextBibliography: null,
+      };
+    }
+    const imported = result.bibliographic;
+    const compiled = compileCatalogBibliography({ imported, metadata: currentMetadata, bibliography: currentBibliography,
+      authorities, currentFilename, evidence, notes: result.notes, createId: this.#createId });
+    if (!compiled) return {
+      public: { ...reviewDetails, resourceId: result.resourceId, currentFilename, proposedFilename: null, canonicalTitle: null,
+        responsibility: null, year: null, materialClass: null, disposition: result.disposition, confidence: result.confidence,
+        notes: result.notes, identityMatch: true, collisionStatus: "none", renameStatus: "no_rename", metadataChanges: [],
+        warnings: [imported.patch?.clear.includes("canonicalTitle") || !(imported.patch?.set.canonicalTitle ?? currentMetadata?.canonicalTitle)
+          ? "missing_required_title" : "missing_required_material_type"], category: "unknown", previewVersion: snapshotVersion },
+      library, holding, file, currentMetadata, currentBibliography, nextMetadata: null, nextBibliography: null, snapshotVersion,
+    };
+    const { metadata: nextMetadata, bibliography: nextBibliography, filename, fields } = compiled;
+    let collisionStatus: CatalogCollisionStatus = "none";
+    let renameStatus: CatalogRenameStatus = filename.status === "proposed" ? "proposed" : "no_rename";
+    const proposedFilename = filename.status === "proposed" ? filename.filename : null;
+    if (proposedFilename === currentFilename) renameStatus = "unchanged";
+    if (proposedFilename && proposedFilename !== currentFilename) {
+      const conflict = repositories.files.findAvailableByDomainName(library.ownerDomainId, file.folderId, proposedFilename);
+      if (conflict && conflict.id !== file.id) {
+        collisionStatus = sameStoredContent(file, conflict) ? "exact_duplicate" : "name_collision";
+        renameStatus = collisionStatus;
+      }
+    }
+    const metadataChanges = [
+      ...changedMetadataLabels(metadataInput(currentMetadata), nextMetadata)
+        .filter((entry) => fields.some((field) => field.field === entry && field.proposedAuthority === "human")),
+      ...changedBibliographyLabels(currentBibliography, nextBibliography)
+        .filter((entry) => fields.some((field) => (field.field === entry || field.field.startsWith(`${entry}.`))
+          && field.proposedAuthority === "human"))
+        .map((entry) => `bibliography.${entry}`),
+    ];
+    if (fields.some((field) => field.field === "contributors" && field.proposedAuthority === "human")
+      && !metadataChanges.includes("bibliography.contributors")) metadataChanges.push("bibliography.contributors");
+    if (renameStatus === "proposed") metadataChanges.push("displayName");
+    let category: CatalogPreviewCategory;
+    if (collisionStatus !== "none") category = "collision";
+    else if (metadataChanges.length === 0) category = "unchanged";
+    else category = "review";
+    const previewVersion = createHash("sha256").update(canonicalCatalogJson([
+      "academiccloud.catalog-preview.v2", document.batchId, result, snapshotVersion, fields, proposedFilename, collisionStatus,
+    ])).digest("base64url");
+    return {
+      public: {
+        ...reviewDetails,
+        fields,
+        requiresAcknowledgement: {
+          humanConflict: fields.some((field) => field.operation === "conflict"),
+          clear: Boolean(imported.patch?.clear.some((name) => fields.some((field) => field.field === name && field.proposedAuthority === "human"))),
+          evidence: true,
+        },
+        resourceId: result.resourceId,
+        currentFilename,
+        proposedFilename,
+        canonicalTitle: nextMetadata.canonicalTitle,
+        responsibility: filename.status === "proposed" ? filename.responsibility : null,
+        year: filename.status === "proposed" ? filename.year : null,
+        materialClass: nextBibliography.materialClass,
+        disposition: result.disposition,
+        confidence: result.confidence,
+        notes: result.notes,
+        identityMatch: true,
+        collisionStatus,
+        renameStatus,
+        metadataChanges,
+        warnings: [...imported.importWarnings.map((entry) => entry.code), "unverified_evidence",
+          ...(nextMetadata.materialType === null ? ["missing_required_material_type" as const] : []),
+          ...(result.legacy ? ["legacy_preserve_semantics" as const] : [])],
+        category,
+        previewVersion,
+      },
+      library, holding, file, currentMetadata, currentBibliography, nextMetadata, nextBibliography, snapshotVersion,
+    };
+  }
+
+  #applyPlan(actor: AuthenticatedAccount, plan: PlannedItem, repositories: RepositorySet, chosenType?: MaterialType): void {
+    const { library, holding, file, currentMetadata, currentBibliography, nextMetadata: draft, nextBibliography } = plan;
+    if (!library || !holding || !file || !draft || !nextBibliography) throw new CatalogBatchError("stale");
+    const materialType = draft.materialType ?? chosenType;
+    if (!materialType) throw new CatalogBatchError("invalid_input");
+    const nextMetadata = { ...draft, materialType };
+    const now = this.#now();
+    const acceptedFields = new Set(plan.public.fields.filter((field) => field.proposedAuthority === "human").map((field) => field.field));
+    const legacyFields = changedLegacyFields(metadataInput(currentMetadata), nextMetadata);
+    if (legacyFields.length > 0 || canonicalCatalogJson(metadataInput(currentMetadata)) !== canonicalCatalogJson(nextMetadata)) {
+      const saved = repositories.metadata.saveMetadata({
+        ...nextMetadata,
+        recordId: holding.recordId,
+        ownerDomainId: library.ownerDomainId,
+        actorAccountId: actor.id,
+        expectedRevision: currentMetadata?.revision ?? null,
+        now,
+      });
+      if (!saved) throw new CatalogBatchError("conflict");
+      for (const fieldName of legacyFields.filter((field) => acceptedFields.has(field))) repositories.bibliography.setFieldAuthority({
+        recordId: holding.recordId, ownerDomainId: library.ownerDomainId, fieldName, scopeKey: "",
+        source: "human", actorAccountId: actor.id, now,
+      });
+    }
+    if (changedBibliographyLabels(currentBibliography, nextBibliography).length > 0) {
+      const saved = repositories.bibliography.saveProfile({
+        ...nextBibliography,
+        recordId: holding.recordId,
+        ownerDomainId: library.ownerDomainId,
+        actorAccountId: actor.id,
+        expectedRevision: currentBibliography?.revision ?? null,
+        now,
+      });
+      if (!saved) throw new CatalogBatchError("conflict");
+      for (const field of changedBibliographicFields(currentBibliography, saved).filter((field) => acceptedFields.has(field.fieldName)
+        || field.fieldName.startsWith("contributor.") && acceptedFields.has("contributors"))) repositories.bibliography.setFieldAuthority({
+        recordId: holding.recordId, ownerDomainId: library.ownerDomainId,
+        fieldName: field.fieldName, scopeKey: field.scopeKey, source: "human", actorAccountId: actor.id, now,
+      });
+    }
+    if (plan.public.renameStatus === "proposed" && plan.public.proposedFilename) {
+      const updated = repositories.files.updateForDomain(
+        { ...file, displayName: plan.public.proposedFilename, updatedAt: now },
+        "active",
+        file.revision,
+      );
+      if (!updated || updated.objectKey !== file.objectKey) throw new CatalogBatchError("conflict");
+    }
+    if (plan.public.fields.some((field) => field.field === "contributors" && field.proposedAuthority === "human")) {
+      repositories.bibliography.setFieldAuthority({
+        recordId: holding.recordId, ownerDomainId: library.ownerDomainId, fieldName: "contributors", scopeKey: "",
+        source: "human", actorAccountId: actor.id, now,
+      });
+    }
+    recordAuditEvent(repositories, {
+      action: "libraries.metadata_update",
+      actorKind: "account",
+      actorAccountId: actor.id,
+      targetId: holding.recordId,
+      outcome: "succeeded",
+      reason: null,
+      occurredAt: now,
+    });
+  }
+
+  #previewVersion(
+    document: Pick<CatalogResultsDocument, "batchId">,
+    result: ImportedCatalogResult,
+    file: StoredFile,
+    metadata: CanonicalMetadata | null,
+    bibliography: BibliographicProfile | null,
+    proposedFilename: string | null,
+    collision: CatalogCollisionStatus,
+  ): string {
+    return createHash("sha256").update(canonicalCatalogJson([
+      "academiccloud.catalog-preview.v1",
+      document.batchId,
+      result,
+      catalogSourceIdentity(file),
+      file.displayName,
+      metadata ? [metadata.revision, metadata.updatedAt.toISOString()] : null,
+      bibliography ? [bibliography.revision, bibliography.updatedAt.toISOString()] : null,
+      proposedFilename,
+      collision,
+    ])).digest("base64url");
+  }
+
+  #parseIds(value: unknown): string[] {
+    if (!Array.isArray(value) || value.length < 1 || value.length > MAX_CATALOG_BATCH_RESOURCES) throw new CatalogBatchError("invalid_input");
+    const ids = value.map((entry) => {
+      if (typeof entry !== "string" || !/^[A-Za-z0-9_-]{1,128}$/u.test(entry)) throw new CatalogBatchError("invalid_input");
+      return entry;
+    });
+    if (new Set(ids).size !== ids.length) throw new CatalogBatchError("invalid_input");
+    return ids;
+  }
+
+  #parseSelections(value: unknown): CatalogApplySelection[] {
+    if (!Array.isArray(value) || value.length < 1 || value.length > MAX_CATALOG_BATCH_RESOURCES) throw new CatalogBatchError("invalid_input");
+    const selections = value.map((entry) => {
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) throw new CatalogBatchError("invalid_input");
+      const item = entry as Record<string, unknown>;
+      const acknowledgementKeys = ["acknowledgeHumanConflict", "acknowledgeClear", "acknowledgeEvidence"] as const;
+      if (Object.keys(item).some((key) => !["resourceId", "previewVersion", "materialType", ...acknowledgementKeys].includes(key))
+        || item.materialType !== undefined && !MATERIAL_TYPES.includes(item.materialType as MaterialType)
+        || acknowledgementKeys.some((key) => item[key] !== undefined && item[key] !== true)
+        || typeof item.resourceId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/u.test(item.resourceId)
+        || typeof item.previewVersion !== "string" || !/^[A-Za-z0-9_-]{43}$/u.test(item.previewVersion)) throw new CatalogBatchError("invalid_input");
+      return { resourceId: item.resourceId, previewVersion: item.previewVersion,
+        ...(item.materialType === undefined ? {} : { materialType: item.materialType as MaterialType }),
+        ...(item.acknowledgeHumanConflict === true ? { acknowledgeHumanConflict: true as const } : {}),
+        ...(item.acknowledgeClear === true ? { acknowledgeClear: true as const } : {}),
+        ...(item.acknowledgeEvidence === true ? { acknowledgeEvidence: true as const } : {}),
+      };
+    });
+    if (new Set(selections.map((entry) => entry.resourceId)).size !== selections.length) throw new CatalogBatchError("invalid_input");
+    return selections;
+  }
+
+  #requireOwnerManager(actor: AuthenticatedAccount, libraryId: string, repositories: RepositorySet): Library {
+    if (actor.role !== "owner") throw new CatalogBatchError("not_found");
+    return this.#requireManager(actor,libraryId,repositories);
+  }
+
+  #requireManager(actor: AuthenticatedAccount, libraryId: string, repositories: RepositorySet): Library {
+    const access = libraryAccess(repositories, libraryId, actor);
+    if (!access?.canCatalogue) throw new CatalogBatchError("not_found");
+    return access.library;
+  }
+
+  #pruneCapabilities(now: Date): void {
+    for (const [batchId, capability] of this.#capabilities) if (capability.expiresAt <= now) this.#capabilities.delete(batchId);
+  }
+
+  #prunePlans(now: Date): void {
+    for (const [id, plan] of this.#plans) if (plan.expiresAt <= now) this.#plans.delete(id);
+  }
+
+}

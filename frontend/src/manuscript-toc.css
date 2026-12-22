@@ -1,0 +1,13 @@
+.ms-toc { margin-block: .75em; overflow-wrap: anywhere; text-indent: 0; }
+.ms-toc { display: flow-root; }
+.ms-toc .ms-toc-edit { float: inline-end; margin-inline-start: .6em; max-width: 45%; white-space: normal; }
+@media (hover:hover) {
+  .ms-toc:not(:hover, :focus-within) .ms-toc-edit { opacity: 0; }
+}
+.ms-toc ol { list-style: none; margin: .5em 0; padding: 0; }
+.ms-toc li { margin-block: .2em; }
+.ms-toc li button { background: transparent; border: none; color: inherit; font: inherit; padding: 0; cursor: pointer; text-align: start; overflow-wrap: anywhere; }
+.ms-toc li button:is(:hover, :focus-visible) { text-decoration: underline; }
+.ms-toc-preview { max-height: 35vh; overflow: auto; }
+.ms-toc-preview .ms-toc { margin: 0; }
+.ProseMirror-selectednode .ms-toc { outline: 2px solid var(--wb-accent, #24589a); outline-offset: 3px; }

@@ -1,0 +1,20 @@
+.library-intake { width: min(520px, calc(100vw - 32px)); max-height: min(80vh, 760px); padding: 20px; color: var(--wb-text); background: var(--wb-surface); border: 1px solid var(--wb-line); border-radius: var(--wb-radius); }
+.library-intake::backdrop { background: rgb(10 20 41 / 40%); }
+.library-intake header, .intake-selection li { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.library-intake header h2 { margin: 0; font-size: 19px; }
+.intake-dropzone { margin: 16px 0; padding: 16px; border: 1px dashed var(--wb-line-strong); border-radius: var(--wb-radius); background: var(--wb-subtle); }
+.intake-dropzone p { margin: 0 0 10px; }
+.intake-dropzone > div { display: flex; gap: 8px; }
+.intake-selection { padding: 0; margin: 12px 0; max-height: 170px; overflow: auto; list-style: none; }
+.intake-selection li { flex-wrap: wrap; padding: 4px 0; border-bottom: 1px solid var(--wb-line-soft); }
+.intake-selection li span { overflow-wrap: anywhere; min-width: 0; flex: 1 1 100px; }
+.library-intake--reading[open] { display: flex; flex-direction: column; gap: 10px; width: min(1150px, 94vw); height: 90dvh; max-height: 90dvh; }
+.library-intake--reading > .pdf-reader { flex: 1; }
+.library-intake--reading h2 { overflow-wrap: anywhere; }
+.library-intake--reading header button { flex-shrink: 0; }
+.intake-selection li select { flex-shrink: 0; }
+.bibliography-import-form { display: grid; gap: 10px; }
+.bibliography-import-form label { display: grid; gap: 5px; }
+.bibliography-import-form textarea { width: 100%; box-sizing: border-box; resize: vertical; }
+.bibliography-import-form > .button { justify-self: start; }
+.bibliography-import-form ul { margin: 0; padding-inline-start: 18px; }

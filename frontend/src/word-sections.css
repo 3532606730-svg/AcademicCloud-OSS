@@ -1,0 +1,16 @@
+.tt-section-preview {
+  display: flex; gap: 16px; align-items: center; padding: 10px 14px;
+  background: var(--wb-subtle); border-radius: 6px; font-variant-numeric: tabular-nums;
+}
+.tt-section-preview svg { width: 116px; max-width: 36%; height: 120px; flex: none; }
+.tt-section-preview p { margin-top: 5px; font-size: 12px; }
+.tt-sections .tt-format-grid > button { align-self: end; }
+.tt-section-widths { display: grid; gap: 8px; max-height: 32vh; overflow-y: auto; padding: 3px; }
+.tt-section-widths .tt-format-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.tt-page-break[data-section-kind] {
+  height: 7px; border-block: 1px solid var(--wb-accent, #24589a); background: var(--wb-accent-soft);
+  cursor: pointer;
+}
+.tt-page-break[data-section-kind="continuous"] { border-block-style: dashed; }
+.tt-page-break[data-section-kind="nextColumn"] { border-block-style: dotted; }
+.tt-page-break.ProseMirror-selectednode { outline: 2px solid var(--wb-accent, #24589a); outline-offset: 3px; }

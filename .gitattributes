@@ -1,0 +1,11 @@
+# Hash-verified production scripts must stay byte-stable in the working tree:
+# force LF on checkout regardless of core.autocrlf so the independently pinned
+# SHA-256 identities remain reproducible on this Windows repository host.
+*.ps1 text eol=lf
+*.sh  text eol=lf
+
+# Generated schema SQL preserves historical sqlite_master bytes and pinned checksums.
+database/migrations/consolidated/*.sql -text
+
+# Preserve the exact bytes of the pinned upstream Node distribution licence.
+desktop/licenses/node-v24.16.0.txt -text whitespace=-space-before-tab

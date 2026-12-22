@@ -1,0 +1,39 @@
+.workstation-activity {
+  width: min(45rem, calc(100vw - 2rem));
+  max-height: min(46rem, 88dvh);
+  box-sizing: border-box;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  color: var(--theme-text, var(--text));
+  background: var(--theme-surface, var(--surface));
+  font-size: 14px;
+  line-height: 1.55;
+}
+.workstation-activity::backdrop { background: #0b172c66; }
+.workstation-activity > header, .workstation-activity__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-block: 12px;
+}
+.workstation-activity > header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding-inline: 20px;
+  border-bottom: 1px solid var(--line);
+  background: inherit;
+}
+.workstation-activity h2 { margin: 0; font-size: 17px; }
+.workstation-activity__body { padding: 4px 20px 16px; overflow-wrap: anywhere; }
+.workstation-activity__row + .workstation-activity__row { border-top: 1px solid var(--line); }
+.workstation-activity__row > :first-child { min-width: 0; overflow-wrap: anywhere; }
+.workstation-activity__actions, .workstation-activity nav { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.workstation-activity__meta { color: var(--text-muted); font-size: 12px; }
+.workstation-activity :is(input, select) { min-width: 0; max-width: 100%; box-sizing: border-box; }
+.workstation-activity .button { white-space: nowrap; }
+@media (max-width: 560px) {
+  .workstation-activity__row { flex-wrap: wrap; gap: 6px; }
+}

@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "label": "Library of Congress Digitized Archives (IIIF 3.0)",
+  "baseUrl": "https://www.loc.gov",
+  "search": {
+    "method": "GET",
+    "path": "/search/",
+    "params": { "q": "{query}", "fo": "json", "c": "{pageSize}", "fa": "digitized:true" },
+    "pageSize": 20,
+    "pagination": { "kind": "none" },
+    "maxPages": 1,
+    "auth": { "kind": "none" }
+  },
+  "results": {
+    "items": "/results",
+    "total": "/pagination/of",
+    "fields": {
+      "id": "/id",
+      "title": "/title",
+      "date": "/date",
+      "url": "/url",
+      "snippet": "/description/0"
+    }
+  },
+  "licence": { "fulltext": "licensed", "aiProcessing": "allowed", "cache": "none" }
+}

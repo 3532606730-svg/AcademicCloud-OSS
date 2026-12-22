@@ -1,0 +1,3 @@
+/* First paint only; the application palette is maintained in src/theme-tokens.css. */
+html { background: #f7f7f5; color: #292927; color-scheme: light; }
+html[data-theme="dark"] { background: #202020; color: #e7e7e5; color-scheme: dark; }

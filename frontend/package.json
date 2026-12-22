@@ -1,0 +1,60 @@
+{
+  "name": "@academiccloud/frontend",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0 <25"
+  },
+  "scripts": {
+    "predev": "npm run build --workspace @academiccloud/compute-contracts",
+    "dev": "vite",
+    "typecheck": "tsc --noEmit -p tsconfig.app.json && tsc --noEmit -p tsconfig.node.json",
+    "prebuild": "npm run build --workspace @academiccloud/compute-contracts",
+    "build": "node --run build:app",
+    "build:app": "npm run typecheck && npm run build:drive && npm run build:workstation && npm run build:offline",
+    "build:drive": "vite build",
+    "build:offline": "vite build --config vite.offline.config.ts",
+    "build:workstation": "vite build --config vite.workstation.config.ts",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@tiptap/extension-character-count": "^3.35.1",
+    "@tiptap/extension-color": "^3.35.1",
+    "@tiptap/extension-font-family": "^3.35.1",
+    "@tiptap/extension-highlight": "^3.35.1",
+    "@tiptap/extension-image": "^3.35.1",
+    "@tiptap/extension-link": "^3.35.1",
+    "@tiptap/extension-table": "^3.35.1",
+    "@tiptap/extension-table-cell": "^3.35.1",
+    "@tiptap/extension-table-header": "^3.35.1",
+    "@tiptap/extension-table-row": "^3.35.1",
+    "@tiptap/extension-text-align": "^3.35.1",
+    "@tiptap/extension-text-style": "^3.35.1",
+    "@tiptap/extension-underline": "^3.35.1",
+    "@tiptap/extensions": "^3.35.1",
+    "@tiptap/pm": "^3.35.1",
+    "@tiptap/react": "^3.35.1",
+    "@tiptap/starter-kit": "^3.35.1",
+    "pdfjs-dist": "6.2.108",
+    "prosemirror-search": "1.1.1",
+    "react": "^19.2.8",
+    "react-dom": "^19.2.8",
+    "react-markdown": "10.1.0",
+    "remark-gfm": "4.0.1",
+    "spark-md5": "^3.0.2"
+  },
+  "devDependencies": {
+    "@testing-library/jest-dom": "^7.0.1",
+    "@testing-library/react": "^16.3.2",
+    "@testing-library/user-event": "^14.6.4",
+    "@types/react": "^19.2.18",
+    "@types/react-dom": "^19.2.4",
+    "@types/spark-md5": "^3.0.5",
+    "@vitejs/plugin-react": "^6.0.5",
+    "jsdom": "^30.0.1",
+    "vite": "^8.2.4",
+    "vitest": "^4.1.11"
+  },
+  "license": "AGPL-3.0-only"
+}

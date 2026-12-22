@@ -1,0 +1,11 @@
+:root[data-desktop-font="system"] {
+  --font-ui: system-ui, "Microsoft YaHei UI", sans-serif;
+  --wb-font: var(--font-ui);
+}
+:root[data-desktop-motion="reduce"] *,
+:root[data-desktop-motion="reduce"] *::before,
+:root[data-desktop-motion="reduce"] *::after {
+  animation-duration: .01ms !important;
+  transition-duration: .01ms !important;
+  scroll-behavior: auto !important;
+}

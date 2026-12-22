@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>采集文献 · AcademicCloud</title>
+<style>
+  :root {color-scheme:light dark;font:13px/1.5 system-ui,sans-serif}
+  body {width:320px;padding:14px;margin:0} h1 {font-size:16px;margin:0 0 10px}
+  label {display:grid;gap:3px;margin-block:8px} input,textarea,button {font:inherit;box-sizing:border-box;padding:5px 8px}
+  textarea {resize:vertical} button {margin-top:6px} [role=status]:empty {display:none}
+</style>
+<h1>采集文献</h1>
+<form>
+  <label>题名<input name="title" required maxlength="300"></label>
+  <label>来源网址<input name="url" required type="url" maxlength="1024"></label>
+  <label>作者（每行一位）<textarea name="authors" rows="2" maxlength="2400"></textarea></label>
+  <label>年份<input name="year" pattern="[0-9]{4}" maxlength="4" inputmode="numeric"></label>
+  <label>DOI<input name="doi" maxlength="160"></label>
+  <label>ISBN<input name="isbn" maxlength="64"></label>
+  <label>选区摘录<textarea name="excerpt" rows="3" maxlength="1000"></textarea></label>
+  <button type="submit" disabled>保存书目文件</button>
+</form>
+<p role="status"></p>
+<script src="popup.js"></script>
+</html>

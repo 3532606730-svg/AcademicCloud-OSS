@@ -1,0 +1,52 @@
+{
+  "name": "academiccloud",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "node": ">=24.0.0 <25",
+    "npm": "11.19.1"
+  },
+  "packageManager": "npm@11.19.1",
+  "allowScripts": {
+    "argon2@0.45.1": true,
+    "better-sqlite3@13.0.3": false,
+    "esbuild@0.28.2": true,
+    "fsevents@2.3.3": true
+  },
+  "workspaces": [
+    "compute-contracts",
+    "backend",
+    "frontend",
+    "compute"
+  ],
+  "scripts": {
+    "predev": "npm run build --workspace @academiccloud/compute-contracts",
+    "dev": "concurrently --kill-others-on-fail --names api,web --prefix-colors blue,green \"cd backend && node --run dev\" \"cd frontend && node --run dev\"",
+    "dev:backend": "npm run dev --workspace @academiccloud/backend",
+    "dev:frontend": "npm run dev --workspace @academiccloud/frontend",
+    "db:migrate": "npm run db:migrate --workspace @academiccloud/backend",
+    "db:migrate:prod": "npm run db:migrate:prod --workspace @academiccloud/backend --",
+    "db:initialize": "npm run db:initialize --workspace @academiccloud/backend --",
+    "db:initialize:prod": "npm run db:initialize:prod --workspace @academiccloud/backend --",
+    "maintenance": "npm run maintenance --workspace @academiccloud/backend --",
+    "maintenance:prod": "npm run maintenance:prod --workspace @academiccloud/backend --",
+    "auth:benchmark": "npm run auth:benchmark --workspace @academiccloud/backend",
+    "backup": "npm run backup --workspace @academiccloud/backend --",
+    "backup:prod": "npm run backup:prod --workspace @academiccloud/backend --",
+    "account:provision": "npm run account:provision --workspace @academiccloud/backend --",
+    "account:provision:prod": "npm run account:provision:prod --workspace @academiccloud/backend --",
+    "ops:recovery": "npm run ops:recovery --workspace @academiccloud/backend --",
+    "ops:recovery:prod": "npm run ops:recovery:prod --workspace @academiccloud/backend --",
+    "test:ops": "node --test scripts/*.test.mjs",
+    "typecheck": "node scripts/dev/local-temp.mjs npm run typecheck --workspaces",
+    "test": "node scripts/check-empty-catalogues.mjs && node --test scripts/*.test.mjs backend/test/deployment/artifacts.test.ts && node --import tsx --test backend/test/research-sources/optional-catalogues.test.ts",
+    "build": "node scripts/dev/local-temp.mjs node scripts/dev/check-workspaces.mjs build"
+  },
+  "devDependencies": {
+    "concurrently": "^10.0.6",
+    "es-module-lexer": "2.3.1",
+    "esbuild": "0.28.2",
+    "typescript": "^7.0.2"
+  },
+  "license": "AGPL-3.0-only"
+}

@@ -1,0 +1,108 @@
+/* Three controlled prototype variants. No remote font/CDN request at runtime.
+   The two renamed OFL subsets preserve Latin/Greek/Cyrillic and 400–600 weights.
+   CJK, Arabic, Tibetan and Mongolian use verified installed Windows faces.
+   Source/license/cmap evidence: docs/evidence/zotero-typography-20261017.md. */
+@font-face {
+  font-family: "AC Interface Sans";
+  src: url("/prototype-fonts/ac-interface-sans.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 400 600;
+  font-display: swap;
+  unicode-range: U+0020-024F, U+0300-052F, U+1D00-1FFF, U+2000-206F, U+20A0-20CF, U+2113, U+2122, U+2212;
+}
+@font-face {
+  font-family: "AC Research Sans";
+  src: url("/prototype-fonts/ac-research-sans.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 400 600;
+  font-display: swap;
+  unicode-range: U+0020-024F, U+0300-052F, U+1D00-1FFF, U+2000-206F, U+20A0-20CF, U+2113, U+2122, U+2212;
+}
+@font-face {
+  font-family: "AC Noto SC Local";
+  src: local("Noto Sans SC"), local("NotoSansSC-Thin");
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range: U+2E80-2FFF, U+3000-30FF, U+31F0-31FF, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FE10-FE1F, U+FE30-FE4F, U+FF00-FFEF, U+20000-323AF;
+}
+@font-face {
+  font-family: "AC Arabic Local";
+  src: local("Segoe UI"), local("SegoeUI");
+  font-style: normal;
+  font-weight: 400;
+  unicode-range: U+0600-06FF, U+0750-077F, U+08A0-08FF, U+200C-200D, U+FB50-FDFF, U+FE70-FEFF;
+}
+@font-face {
+  font-family: "AC Tibetan Local";
+  src: local("Microsoft Himalaya");
+  font-style: normal;
+  font-weight: 400;
+  unicode-range: U+0F00-0FFF;
+}
+@font-face {
+  font-family: "AC Mongolian Local";
+  src: local("Mongolian Baiti"), local("MongolianBaiti");
+  font-style: normal;
+  font-weight: 400;
+  unicode-range: U+1800-18AF, U+200C-200D, U+202F;
+}
+
+.zotero-prototype {
+  --ui-font: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  --ui-size: 13px;
+  --ui-line: 1.45;
+  --ui-row: 28px;
+  --ui-weight-regular: 400;
+  --ui-weight-medium: 500;
+  --ui-weight-semibold: 600;
+  --zp-font-mongolian: "AC Mongolian Local", "Mongolian Baiti", serif;
+  --zp-font-tibetan: "AC Tibetan Local", "Microsoft Himalaya", serif;
+  --zp-font-arabic: "AC Arabic Local", "Segoe UI", Tahoma, sans-serif;
+  font-family: var(--ui-font);
+  font-size: var(--ui-size);
+  line-height: var(--ui-line);
+  font-weight: var(--ui-weight-regular);
+  font-synthesis: none;
+  font-optical-sizing: none;
+  font-kerning: normal;
+  letter-spacing: normal;
+}
+.zotero-prototype[data-font="system"] {
+  --ui-font: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+}
+.zotero-prototype[data-font="inter"] {
+  --ui-font: "AC Interface Sans", "AC Noto SC Local", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+}
+.zotero-prototype[data-font="source"] {
+  --ui-font: "AC Research Sans", "AC Noto SC Local", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+}
+.zotero-prototype :where(button, input, select, textarea) {
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  font-synthesis: none;
+  letter-spacing: normal;
+}
+.zotero-prototype :where([data-script="arabic"], [lang="ar"], [lang="fa"]) {
+  font-family: var(--zp-font-arabic);
+  direction: rtl;
+  unicode-bidi: isolate;
+  letter-spacing: normal;
+  line-height: 1.65;
+}
+.zotero-prototype :where([data-script="tibetan"], [lang="bo"]) {
+  font-family: var(--zp-font-tibetan);
+  unicode-bidi: isolate;
+  line-height: 1.8;
+  letter-spacing: normal;
+}
+.zotero-prototype :where([data-script="mongolian"], [lang="mn-Mong"]) {
+  font-family: var(--zp-font-mongolian);
+  writing-mode: vertical-lr;
+  text-orientation: mixed;
+  direction: ltr;
+  unicode-bidi: isolate;
+  line-height: 1.65;
+  letter-spacing: normal;
+}

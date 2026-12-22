@@ -1,0 +1,12 @@
+.desktop-local-research { width: min(40rem, calc(100vw - 2rem)); max-height: 90dvh; overflow: auto; border: 1px solid var(--theme-border, #d5e0ed); border-radius: .75rem; padding: 1rem; color: var(--theme-text, #182436); background: var(--theme-surface, #fff); }
+.desktop-local-research::backdrop { background: #17233555; }
+.desktop-local-research header, .desktop-local-research nav, .desktop-local-research-actions { display: flex; align-items: center; gap: .45rem; flex-wrap: wrap; }
+.desktop-local-research header { justify-content: space-between; margin-bottom: .6rem; }
+.desktop-local-research h2 { margin: 0; font-size: 1.18rem; }
+.desktop-local-research fieldset { display: grid; gap: .6rem; padding: 0; margin: .75rem 0; min-width: 0; border: 0; }
+.desktop-local-research label { display: grid; gap: .2rem; }
+.desktop-local-research .desktop-local-research-check { display: flex; align-items: center; gap: .4rem; }
+.desktop-local-research-check > input[type="checkbox"] { flex: none; width: 1em; height: 1em; margin: 0; }
+.desktop-local-research label > :is(input:not([type=checkbox]), textarea, select) { width: 100%; padding: .35rem; font: inherit; }
+.desktop-local-research textarea { resize: vertical; }
+.desktop-local-research section { padding-top: .65rem; margin-top: .65rem; border-top: 1px solid var(--theme-border, #d5e0ed); overflow-wrap: anywhere; }

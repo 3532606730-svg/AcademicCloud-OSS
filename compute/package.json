@@ -1,0 +1,33 @@
+{
+  "name": "@academiccloud/compute",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0 <25"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "build": "tsc -p tsconfig.build.json",
+    "worker": "npm run build --workspace @academiccloud/compute-contracts && tsx src/main.ts",
+    "worker:prod": "node dist/main.js",
+    "worker:local:prod": "node dist/local-pull-main.js",
+    "member:ocr": "tsx src/member-ocr-main.ts",
+    "member:ocr:prod": "node dist/member-ocr-main.js",
+    "member:ocr:kit": "node scripts/build-member-ocr-kit.mjs",
+    "catalog:export": "tsx src/catalog-batch-export.ts",
+    "catalog:bridge": "tsx src/catalog-bridge.ts",
+    "catalog:bridge:prod": "node dist/catalog-bridge.js"
+  },
+  "dependencies": {
+    "@academiccloud/compute-contracts": "0.1.0",
+    "@napi-rs/canvas": "1.0.7",
+    "franc": "6.2.0",
+    "pdfjs-dist": "6.2.108"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "tsx": "^4.23.12"
+  },
+  "license": "AGPL-3.0-only"
+}

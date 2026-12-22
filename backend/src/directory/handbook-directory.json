@@ -1,0 +1,34 @@
+{
+  "source": {
+    "title": "Synthetic example",
+    "compiler": "AcademicCloud",
+    "pages": 1
+  },
+  "outline": [
+    {
+      "name": "Demo",
+      "sections": [
+        {
+          "name": "Example",
+          "subs": []
+        }
+      ]
+    }
+  ],
+  "entries": [
+    {
+      "id": "hb-0000000000",
+      "name": "Synthetic entry (offline example)",
+      "urls": [
+        "https://example.invalid/"
+      ],
+      "places": [
+        {
+          "chapter": "Demo",
+          "section": "Example",
+          "page": 1
+        }
+      ]
+    }
+  ]
+}

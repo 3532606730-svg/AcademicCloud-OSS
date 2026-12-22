@@ -1,0 +1,7 @@
+{"version":1,"label":"OpenAlex","baseUrl":"https://api.openalex.org",
+ "search":{"method":"GET","path":"/works","params":{"search":"{query}","per-page":"{pageSize}","page":"{page}"},
+  "pageSize":25,"pagination":{"kind":"page","first":1},"maxPages":2,"auth":{"kind":"none"}},
+ "results":{"items":"/results","total":"/meta/count",
+  "fields":{"id":"/id","title":"/display_name","creators":{"each":"/authorships","join":["/author/display_name"]},
+   "date":"/publication_year","container":"/primary_location/source/display_name","doi":"/doi","url":"/primary_location/landing_page_url"}},
+ "licence":{"fulltext":"link","aiProcessing":"allowed","cache":"none"}}

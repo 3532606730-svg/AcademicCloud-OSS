@@ -1,0 +1,36 @@
+.library-device-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 8px 16px;
+  font-size: 13px;
+  color: var(--wb-text-2, var(--muted));
+}
+.shared-library-panel > .shared-library-members:has(.library-submissions) {
+  margin: 0;
+  padding: 0 16px;
+  background: var(--wb-surface, white);
+  border-top: 1px solid var(--wb-line, var(--line));
+}
+.library-submissions summary { cursor: pointer; padding: 10px 0; font-size: 14px; font-weight: 600; }
+.library-submissions summary span { margin-inline-start: 12px; color: var(--wb-text-2, var(--muted)); font-weight: 400; font-size: 12px; }
+.library-submissions .shared-library-member-list { max-height: min(22vh, 180px); overflow: auto; }
+.library-submissions .shared-library-member { padding-block: 6px; }
+.library-submissions strong { font-size: 13px; }
+html .app-shell--workbench .workspace:has(.workstation-library-home):has(.library-workbench-table) { overflow-y: auto; }
+html .app-shell--workbench .workspace:has(.workstation-library-home) .shared-library-panel:has(.library-workbench-table) {
+  min-height: min-content;
+}
+/* A long catalogue must not contribute all its rows to the home panel's min-content height. */
+html .app-shell--workbench .workspace:has(.workstation-library-home) .shared-library-panel > section > .library-workbench-table {
+  min-height: 170px;
+  flex: 1 1 0;
+  height: auto;
+}
+
+.contribution-checks { display: grid; gap: 0.55rem; padding: 0.85rem; overflow-wrap: anywhere; background: var(--surface); }
+.contribution-checks p, .contribution-checks ul { margin-block: 0; }
+.contribution-checks textarea { display: block; width: 100%; box-sizing: border-box; }
+.contribution-checks pre { white-space: pre-wrap; max-height: 14rem; overflow: auto; }
+.contribution-checks button { justify-self: start; }

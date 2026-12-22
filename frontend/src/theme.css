@@ -1,0 +1,231 @@
+@import "./theme-tokens.css";
+
+/* Reuse the workbench's existing surface/interaction rules across Library, Research and dialogs. */
+html:root[data-theme] {
+  --wb-frame: var(--theme-frame);
+  --wb-rail: var(--theme-rail);
+  --wb-surface: var(--theme-surface);
+  --wb-subtle: var(--theme-subtle);
+  --wb-sunken: var(--theme-sunken);
+  --wb-hover: var(--theme-hover);
+  --wb-line: var(--theme-border);
+  --wb-line-soft: var(--theme-border-soft);
+  --wb-line-strong: var(--theme-border-strong);
+  --wb-text: var(--theme-text);
+  --wb-text-2: var(--theme-text-secondary);
+  --wb-text-3: var(--theme-text-muted);
+  --wb-accent: var(--theme-accent);
+  --wb-accent-hover: var(--theme-accent-hover);
+  --wb-accent-soft: var(--theme-accent-soft);
+  --wb-accent-ink: var(--theme-accent-ink);
+  --wb-row-hover: var(--theme-row-hover);
+  --wb-row-selected: var(--theme-selected);
+  --wb-row-selected-active: var(--theme-selected-active);
+  --wb-danger: var(--theme-danger);
+  --wb-danger-soft: var(--theme-danger-soft);
+  --wb-danger-line: var(--theme-danger-border);
+  --wb-shadow-menu: var(--theme-shadow-menu);
+  --wb-shadow-dialog: var(--theme-shadow-dialog);
+  --wb-focus: 0 0 0 2px var(--theme-surface), 0 0 0 4px var(--theme-focus);
+  --brass: var(--theme-warning);
+  --border: var(--theme-border);
+  --accent: var(--theme-accent);
+  --accent-soft: var(--theme-accent-soft);
+  --accent-ink: var(--theme-accent-ink);
+  --danger-bg: var(--theme-danger-soft);
+  --danger-fg: var(--theme-danger);
+  --surface: var(--theme-surface);
+  --surface-elevated: var(--theme-subtle);
+  --surface-subtle: var(--theme-subtle);
+  --surface-muted: var(--theme-sunken);
+  --hover: var(--theme-hover);
+  --text: var(--theme-text);
+  --text-muted: var(--theme-text-muted);
+  --paper-bg: #ffffff;
+  --paper-ink: #111827;
+  --paper-border: #cbd5e1;
+  --success: var(--theme-success);
+  color: var(--theme-text);
+  background: var(--theme-rail);
+  accent-color: var(--theme-accent);
+}
+
+/* Fill the remaining fixed-color surfaces without changing layout or media pixels. */
+html:root[data-theme="dark"] body { background: var(--theme-rail); color: var(--theme-text); }
+html:root[data-theme="dark"] dialog { color: var(--theme-text); background: var(--theme-surface); border-color: var(--theme-border-strong); }
+html:root[data-theme="dark"] dialog::backdrop { background: rgb(3 7 15 / 62%); }
+html:root[data-theme="dark"] :is(.button, input, select, textarea):hover:not(:disabled) { border-color: var(--theme-border-strong); }
+html:root[data-theme="dark"] :is(.workbench-inspector, .account-popover, .row-menu, .library-search-filter-dialog) { background-color: var(--theme-surface); color: var(--theme-text); border-color: var(--theme-border); }
+html:root[data-theme="dark"] .button--primary { color: var(--theme-on-accent); }
+html:root[data-theme="dark"] :is(.alert--error, [role="alert"]) { color: var(--theme-danger); }
+html:root[data-theme="dark"] .alert--success { color: var(--theme-success); background: var(--theme-success-soft); border-color: var(--theme-success); }
+html:root[data-theme="dark"] :is(input, select, textarea):disabled { color: var(--theme-text-muted); background-color: var(--theme-sunken); opacity: .7; }
+html:root[data-theme="dark"] :is(input, textarea)::placeholder { color: var(--theme-text-muted); opacity: 1; }
+html:root[data-theme="dark"] a { color: var(--theme-link); }
+
+/* AI surfaces were deliberately neutral in H4v and used literal light greys. */
+html:root[data-theme="dark"] :is(.ai-settings, .research-assistant, .library-text-results, .pdf-reader__panel) {
+  color: var(--theme-text);
+  border-color: var(--theme-border);
+}
+html:root[data-theme="dark"] :is(.ai-settings, .research-assistant, .library-text-results, .pdf-reader__panel) :is(p, small, label, summary, li, th, td, fieldset, header) { border-color: var(--theme-border); }
+html:root[data-theme="dark"] :is(.ai-settings-header p, .ai-settings label, .ai-settings .ai-settings-hint, .ai-settings-profile span,
+  .ai-settings-credential p, .ai-usage-approval p, .ai-settings-roles > p, .ai-settings-lifecycle small, .ai-usage-runs li, .ai-usage-table th,
+  .ai-presets-list span, .ai-presets-list small, .ai-presets > p, .ai-presets-editor small, .ai-setup-field, .ai-setup-problems, .ai-capability-probes p, .ai-capability-probe-notes,
+  .ai-model-discovery > p, .ra-scope, .ra-meta, .ra-welcome p, .reader-ai-source, .reader-ai-notes, .reader-ai-disclosure, .reader-ai-meta,
+  .reader-ai-source small, .reader-ask label, .reader-ask-sources small, .library-text-snippet,
+  .research-assistant .ra-note, .research-assistant .ra-question) { color: var(--theme-text-secondary); }
+html:root[data-theme="dark"] :is(.ai-settings-profiles, .ai-settings .ai-settings-feedback, .ai-settings .ai-settings-discard,
+  .ai-setup-guide, .ai-capability-probe, .ai-capability-probe-pending, .ai-model-discovery-list, .ai-presets-list li,
+  .reader-ai-source) { background: var(--theme-subtle); border-color: var(--theme-border); }
+html:root[data-theme="dark"] :is(.ai-setup-providers li, .ai-settings .ai-settings-profile[aria-pressed="true"]) { background: var(--theme-surface); border-color: var(--theme-border-strong); }
+html:root[data-theme="dark"] .ai-settings .ai-settings-profile:hover:not(:disabled) { background: var(--theme-hover); }
+html:root[data-theme="dark"] body :is(.ai-settings, .research-assistant, .library-text-results, .pdf-reader__panel, .database-directory, .research-sources)
+  :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"]), select, textarea) { color: var(--theme-text); background-color: var(--theme-sunken); border-color: var(--theme-border-strong); }
+html:root[data-theme="dark"] :is(.ai-settings, .research-assistant, .library-text-results, .pdf-reader__panel) button { color: var(--theme-text-secondary); background-color: var(--theme-surface); border-color: var(--theme-border-strong); }
+html:root[data-theme="dark"] :is(.ai-settings, .research-assistant, .library-text-results, .pdf-reader__panel) button:hover:not(:disabled) { color: var(--theme-text); background-color: var(--theme-hover); border-color: var(--theme-border-strong); }
+html:root[data-theme="dark"] :is(.ai-settings, .research-assistant, .library-text-results, .pdf-reader__panel) .button--quiet { background-color: transparent; border-color: transparent; }
+html:root[data-theme="dark"] :is(.ai-settings, .research-assistant, .library-text-results, .pdf-reader__panel)
+  :is(.button--primary, .ra-submit, .reader-ask-submit) { background-color: var(--theme-accent); color: var(--theme-on-accent); border-color: var(--theme-accent); }
+html:root[data-theme="dark"] :is(.ai-settings, .research-assistant, .library-text-results, .pdf-reader__panel)
+  :is(.button--primary, .ra-submit, .reader-ask-submit):hover:not(:disabled) { background-color: var(--theme-accent-hover); color: var(--theme-on-accent); }
+html:root[data-theme="dark"] :is(.reader-ai-output, .ra-output, .ai-model-discovery-list code, .ai-setup-field code) { color: var(--theme-text); }
+html:root[data-theme="dark"] .research-assistant .ra-welcome h3 { color: var(--theme-text); }
+html:root[data-theme="dark"] :is(.reader-ask-question, .research-assistant .ra-asked) { color: var(--theme-text); background: var(--theme-accent-soft); }
+html:root[data-theme="dark"] :is(.reader-ask-citation, .ai-capability-probe-state, .ai-setup-field code) { background: var(--theme-subtle); color: var(--theme-link); }
+html:root[data-theme="dark"] :is(.ai-capability-probe-state--supported) { background: var(--theme-success-soft); color: var(--theme-success); }
+html:root[data-theme="dark"] :is(.ai-capability-probe-state--unsupported, .ai-capability-probe-state--temporary_failure) { background: var(--theme-danger-soft); color: var(--theme-danger); }
+html:root[data-theme="dark"] :is(.ra-warning, .reader-ai-warning, .library-text-ocr, .pdf-reader__recognized-status, .dbd-warning) { color: var(--theme-warning); }
+html:root[data-theme="dark"] :is(.library-text-ocr, .pdf-reader__recognized-status) { background: var(--theme-warning-soft); border-color: var(--theme-warning-border); }
+html:root[data-theme="dark"] .library-text-snippet mark { background: var(--theme-warning-soft); color: var(--theme-warning); }
+html:root[data-theme="dark"] :is(.ai-settings, .research-assistant, .library-text-results, .pdf-reader__panel) [role="alert"] { color: var(--theme-danger); }
+html:root[data-theme="dark"] :is(.ai-settings, .research-assistant, .library-text-results, .pdf-reader__panel) :is(button, input, textarea, select, a, summary):focus-visible { outline: 2px solid var(--theme-focus); outline-offset: 2px; }
+
+/* Database directory and Reader chrome; page pixels and thumbnails remain original. */
+html:root[data-theme="dark"] :is(.dbd-group h3, .dbd-toolbar) { background: var(--theme-surface); border-color: var(--theme-border); }
+html:root[data-theme="dark"] :is(.dbd-header, .dbd-source, .dbd-group li) { border-color: var(--theme-border); }
+html:root[data-theme="dark"] :is(.dbd-toolbar label, .dbd-meta, .dbd-count, .dbd-message, .dbd-source, .dbd-group h3 span) { color: var(--theme-text-secondary); }
+html:root[data-theme="dark"] .research-sources button { color: var(--theme-text); background: var(--theme-subtle); border-color: var(--theme-border-strong); }
+html:root[data-theme="dark"] .research-sources button:hover:not(:disabled) { background: var(--theme-hover); border-color: var(--theme-accent); }
+html:root[data-theme="dark"] :is(.research-sources header, .rs-section, .rs-advanced) { border-color: var(--theme-border); }
+html:root[data-theme="dark"] :is(.rs-start-choices small, .rs-start p, .rs-layout nav small, .rs-hint, .rs-help, .research-sources .rs-check) { color: var(--theme-text-secondary); }
+html:root[data-theme="dark"] :is(.rs-feedback, .rs-start-choices button) { color: var(--theme-text); background: var(--theme-subtle); border-color: var(--theme-border); }
+html:root[data-theme="dark"] .rs-feedback--error { color: var(--theme-danger); background: var(--theme-danger-soft); border-color: var(--theme-danger-border); }
+html:root[data-theme="dark"] :is(.rs-notice, .external-source-status[data-status="ok"]) { color: var(--theme-success); background-color: var(--theme-success-soft); }
+html:root[data-theme="dark"] .external-source-status:not([data-status="ok"]):not([data-status="no_results"]):not([data-status="cancelled"]) { color: var(--theme-warning); background-color: var(--theme-warning-soft); }
+html:root[data-theme="dark"] :is(.research-sources .rs-add[aria-pressed="true"], .rs-layout nav li button[aria-pressed="true"], .private-resource-tags li > button[aria-pressed="true"]) { background: var(--theme-accent-soft); color: var(--theme-accent-ink); }
+html:root[data-theme="dark"] :is(.pdf-reader__body, .pdf-reader__viewport) { background: var(--theme-sunken); }
+html:root[data-theme="dark"] :is(.pdf-reader__loading, .pdf-thumbnails__range) { color: var(--theme-text-secondary); background: var(--theme-subtle); border-color: var(--theme-border); }
+html:root[data-theme="dark"] :is(.pdf-thumbnails__range span, .pdf-thumbnails__status, .pdf-thumbnails__error) { color: var(--theme-text-secondary); }
+html:root[data-theme="dark"] .pdf-thumbnails__page[aria-current="page"] { color: var(--theme-accent-ink); background: var(--theme-accent-soft); border-color: var(--theme-accent); }
+html:root[data-theme="dark"] .pdf-reader__sheet { background: #fff; color-scheme: only light; }
+/* Never apply color filters, blend modes or forced background colors to canvas, images or covers. */
+
+/* Desktop polish: restrained surface depth, frosted modal backdrops, and state continuity. */
+dialog::backdrop {
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+html:root[data-theme="dark"] dialog {
+  box-shadow: var(--theme-shadow-dialog);
+}
+@media (prefers-reduced-motion: no-preference) {
+  dialog[open]:not(.dw-panel) {
+    animation: ac-dialog-in var(--dur-normal, 220ms) var(--ease-decel, cubic-bezier(0.16, 1, 0.3, 1));
+  }
+  /* Scaling a dialog makes it the containing block of the fixed assistant.
+     Fade these dialogs without moving the dock away from the viewport. */
+  dialog[open]:is([data-assistant], :has(> .studio-layout[data-assistant])) {
+    animation-name: ac-backdrop-in;
+  }
+  dialog[open]:not(.dw-panel)::backdrop {
+    animation: ac-backdrop-in var(--dur-fast, 150ms) var(--ease-standard, ease-out);
+  }
+  html :is(.account-popover, .row-menu, .library-search-filter-dialog, .ga-composer-options-panel) {
+    transform-origin: top right;
+    animation: ac-popover-in var(--dur-fast, 150ms) var(--ease-decel, cubic-bezier(0.16, 1, 0.3, 1));
+  }
+  .ga-composer-options-panel {
+    transform-origin: bottom left;
+  }
+}
+@keyframes ac-dialog-in {
+  from { opacity: 0; transform: scale(0.982); }
+  to { opacity: 1; transform: scale(1); }
+}
+@keyframes ac-backdrop-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes ac-popover-in {
+  from { opacity: 0; transform: scale(0.97); }
+  to { opacity: 1; transform: scale(1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  dialog[open], dialog[open]::backdrop,
+  html :is(.account-popover, .row-menu, .library-search-filter-dialog, .ga-composer-options-panel) {
+    animation: none !important;
+    transition: none !important;
+  }
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
+    animation-duration: 0.01ms !important;
+  }
+}
+
+/* Native View Transitions for smooth theme & workspace continuity */
+@media (prefers-reduced-motion: no-preference) {
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
+    animation-duration: 160ms;
+    animation-timing-function: var(--ease-standard, cubic-bezier(0.2, 0, 0, 1));
+  }
+  html[data-transition-kind="theme"]::view-transition-old(root),
+  html[data-transition-kind="theme"]::view-transition-new(root) {
+    animation-duration: 200ms;
+  }
+}
+
+/* Refined thin scrollbars harmonized for native Light & Dark desktop panes.
+   Keep standard scrollbar-width only for non-WebKit engines so Chromium 156
+   renders sleek arrow-free translucent ::-webkit-scrollbar pill thumbs. */
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgb(100 116 139 / 28%) transparent;
+  }
+  html:root[data-theme="dark"] * {
+    scrollbar-color: rgb(148 163 184 / 24%) transparent;
+  }
+}
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgb(100 116 139 / 26%);
+  border: 2px solid transparent;
+  background-clip: content-box;
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgb(71 85 105 / 46%);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+html:root[data-theme="dark"] ::-webkit-scrollbar-thumb {
+  background: rgb(148 163 184 / 22%);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+html:root[data-theme="dark"] ::-webkit-scrollbar-thumb:hover {
+  background: rgb(183 195 214 / 42%);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
+}

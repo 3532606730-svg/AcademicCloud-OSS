@@ -1,0 +1,26 @@
+.word-tool-dialog:has(.research-table-dialog) { --dialog-width:800px; }
+.tt-format.research-table-dialog { padding:0 16px 14px; }
+.tt-format.research-table-dialog > header { padding-inline:0; }
+.research-table-dialog .tt-font-tools label { white-space:nowrap; min-width:0; align-items:center; }
+.research-table-dialog .tt-font-tools input[type=search] { flex:1 1 10em; width:10em; }
+.research-table-dialog fieldset { display:grid; grid-template-columns:minmax(0,1fr); gap:10px; min-width:0; padding:0; margin:0; border:0; }
+.research-table-dialog :is(select,input,textarea) { min-width:0; }
+.research-table-dialog input[type=number] { width:5.5em; }
+.research-table-dialog [inert] { opacity:.6; }
+.research-table-dialog details { border-top:1px solid var(--wb-line); padding-top:6px; }
+.tt-format.research-table-dialog form { display:flex; align-items:center; padding:0; margin-block:6px; }
+.research-table-dialog textarea { flex:1; color:inherit; background:var(--wb-surface); font:inherit; border:1px solid var(--wb-line-strong); }
+.research-table-dialog section .tt-font-tools + .tt-font-tools { margin-top:6px; }
+.research-grid { max-height:28vh; overflow:auto; }
+.research-grid table { width:100%; border-collapse:collapse; }
+.research-grid td { vertical-align:top; border:1px solid var(--wb-line); padding:0; min-width:7em; white-space:pre-wrap; overflow-wrap:anywhere; }
+.research-grid button { width:100%; display:block; text-align:start; border:0; background:transparent; padding:6px; color:inherit; cursor:pointer; font:inherit; }
+.research-grid button:is(:hover,[aria-pressed=true]) { background:var(--wb-accent-soft,#edf3fb); color:var(--wb-accent-ink,#174b80); }
+.research-grid button[aria-pressed=true] { box-shadow:inset 0 0 0 1px var(--wb-accent,#24589a); }
+.research-grid small { display:block; color:var(--wb-text-2); }
+.tt-prosemirror-host .ProseMirror table[data-research-rules] :is(td,th) { border:0 solid currentColor; border-top-width:var(--research-insideH); border-left-width:var(--research-insideV); }
+.tt-prosemirror-host .ProseMirror table[data-research-rules] tr:first-child > * { border-top-width:var(--research-top); }
+.tt-prosemirror-host .ProseMirror table[data-research-rules] tr:first-child + tr > * { border-top-width:var(--research-header); }
+.tt-prosemirror-host .ProseMirror table[data-research-rules] tr:last-child > * { border-bottom-width:var(--research-bottom); }
+.tt-prosemirror-host .ProseMirror table[data-research-rules] tr > :first-child { border-left-width:var(--research-sides); }
+.tt-prosemirror-host .ProseMirror table[data-research-rules] tr > :last-child { border-right-width:var(--research-sides); }

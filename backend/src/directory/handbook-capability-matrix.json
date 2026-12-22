@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "source": "backend/src/directory/handbook-directory.json",
+  "generatedAt": "2026-12-21T00:00:00.000Z",
+  "totalEntries": 1,
+  "summary": {
+    "live_verified": 0,
+    "auth_required": 0,
+    "navigation_only": 0,
+    "unavailable": 1
+  },
+  "entries": [
+    {
+      "handbookId": "hb-0000000000",
+      "name": "Synthetic entry (offline example)",
+      "chapter": "Demo",
+      "section": "Example",
+      "urls": [
+        "https://example.invalid/"
+      ],
+      "status": "unavailable",
+      "catalogKey": null,
+      "relation": "example",
+      "verification": null,
+      "evidence": null,
+      "capabilities": {
+        "bibliographicSearch": "unsupported",
+        "abstractRetrieval": "unsupported",
+        "fulltextSearch": "unsupported",
+        "fulltextRead": "unsupported",
+        "originalAccess": "unsupported",
+        "citationVerification": "unsupported"
+      },
+      "reason": "Synthetic directory, no live source."
+    }
+  ]
+}

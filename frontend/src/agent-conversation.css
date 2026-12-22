@@ -1,0 +1,53 @@
+.agent-dock { display: flex; flex-direction: column; gap: 18px; }
+.agent-manuscript-result { align-items: center; overflow-wrap: anywhere; }
+details.agent-manuscript-result > summary { cursor: pointer; font-size: .9em; color: var(--text-muted); padding-block: 4px; }
+.agent-manuscript-result .tt-output-actions { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.agent-restore-preview { flex: 1 1 100%; min-width: 0; }
+.agent-restore-changes { max-height: min(30vh, 300px); overflow: auto; white-space: pre-wrap; }
+.agent-restore-changes > div { padding-block: 4px; border-block-start: 1px solid var(--wb-line); }
+.agent-dock-loading, .agent-dock-note { margin: 0; color: var(--wb-text-2); font-size: 11px; }
+.agent-dock-error { margin: 0; color: var(--theme-danger, #b4232a); font-size: 12px; }
+.agent-dock-recovery {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--theme-border, var(--wb-line));
+  border-radius: 9px;
+  background: var(--theme-subtle, var(--wb-subtle));
+}
+.agent-dock-recovery > div { display: flex; flex-wrap: wrap; gap: 6px; }
+.agent-dock-recovery button {
+  padding: 6px 10px;
+  border: 1px solid var(--wb-line);
+  transition: background-color var(--dur-fast, 150ms) var(--ease-standard, ease),
+    border-color var(--dur-fast, 150ms) var(--ease-standard, ease);
+}
+.agent-dock-turn { display: flex; flex-direction: column; gap: 4px; }
+.agent-dock-turn--user { align-items: flex-end; }
+.agent-dock-turn--user .agent-dock-body {
+  background: var(--theme-hover);
+  color: var(--wb-text);
+  border-radius: 12px;
+  padding: 10px 14px;
+  max-width: 92%;
+}
+.agent-dock-body { white-space: pre-wrap; overflow-wrap: anywhere; }
+.agent-model-activity { color: var(--wb-text-2); font-size: .94em; line-height: 1.6; overflow-wrap: anywhere; }
+.agent-model-activity .ga-markdown { font: inherit; color: inherit; margin: 0 0 .45em; }
+.agent-model-activity .ga-markdown p { margin: 0; white-space: pre-wrap; }
+.agent-dock-turn[data-state="incomplete"] .agent-dock-body,
+.agent-dock-turn[data-state="failed"] .agent-dock-body { opacity: 0.85; }
+.agent-dock-body .ga-markdown { white-space: normal; }
+@media (prefers-reduced-motion: no-preference) {
+  .agent-dock-turn {
+    animation: agent-turn-enter var(--dur-fast, 150ms) var(--ease-decel, cubic-bezier(0.16, 1, 0.3, 1));
+  }
+}
+@keyframes agent-turn-enter {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .agent-dock-turn { animation: none; }
+  .agent-dock-recovery button { transition: none; }
+}

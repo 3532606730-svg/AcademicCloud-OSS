@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "label": "Europe PMC Open Access",
+  "baseUrl": "https://www.ebi.ac.uk/europepmc/webservices/rest",
+  "search": {
+    "method": "GET",
+    "path": "/search",
+    "params": { "query": "{query}", "format": "json", "resultType": "core", "pageSize": "{pageSize}" },
+    "pageSize": 20,
+    "pagination": { "kind": "none" },
+    "maxPages": 1,
+    "auth": { "kind": "none" }
+  },
+  "results": {
+    "items": "/resultList/result",
+    "total": "/hitCount",
+    "fields": { "id": "/pmcid", "title": "/title", "creators": { "each": "/authorList/author", "join": ["/fullName"] }, "date": "/pubYear", "container": "/journalInfo/journal/title", "doi": "/doi", "snippet": "/abstractText" }
+  },
+  "licence": { "fulltext": "licensed", "aiProcessing": "allowed", "cache": "none" }
+}

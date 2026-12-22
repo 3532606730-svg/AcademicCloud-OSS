@@ -1,0 +1,19 @@
+node_modules/
+dist/
+dist-workstation/
+dist-offline/
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+Thumbs.db
+.vite/
+coverage/
+# Project-scoped temporary files and caches (scripts/dev/local-temp.mjs); never committed, never in %TEMP%.
+.tmp/
+.playwright-cli/
+output/
+database/*.sqlite
+database/*.sqlite-*
+compute/scripts/__pycache__/

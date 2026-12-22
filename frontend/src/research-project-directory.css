@@ -1,0 +1,51 @@
+.ms-projects-layout.ms-projects-layout--research { display:flex; flex-direction:column; overflow:auto; min-width:0; }
+.ms-projects-layout--research .ms-project-main { flex:1 0 auto; overflow:visible; padding:clamp(16px,3vw,42px); }
+.project-directory,
+.ms-projects-layout--research > .project-directory + .ms-project-main {
+  box-sizing:border-box; width:min(100%,1000px); min-width:0; padding:clamp(16px,3vw,42px); align-self:center;
+}
+/* Only the home directory has a sibling inbox. Its expanded toggle already names the section. */
+.ms-projects-layout--research > .project-directory + .ms-project-main { padding-block-start:0; }
+.ms-projects-layout--research > .project-directory + .ms-project-main .ms-row-form:has(> button[aria-expanded="true"]) + .shared-project-inbox > div > h3 { display:none; }
+.project-directory-heading { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+.project-directory-heading h2 { margin:0; font-weight:600; }
+.ms-projects-nav .project-directory-heading h2 { font-size:1rem; }
+.project-directory .ms-inline-form { max-width:36rem; margin-block:16px; }
+.project-directory-heading ~ .ms-inline-form label { display:grid; gap:4px; }
+.project-directory .ms-project-list { margin:18px 0; gap:0; }
+.project-directory .ms-project-item { display:grid; align-items:center; grid-template-columns:minmax(0,1fr) auto; border:0; border-bottom:1px solid var(--wb-line,var(--line)); border-radius:0; padding:12px 8px; }
+.project-directory .ms-project-item strong,.project-activity li strong { overflow-wrap:anywhere; }
+.project-directory .ms-project-item small { grid-column:1; }
+.project-directory .ms-project-item time { grid-column:2; grid-row:1/3; }
+.project-directory time,.project-overview time,.project-activity li small { color:var(--wb-text-2,var(--muted)); font-size:.8rem; }
+.project-directory-back { align-self:flex-start; }
+.project-sharing-layout { display:flex; flex-wrap:wrap; align-items:flex-start; gap:12px 24px; }
+.project-sharing-layout > * { min-width:0; flex:1 1 24rem; }
+.project-sharing-layout > div { flex-basis:100%; }
+.project-sharing-layout > .shared-page-annotations { border-top:0; margin:0; padding:0; justify-items:stretch; }
+.project-sharing-layout .shared-page-compose textarea { width:100%; box-sizing:border-box; resize:vertical; }
+.project-sharing-layout .shared-page-compose .button { justify-self:start; }
+.project-sharing-layout .shared-page-compose label { width:100%; }
+.project-share-members { list-style:none; padding:0; margin:8px 0; }
+.project-share-members li { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding-block:6px; border-bottom:1px solid var(--wb-line,var(--line)); }
+.project-share-members bdi { overflow-wrap:anywhere; }
+.project-share-members small { color:var(--wb-text-2,var(--muted)); }
+.ms-project-header .shared-page-annotations { max-width:48rem; min-width:0; }
+.ms-project-header .member-discussion-messages { max-height:26rem; overflow:auto; padding-inline-start:1.5rem; overflow-wrap:anywhere; }
+.project-activity { margin-block:24px; }
+.project-activity h3 { font-size:1rem; font-weight:600; }
+.project-activity ul { list-style:none; padding:0; margin:0; }
+.project-activity li { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:9px 0; border-bottom:1px solid var(--wb-line,var(--line)); }
+.project-activity li > div { display:grid; min-width:0; gap:2px; }
+.project-activity li button { border:0; padding:0; font:inherit; text-align:start; color:var(--wb-accent,var(--forest)); background:transparent; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; cursor:pointer; }
+.project-activity li button:hover { text-decoration:underline; }
+.project-activity li time { flex-shrink:0; }
+@media (max-width:700px) { .project-directory .ms-project-item { grid-template-columns:1fr; } .project-directory .ms-project-item time { grid-column:auto; grid-row:auto; } }
+
+.project-invite-line { display:flex; flex-wrap:wrap; align-items:flex-end; gap:8px; }
+.project-invite-line label { flex:1 1 15em; margin:0; }
+.project-invite-line > .button { align-self:end; white-space:nowrap; }
+.project-share-options summary { padding-block:6px; cursor:pointer; }
+.ms-sharing-form label.project-discussion-option { display:flex; min-height:34px; align-items:center; gap:8px; }
+.ms-sharing-form .project-discussion-option input[type="checkbox"] { flex:0 0 auto; width:1em; height:1em; margin:0; padding:0; }
+.project-share-tools > .ms-row-form { margin-block:2px 8px; }
