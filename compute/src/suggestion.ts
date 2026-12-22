@@ -94,6 +94,10 @@ export interface PdfTextPage {
   reviewByline?: readonly string[];
   /** Offsets into the original first-page text for native horizontal PDF text runs. */
   nativeLayout?: ReadonlyArray<{ start: number; end: number; y: number; height: number; font: string }>;
+  /** Page type named by the reasoner's page review. Absent when only the text rules ran. */
+  reviewedClass?: PageClass;
+  /** The review named no title page. The document begins here, so its title is sought here. */
+  openingPage?: boolean;
   pageIndex: number;
   text: string;
   evidenceOrigin?: "native_text" | "ocr";

@@ -1,7 +1,6 @@
 import type { PDFDocumentProxy } from "pdfjs-dist";
 
-export const MAX_TEXT_PAGES = 500;
-export const MAX_TEXT_CHARS = 5_000_000;
+export const MAX_TEXT_CHARS = 30_000_000;
 
 class TextDeadline extends Error {}
 const aborted = () => new DOMException("PDF text reading cancelled", "AbortError");
@@ -16,8 +15,8 @@ export async function readPdfPageTexts(document: PDFDocumentProxy, options: {
     || !Number.isSafeInteger(options.maxChars) || options.maxChars < 0 || !Number.isFinite(deadline)) throw new RangeError("Invalid PDF text range or budget");
   if (signal.aborted) throw aborted();
   const pages: Array<{ page: number; text: string }> = [];
-  const last = Math.min(end, start + MAX_TEXT_PAGES - 1), maxChars = Math.min(options.maxChars, MAX_TEXT_CHARS);
-  let reachedLimit = last < end, totalChars = 0;
+  const maxChars = Math.min(options.maxChars, MAX_TEXT_CHARS);
+  let reachedLimit = false, totalChars = 0;
   if (Date.now() > deadline) return { pages, reachedLimit: true };
   let cancelActive: (() => Promise<void>) | null = null;
   let interrupt!: (error: Error) => void;
@@ -29,7 +28,7 @@ export async function readPdfPageTexts(document: PDFDocumentProxy, options: {
   const timer = setTimeout(() => { interrupt(new TextDeadline()); void cancelActive?.(); }, Math.min(2_147_483_647, deadline - Date.now() + 1));
   const wait = <T,>(promise: Promise<T>) => Promise.race([promise, interrupted]);
   try {
-    for (let page = start; page <= last; page++) {
+    for (let page = start; page <= end; page++) {
       if (signal.aborted) throw aborted();
       if (Date.now() > deadline) { reachedLimit = true; break; }
       const pdfPage = await wait(document.getPage(page));
@@ -63,7 +62,7 @@ export async function readPdfPageTexts(document: PDFDocumentProxy, options: {
       pages.push({ page, text });
       onPage?.(page);
       if (pageLimited) { reachedLimit = true; break; }
-      if (page < last) await wait(new Promise<void>((resolve) => setTimeout(resolve, 0)));
+      if (page < end) await wait(new Promise<void>((resolve) => setTimeout(resolve, 0)));
     }
   } catch (error) {
     if (!(error instanceof TextDeadline)) throw error;

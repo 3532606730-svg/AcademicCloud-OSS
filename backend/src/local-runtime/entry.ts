@@ -94,9 +94,9 @@ process.on("message", async raw => {
       const { request, after } = msg.input as { request: unknown; after?: string };
       value = workstation.readerPageTargets(request, after);
     }
-    else if ((msg.action === "collection-reference" || msg.action === "collection-ids") && workstation) {
+    else if ((msg.action === "collection-reference" || msg.action === "personal-records") && workstation) {
       const {resourceId,grant} = msg.input as {resourceId:string;grant:import("./reader.js").HoldingProof};
-      value = msg.action === "collection-reference" ? workstation.registerCollectionReference(resourceId,grant) : workstation.collectionIds(resourceId,grant);
+      value = msg.action === "collection-reference" ? workstation.registerCollectionReference(resourceId,grant) : workstation.personalRecords(resourceId,grant);
     }
     else if (msg.action === "reader-citation" && workstation) {
       const {snapshot,request} = msg.input as {snapshot:OfflineCitation;request:unknown};

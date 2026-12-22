@@ -6,17 +6,17 @@ import { PublicAiEgress } from "../ai-gateway/egress-policy.js";
 import { NodeAiHttpsTransport, type AiAgentTransport, type AiAgentRequestIdentity } from "../ai-gateway/https-transport.js";
 import { createDeviceDecisionWire, needsDeviceTemplateCheck } from "../ai-gateway/agent-wire.js";
 import { parseAiChatCompletion } from "../ai-gateway/execution-wire.js";
-import { openSqliteDatabase, type SqliteDatabase } from "../persistence/sqlite/database.js";
+import { openSqliteDatabase, openSqliteDatabaseReadOnly, type SqliteDatabase } from "../persistence/sqlite/database.js";
 import { ResearchModelStepRepository } from "../research-agent/model-step-repository.js";
 import { byteLevelBpeWireBound, QUALIFIED_RESEARCH_ACCOUNTING } from "../research-agent/qualified-accounting.js";
 import { inspectInstalledModel, deviceEndpoint, DeviceLoopbackModel } from "./loopback-model.js";
-import { deviceCodecRevision, qualifiedRuleRevision } from "../research-agent/serving-codecs.js";
+import { deviceCodecRevision, endpointCodecRevision, qualifiedRuleRevision } from "../research-agent/serving-codecs.js";
 import { SqliteModelProviderRepository, type ResolvedExecutionModel } from "../model-providers/repository.js";
 import { aiThinkingWireFields } from "../ai-gateway/thinking-control.js";
 import { isOfficialDeepSeekFlash } from "../ai-gateway/contracts.js";
 import { aiProbeThinkingControl, type AiProbeThinkingScope } from "../ai-gateway/probe-contracts.js";
 import { providerFail } from "../research-agent/provider-model.js";
-import { deviceModelPricing, openAiDeviceModel } from "../model-providers/device-pricing.js";
+import { deviceModelPricing, openAiChatShape } from "../model-providers/device-pricing.js";
 
 /** Check the final Chat fields against this reservation's own evidence before holding any allowance. */
 function flashChatMatches(body: Record<string,unknown>, control: AiProbeThinkingScope) {
@@ -59,12 +59,13 @@ export type DeviceModelPolicy = {
 );
 const reject = (): never => { throw new AiConnectionError("egress_denied"); };
 const positive = (x: unknown): x is number => typeof x === "number" && Number.isSafeInteger(x) && x > 0;
+const rate = (x: unknown): x is number => x === 0 || positive(x);
 const id = (x: unknown) => typeof x === "string" && /^[A-Za-z0-9_-]{1,128}$/u.test(x);
 
 function valid(p: DeviceModelPolicy, accountOrigin: string, accountId: string, now: number) {
   if (!p || p.accountId !== accountId || p.accountOrigin !== accountOrigin || !id(p.id) || !id(p.profileId)) return false;
   if (p.unlimited === true) return p.expiresAt === null && positive(p.credentialRevision) && !deviceEndpoint(p.baseUrl)
-    && positive(p.inputMicrosPerMillion) && positive(p.outputMicrosPerMillion)
+    && rate(p.inputMicrosPerMillion) && rate(p.outputMicrosPerMillion)
     && !["maxCalls","maxInputTokens","maxOutputTokens","maxCostMicros"].some(field => Object.hasOwn(p,field));
   return (p.expiresAt === null || (typeof p.expiresAt === "string" && Date.parse(p.expiresAt) > now))
     && [p.maxCalls,p.maxInputTokens,p.maxOutputTokens].every(positive)
@@ -76,6 +77,9 @@ function valid(p: DeviceModelPolicy, accountOrigin: string, accountId: string, n
 function chargeMicros(tokens: number, unitPrice: number) {
   return (BigInt(tokens) * BigInt(unitPrice) + 999_999n) / 1_000_000n;
 }
+
+/** One step takes a share of what is left, so parallel steps and the input still find room. */
+const stepShare = (left: number) => Math.max(Math.floor(left / 8), Math.min(8_192, Math.floor(left / 2)));
 
 export function deviceModelGateway(options: {
   databasePath: string; accountOrigin: string; accountId: string; policies: readonly DeviceModelPolicy[];
@@ -92,10 +96,30 @@ export function deviceModelGateway(options: {
     const resolved = lookup(p.profileId);
     const pricing = resolved && deviceModelPricing(resolved.provider, resolved.model);
     const local = !!deviceEndpoint(p.baseUrl);
-    return pricing && resolved && p.inputMicrosPerMillion >= pricing.inputMicrosPerMillion && p.outputMicrosPerMillion >= pricing.outputMicrosPerMillion
+    // Without a limit a later price changes nothing that was agreed.
+    return pricing && resolved && (p.unlimited || (p.inputMicrosPerMillion >= pricing.inputMicrosPerMillion && p.outputMicrosPerMillion >= pricing.outputMicrosPerMillion))
       && resolved.model.remoteModelId === p.modelId && resolved.provider.baseUrl === p.baseUrl
       && resolved.provider.credentialRevision === (p.credentialRevision ?? (local ? 0 : 1));
   });
+  /** What one step may write. The approved amount is the limit; dividing the total by the number of requests cut long answers short. */
+  function stepOutput(grant: DeviceModelPolicy): number {
+    if (grant.unlimited) return Infinity;
+    const db = openSqliteDatabaseReadOnly(options.databasePath);
+    try {
+      const used = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_model_allowances'").get()
+        // A hold that was never sent is used soon or released, so it does not shorten the next answer. An uncertain request counts in full.
+        ? db.prepare<[string],{calls:number;output_tokens:number;reserved_micros:number}>(`SELECT a.calls-count(h.step_id) calls,
+            a.output_tokens-coalesce(sum(h.output_tokens),0) output_tokens,a.reserved_micros-coalesce(sum(h.cost),0) reserved_micros
+            FROM device_model_allowances a LEFT JOIN (SELECT r.* FROM device_model_reservations r JOIN research_agent_model_steps s
+              ON s.run_id=r.run_id AND s.step_id=r.step_id AND s.state='reserved') h ON h.allowance_id=a.id WHERE a.id=? GROUP BY a.id`).get(grant.id)
+        : undefined;
+      const tokens = grant.maxOutputTokens - (used?.output_tokens ?? 0);
+      const payable = grant.outputMicrosPerMillion === 0 ? Infinity
+        : (grant.maxCostMicros - (used?.reserved_micros ?? 0)) * 1_000_000 / grant.outputMicrosPerMillion;
+      const callsLeft = Math.max(1, grant.maxCalls - (used?.calls ?? 0));
+      return Math.max(1, Math.min(Math.max(stepShare(tokens), Math.floor(tokens / callsLeft)), stepShare(payable)));
+    } finally { db.close(); }
+  }
   function enabledLocalModel(profileId: string) {
     const resolved = options.lookupModel(profileId);
     return resolved && deviceModelPricing(resolved.provider, resolved.model)?.source === null ? resolved : null;
@@ -107,23 +131,20 @@ export function deviceModelGateway(options: {
     // Price the final validated bytes, including provider shape fields appended after codec preparation.
     const body = JSON.parse(wire.body) as { model?: unknown; messages?: unknown[]; tools?: unknown[]; service_tier?: unknown };
     if (!Array.isArray(body.messages) || (body.tools !== undefined && !Array.isArray(body.tools))) return reject();
-    const openAi = typeof body.model === "string" && openAiDeviceModel(scope.baseUrl, body.model);
-    if (openAi && body.service_tier !== "default") return reject();
-    const localBound = deviceEndpoint(scope.baseUrl) ? byteLevelBpeWireBound(wire.body, body.messages.length, body.tools?.length ?? 0) : undefined;
-    const expiresAt = reserve(scope, identity, body, localBound, wire.stream);
+    if (scope.dialect === "openai" && typeof body.model === "string" && openAiChatShape(scope.baseUrl, body.model) && body.service_tier !== "default") return reject();
+    const expiresAt = reserve(scope, identity, body, byteLevelBpeWireBound(wire.body, body.messages.length, body.tools?.length ?? 0), wire.stream);
     const target = deviceEndpoint(scope.baseUrl) ? loopback.approve(scope, wire, signal) : await network.approveAgent(scope, wire, signal);
     issued.set(target, {expiresAt,runId:identity.runId});
     return target;
   } };
 
-  function reserve(scope: AiAgentConnectionScope, identity: AiAgentRequestIdentity, body: Record<string,unknown>, localBound: number | undefined, streaming: boolean) {
+  function reserve(scope: AiAgentConnectionScope, identity: AiAgentRequestIdentity, body: Record<string,unknown>, wireBound: number, streaming: boolean) {
     const db = openSqliteDatabase(options.databasePath);
     try {
       return db.transaction(() => {
         const step = new ResearchModelStepRepository(db).find(scope.accountId, identity.runId, identity.stepId);
         if (!step || Boolean(step.streaming) !== streaming || step.state !== "reserved" || step.profile_id !== scope.profileId || step.profile_revision !== scope.profileRevision
           || step.credential_revision !== scope.credentialRevision || step.dialect !== scope.dialect) return reject();
-        // Monetary bounds are only available for pricing and a tokenizer shape with reviewed usage evidence.
         const model = new SqliteModelProviderRepository(db).resolveExecutionModel(scope.accountId, scope.profileId);
         if (!model || model.provider.baseUrl !== scope.baseUrl || body.model !== step.model_id || model.model.remoteModelId !== step.model_id
           || model.model.executionRevision !== scope.profileRevision || model.provider.credentialRevision !== scope.credentialRevision) return reject();
@@ -139,12 +160,13 @@ export function deviceModelGateway(options: {
             && qualifiedRuleRevision(codecTarget,shape,rule,control) === step.token_bound_revision));
         const local = pricing.source === null && step.dialect === "openai" && (!streaming || model.model.capabilities.stream !== "disabled")
           && deviceCodecRevision(codecTarget,shape,streaming) === step.token_bound_revision;
+        const general = pricing.source !== null && [false,true].some(thinking => endpointCodecRevision(codecTarget,shape,streaming,thinking) === step.token_bound_revision);
         const grants = eligible(scope.profileId, () => model);
-        if ((!qualified && !local) || !positive(step.input_reservation) || !positive(step.output_reservation)) return reject();
+        if ((!qualified && !local && !general) || !positive(step.input_reservation) || !positive(step.output_reservation)) return reject();
         if (local && !grants.length) return Infinity;
-        const inputBound = pricing.maxInputTokensPerRequest ?? localBound;
-        if (inputBound === undefined) return reject();
-        const input = Math.max(step.input_reservation, inputBound);
+        // A token covers at least one byte, so the request itself bounds its input. Holding the model's whole window left the last part of
+        // every spending limit unusable. The reply's own usage replaces this hold.
+        const input = Math.min(wireBound, pricing.maxInputTokensPerRequest ?? Infinity);
         return debit(db,grants,input,step.output_reservation,identity);
       }).immediate();
     } finally { db.close(); }
@@ -233,14 +255,15 @@ export function deviceModelGateway(options: {
       // silently discards an earlier risk or verdict when the model repeats a key.
       const separators = result.text.replace(/"(?:[^"\\]|\\.)*"/gu, "").match(/:/gu);
       if (separators?.length !== reviewSchema.required.length || Object.keys(value).length !== reviewSchema.required.length ||
-          !Array.isArray(verified) || new Set(verified).size !== verified.length || !verified.every(check => OCR_REVIEW_CHECKS.includes(check)) || value.physicalPage !== physicalPage ||
+          !Array.isArray(verified) || !verified.every(check => OCR_REVIEW_CHECKS.includes(check)) || value.physicalPage !== physicalPage ||
           (verdict !== "match" && verdict !== "mismatch" && verdict !== "uncertain") ||
-          typeof reason !== "string" || !reason.trim() || reason.length > 400 || reason.includes("\0") ||
-          !Array.isArray(risks) || risks.length > reviewRisks.length || new Set(risks).size !== risks.length ||
-          !risks.every(risk => reviewRisks.includes(risk))) return null;
-      return {model:result.model, profileId, physicalPage, verified,
-        verdict:verdict === "match" && (risks.length || !completeOcrReview(verified)) ? "uncertain" : verdict,
-        risks, reason:reason.trim()};
+          typeof reason !== "string" || !reason.trim() || reason.includes("\0") ||
+          !Array.isArray(risks) || !risks.every(risk => reviewRisks.includes(risk))) return null;
+      // A repeated item or a long reason does not change what was checked.
+      const checks = [...new Set(verified)];
+      return {model:result.model, profileId, physicalPage, verified:checks,
+        verdict:verdict === "match" && (risks.length || !completeOcrReview(checks)) ? "uncertain" : verdict,
+        risks:[...new Set(risks)], reason:reason.trim().slice(0,400).trimEnd()};
     } catch { return null; }
   }
 
@@ -268,7 +291,7 @@ export function deviceModelGateway(options: {
       const grants = eligible(model.id, () => selected);
       if (policies.length && grants.length !== 1) return null;
       const grant = grants[0];
-      const output = Math.min(384, model.maxOutputTokens ?? Infinity, grant && !grant.unlimited ? Math.floor(grant.maxOutputTokens / grant.maxCalls) : Infinity);
+      const output = Math.min(1_024, model.maxOutputTokens ?? Infinity, grant ? stepOutput(grant) : Infinity);
       const wire = createDeviceDecisionWire({...(review && {imageBase64:review.imageBase64}),system:input.system,prompt:input.prompt,schema:input.schema,
         loadedLlamaCpp:installed?.llamaWindow != null,
         baseUrl:provider.baseUrl,modelId:model.remoteModelId,maxOutputTokens:output,remainingTimeMs:30_000});
@@ -342,10 +365,7 @@ export function deviceModelGateway(options: {
     stepOutputLimit(accountId:string, profileId:string) {
       if (accountId !== options.accountId) return 0;
       const grants = eligible(profileId);
-      if (grants.length === 1) {
-        const grant = grants[0]!;
-        return grant.unlimited ? Infinity : Math.floor(grant.maxOutputTokens / grant.maxCalls);
-      }
+      if (grants.length === 1) return stepOutput(grants[0]!);
       return accountId === options.accountId && enabledLocalModel(profileId) ? Infinity : 0;
     } };
 }

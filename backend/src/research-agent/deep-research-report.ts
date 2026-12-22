@@ -18,9 +18,10 @@ export function stepSummary(step: DeepResearchStep, zh: boolean) {
 }
 
 export function renderReport(topic: string, question: string, findings: readonly DeepResearchFinding[], steps: readonly DeepResearchStep[],
-  version: 2 | 3 | undefined, withheld = false, zh = true) {
+  version: 2 | 3 | 4 | undefined, withheld = false, zh = true) {
   // Regenerate earlier reports with their original text so a formatting change cannot invalidate a saved hash.
   const legacy = version === undefined;
+  const listed = version === 4 ? Infinity : 15;
   const summary = (role: DeepResearchStep["role"]) => {
     const step = steps.find(s => s.role === role);
     return step ? stepSummary(step, zh) : "";
@@ -31,7 +32,7 @@ export function renderReport(topic: string, question: string, findings: readonly
   const webHits = findings.filter((f) => f.provenanceTier === "public_web");
   const heading = (cn:string, en:string, count:number) => "### " + (zh ? cn+"（"+count+" 条）" : en+" ("+count+")");
   const detail = (info:string) => zh ? "（"+info+"）" : " ("+info+")";
-  const title = version === 3 ? (zh ? "检索记录 · " : "Search record · ") : (zh ? "Deep Research 报告：" : "Deep Research report · ");
+  const title = version === 3 || version === 4 ? (zh ? "检索记录 · " : "Search record · ") : (zh ? "Deep Research 报告：" : "Deep Research report · ");
   const reportLines = [
     "# " + title + topic, "",
     ...(legacy || question !== topic ? [(zh ? "> 研究问题：" : "> Research question · ") + question, ""] : []),
@@ -40,7 +41,7 @@ export function renderReport(topic: string, question: string, findings: readonly
       : "- Some saved sources cannot be verified. Their excerpts have been omitted.", ""] : []),
     ...(corpusHits.length
       ? [heading(legacy ? "授权馆藏与个人研究工作区" : "资料库与个人研究", "Library and research", corpusHits.length),
-        ...corpusHits.slice(0,15).map((h,i) => {
+        ...corpusHits.slice(0,listed).map((h,i) => {
           const page = h.physicalPage ? (zh ? " · 第 "+h.physicalPage+" 页" : " · p. "+h.physicalPage) : "";
           const depth = h.readingDepth === "excerpt" ? (zh ? "摘录" : "excerpt") : (zh ? "题录" : "catalogue record only");
           return (i+1)+". **"+h.title+"**"+detail((zh ? h.sourceLabel : sourceName(h.sourceLabel))+page+" · "+depth)+
@@ -48,7 +49,7 @@ export function renderReport(topic: string, question: string, findings: readonly
         }), ""]
       : withheld ? [] : [zh ? "- 本次检索在当前账户已授权馆藏与私人记录中未命中直接条目。" : "- No matches in your accessible library and research records.", ""]),
     ...(dbHits.length ? [heading("专业学术数据库","Academic databases",dbHits.length),
-      ...dbHits.slice(0,15).map((h,i) => (i+1)+". **"+h.title+"**"+detail(h.sourceLabel+" · "+h.locator+
+      ...dbHits.slice(0,listed).map((h,i) => (i+1)+". **"+h.title+"**"+detail(h.sourceLabel+" · "+h.locator+
         (h.url ? " · "+h.url : "")+(zh ? " · 深度："+h.readingDepth : " · "+h.readingDepth.replace("_"," ")))+
         (zh ? "— " : " — ")+h.excerpt), ""] : []),
     ...(legacy || databaseSummary ? ["- "+(databaseSummary || (zh ? "此次只检索了本机资料。" : "Only local sources were searched.")), ""] : []),

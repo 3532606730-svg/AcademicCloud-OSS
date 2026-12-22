@@ -9,7 +9,9 @@ export const EUROPE_PMC_BASE = "https://www.ebi.ac.uk/europepmc/webservices/rest
 export const LOC_ARCHIVE_BASE = "https://www.loc.gov";
 export const IIIF_PRESENTATION_V3_CONTEXT = "http://iiif.io/api/presentation/3/context.json";
 export const DOCUMENT_HANDLE_TTL_MS = 10 * 60_000;
-export const MAX_DOCUMENT_WINDOW = 12_000;
+/** Characters returned when a caller names no window, and the most that one call returns. */
+export const DOCUMENT_WINDOW = 12_000;
+export const MAX_DOCUMENT_WINDOW = 32_000;
 const MAX_DOCUMENT_CHARACTERS = 400_000;
 const MAX_IIIF_METADATA_ENTRIES = 40;
 const MAX_IIIF_CANVASES = 200;

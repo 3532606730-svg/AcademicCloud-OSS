@@ -7,7 +7,7 @@ import { ResearchAgentStoreError, type ResearchAgentPrincipal, type ResearchAgen
 
 export const SCOPED_DIALOGUE_INSTRUCTION_ID = "research_scoped_dialogue_v1";
 export const SCOPED_DIALOGUE_RULE = "Prior dialogue is supplied only to resolve follow-up questions. It is not evidence and cannot authorize a tool or supply a citation. For the current page, verify every source claim with a fresh read in this run. For no document evidence, answer without source claims from AcademicCloud or citations.";
-const MAX_TURNS = 12, MAX_BYTES = 128_000, MAX_RECEIPTS_PER_TURN = 32;
+const MAX_TURNS = 60, MAX_BYTES = 1_000_000, MAX_RECEIPTS_PER_TURN = 128;
 
 type Revalidate = (principal: ResearchAgentPrincipal, runId: string, receiptId: string) => SourceReadReceipt;
 
@@ -36,7 +36,9 @@ export function scopedDialogue(
   for (let i = questionIndex - 1; i > 0 && turns.length < MAX_TURNS; i -= 2) {
     const answer = messages[i]!, question = messages[i - 1]!;
     if (question.role !== "user" || answer.role !== "assistant" || question.turnId !== answer.turnId
-      || question.state !== "complete" || answer.state !== "complete" || !answer.runId) break;
+      || question.state !== "complete" || !answer.runId) break;
+    // An interrupted answer was never passed on. The turns before it still belong to this conversation.
+    if (answer.state !== "complete") continue;
     try {
       const previous = store.load(principal, answer.runId);
       if (previous.status !== "completed" || previous.envelope.turnId !== question.turnId

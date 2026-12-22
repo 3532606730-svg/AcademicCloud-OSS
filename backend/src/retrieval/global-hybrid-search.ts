@@ -3,7 +3,8 @@ export type { GlobalSearchEntityKind, GlobalHybridSearchInput, GlobalSearchMode 
 import { withManuscriptText, indexSources } from "./semantic-index-sources.js";
 import { foldHistoricalVariants } from "@academiccloud/compute-contracts/han-fold";
 export { foldHistoricalVariants };
-import { CURRENT_PROJECT_HOLDINGS, READABLE_LIBRARY_SOURCES, READABLE_PROJECT_EVIDENCE, READABLE_TRANSCRIPTION_SOURCES, readableBinding } from "../workspace/document-source-access.js";
+import { CURRENT_PROJECT_HOLDINGS, DEVICE_PROJECT_EVIDENCE, DEVICE_PROJECT_HOLDINGS, DEVICE_TRANSCRIPTION_SOURCES, READABLE_LIBRARY_SOURCES,
+  READABLE_PROJECT_EVIDENCE, READABLE_TRANSCRIPTION_SOURCES, readableBinding } from "../workspace/document-source-access.js";
 import { DOCUMENT_SOURCE_IDENTITIES } from "../persistence/sqlite/document-source-identity.js";
 import { SqliteDocumentTextRepository } from "../persistence/sqlite/document-text-repository.js";
 import type { SqliteDatabase } from "../persistence/sqlite/database.js";
@@ -97,6 +98,7 @@ function scoreMatch(
   title: string,
   body: string,
   mode: GlobalSearchMode,
+  similar = true,
 ): { matchKind: GlobalSearchMatchKind; score: number } | null {
   const combinedRaw = `${title}\n${body}`;
   if (combinedRaw.includes(rawQuery)) {
@@ -122,6 +124,7 @@ function scoreMatch(
     const coverage = termHits / Math.max(1, queryTerms.length);
     return { matchKind: "variant_folded", score: Math.round(40 + coverage * 35 + titleHits * 8) };
   }
+  if (!similar) return null;
   const sim = ngramCosine(queryGrams, charNgrams(foldedCombined.slice(0, 2000), 2));
   if (sim >= 0.22) {
     return { matchKind: "lexical_similarity", score: Math.round(sim * 55) };
@@ -129,10 +132,13 @@ function scoreMatch(
   return null;
 }
 
+// Every record is searched for the words of the query. Resemblance costs far more, so it covers the latest records only.
+const SIMILAR_RECORDS = 2000;
+
 // Core and the host's file preselection must match the same fields.
 const privateRecords = {
-  translation: { table: "document_translations", text: "NULL AS title, source_text, translated_text", bound: "LIMIT 1000" },
-  transcription: { table: "classical_transcriptions", text: "title, base_text AS source_text, punctuated_text AS translated_text", bound: "" },
+  translation: { table: "document_translations", text: "NULL AS title, source_text, translated_text" },
+  transcription: { table: "classical_transcriptions", text: "title, base_text AS source_text, punctuated_text AS translated_text" },
 } as const;
 type PrivateKind = keyof typeof privateRecords;
 interface PrivateSearchText {
@@ -142,17 +148,56 @@ interface PrivateSearchText {
   readonly physical_page: number | null;
 }
 
-function matchPrivateRecord(row: PrivateSearchText, query: string, folded: string, terms: readonly string[], grams: Map<string, number>, mode: GlobalSearchMode) {
+function privateRecordText(row: PrivateSearchText) {
   const body = row.source_text === row.translated_text ? row.source_text : `${row.source_text} ${row.translated_text}`;
-  const title = row.title ?? (row.physical_page ? `学术译文 (p.${row.physical_page})` : "学术译文");
-  const match = scoreMatch(query, folded, terms, grams, title, body, mode);
-  return match && {title, body, ...match};
+  return {title: row.title ?? (row.physical_page ? `学术译文 (p.${row.physical_page})` : "学术译文"), body};
 }
 
-// Only local Core and the native host see these candidate file IDs. Actual search reads
-// the text again under current per-request grants before any excerpt reaches a renderer.
-export function devicePrivateRecordSearchTargets(database: SqliteDatabase, account: string,
-  cached: readonly {resourceId: string; sourceId: string; libraryId: string}[] | "online", input: Record<string, unknown>) {
+interface PageNoteText { readonly locator: string | null; readonly physical_page: number; readonly body: string }
+const pageNoteText = (note: PageNoteText) => ({title: note.locator ?? `Page ${note.physical_page} note`, body: note.body});
+
+interface EvidenceCardText {
+  readonly locator: string | null; readonly physical_page: number | null;
+  readonly original_text: string; readonly translation_text: string; readonly analysis_note: string;
+}
+const evidenceCardText = (card: EvidenceCardText) => ({
+  title: card.locator ? `证据卡 (${card.locator})` : card.physical_page ? `证据卡 (p.${card.physical_page})` : "证据卡",
+  body: `${card.original_text} ${card.translation_text} ${card.analysis_note}`,
+});
+
+export type DeviceRecordKind = PrivateKind | "page_note" | "evidence_card";
+export const DEVICE_RECORD_KINDS: readonly DeviceRecordKind[] = ["page_note", "evidence_card", "translation", "transcription"];
+
+function deviceRecordSql(kind: DeviceRecordKind) {
+  // A page note names its exact original, but no Library. The host's proof supplies it.
+  if (kind === "page_note") return `
+    SELECT t.file_id, t.source_id, t.locator, t.physical_page, t.body FROM personal_page_notes t
+    WHERE t.account_id=@account AND t.deleted_at IS NULL
+      AND (@cached IS NULL OR (t.file_id,t.source_id) IN (SELECT value->>'$.resourceId',value->>'$.sourceId' FROM json_each(@cached)
+        WHERE @library IS NULL OR value->>'$.libraryId'=@library))
+      AND (@project IS NULL OR EXISTS (SELECT 1 FROM research_project_sources s JOIN research_projects p ON p.id=s.project_id AND p.account_id=s.account_id
+        WHERE s.account_id=t.account_id AND s.project_id=@project AND s.file_id=t.file_id AND s.source_id=t.source_id
+          AND (@library IS NULL OR s.library_id=@library)
+          AND s.archived_at IS NULL AND s.kind='library_holding' AND p.archived_at IS NULL AND p.status<>'archived'))
+    ORDER BY t.updated_at DESC, t.rowid DESC`;
+  const {table, text} = kind === "evidence_card"
+    ? {table:"research_project_evidence", text:"t.locator, t.original_text, t.translation_text, t.analysis_note"} : privateRecords[kind];
+  return `
+    SELECT t.file_id, t.source_id, t.physical_page, ${text} FROM ${table} t
+    WHERE t.account_id=@account AND t.archived_at IS NULL AND t.source_id IS NOT NULL
+      AND t.file_id IS NOT NULL AND t.library_id IS NOT NULL
+      AND (@cached IS NULL OR (t.file_id,t.source_id,t.library_id) IN (SELECT value->>'$.resourceId',value->>'$.sourceId',value->>'$.libraryId' FROM json_each(@cached)))
+      AND (@library IS NULL OR t.library_id=@library)
+      AND (@project IS NULL OR t.project_id=@project) AND (t.project_id IS NULL OR EXISTS (
+        SELECT 1 FROM research_projects p WHERE p.id=t.project_id AND p.account_id=t.account_id AND p.archived_at IS NULL AND p.status<>'archived'))
+    ORDER BY t.updated_at DESC, t.rowid DESC`;
+}
+
+/** The exact originals quoted by matching private records, best match first. Only local Core and the native host see them.
+ * The search itself reads the text again under current per-request grants before any excerpt reaches a renderer or a model. */
+export function devicePrivateRecordMatches(database: SqliteDatabase, account: string,
+  cached: readonly {resourceId: string; sourceId: string; libraryId: string}[] | "online", input: Record<string, unknown>,
+  allowed: readonly DeviceRecordKind[] = DEVICE_RECORD_KINDS): {resourceId: string; sourceId: string}[] {
   const query = typeof input.query === "string" ? input.query.trim().normalize("NFC") : "";
   if (!query || query.length > 300 || !cached.length || (input.kinds !== undefined &&
     (!Array.isArray(input.kinds) || input.kinds.some(kind => !GLOBAL_SEARCH_KINDS.includes(kind))))) return [];
@@ -160,27 +205,29 @@ export function devicePrivateRecordSearchTargets(database: SqliteDatabase, accou
   const folded = foldHistoricalVariants(query);
   const terms = folded.split(/[\s,;:，；：]+/u).filter(Boolean).slice(0, 12);
   const grams = charNgrams(folded);
-  const scores = new Map<string,number>();
-  for (const kind of ["translation", "transcription"] as const) {
+  const matches = new Map<string, {resourceId: string; sourceId: string; score: number}>();
+  type Row = PrivateSearchText & PageNoteText & EvidenceCardText & {file_id: string; source_id: string};
+  for (const kind of allowed) {
     if (Array.isArray(input.kinds) && input.kinds.length && !input.kinds.includes(kind)) continue;
-    const {table, text, bound} = privateRecords[kind];
-    const rows = database.prepare<{account:string; cached:string|null; project:string|null; library:string|null}, PrivateSearchText & { file_id:string }>(`
-      SELECT t.file_id, t.physical_page, ${text} FROM ${table} t
-      WHERE t.account_id=@account AND t.archived_at IS NULL AND t.source_id IS NOT NULL
-        AND t.file_id IS NOT NULL AND t.library_id IS NOT NULL
-        AND (@cached IS NULL OR (t.file_id,t.source_id,t.library_id) IN (SELECT value->>'$.resourceId',value->>'$.sourceId',value->>'$.libraryId' FROM json_each(@cached)))
-        AND (@library IS NULL OR t.library_id=@library)
-        AND (@project IS NULL OR t.project_id=@project) AND (t.project_id IS NULL OR EXISTS (
-          SELECT 1 FROM research_projects p WHERE p.id=t.project_id AND p.account_id=t.account_id AND p.archived_at IS NULL AND p.status<>'archived'))
-      ORDER BY t.updated_at DESC, t.rowid DESC ${bound}`).iterate({
-        account, cached:cached === "online" ? null : JSON.stringify(cached), project: input.projectId ?? null, library: input.libraryId ?? null,
-      });
+    const text = kind === "page_note" ? pageNoteText : kind === "evidence_card" ? evidenceCardText : privateRecordText;
+    const rows = database.prepare<{account:string; cached:string|null; project:string|null; library:string|null}, Row>(deviceRecordSql(kind)).iterate({
+      account, cached:cached === "online" ? null : JSON.stringify(cached), project: input.projectId ?? null, library: input.libraryId ?? null,
+    });
+    let read = 0;
     for (const row of rows) {
-      const match = matchPrivateRecord(row, query, folded, terms, grams, input.mode === "exact" ? "exact" : "hybrid");
-      if (match) scores.set(row.file_id, Math.max(match.score, scores.get(row.file_id) ?? 0));
+      const {title, body} = text(row);
+      const match = scoreMatch(query, folded, terms, grams, title, body, input.mode === "exact" ? "exact" : "hybrid", ++read <= SIMILAR_RECORDS);
+      if (!match) continue;
+      const key = JSON.stringify([row.file_id, row.source_id]), known = matches.get(key);
+      if (!known || match.score > known.score) matches.set(key, {resourceId:row.file_id, sourceId:row.source_id, score:match.score});
     }
   }
-  return [...scores].sort((a,b) => b[1] - a[1]).map(([id]) => id);
+  return [...matches.values()].sort((a,b) => b.score - a.score).map(({resourceId, sourceId}) => ({resourceId, sourceId}));
+}
+
+export function devicePrivateRecordSearchTargets(database: SqliteDatabase, account: string,
+  cached: readonly {resourceId: string; sourceId: string; libraryId: string}[] | "online", input: Record<string, unknown>) {
+  return [...new Set(devicePrivateRecordMatches(database, account, cached, input).map(match => match.resourceId))];
 }
 
 function rankSearchHits(a: GlobalHybridSearchHit, b: GlobalHybridSearchHit) {
@@ -202,7 +249,7 @@ export class GlobalHybridSearchService {
     private readonly database: SqliteDatabase,
     private readonly libraries: Pick<LibraryService, "listLibraries" | "listHoldings" | "searchHoldings" | "getHolding">,
     private readonly documentSearch: Pick<DocumentSearchService, "search">,
-    deviceOnly = false,
+    private readonly deviceOnly = false,
   ) {
     this.bindings = {
       translation: readableBinding("t", "t.account_id", deviceOnly ? "device_transcription" : "document"),
@@ -484,20 +531,29 @@ export class GlobalHybridSearchService {
 
     // 2. Private Page Notes
     if (allowedKinds.has("page_note")) {
-      const notes = this.database.prepare(`
-        SELECT id, file_id, source_id, physical_page, locator, body, updated_at
-        FROM personal_page_notes n
-        WHERE n.account_id=@account AND n.deleted_at IS NULL AND EXISTS (
-          SELECT 1 FROM (${input.projectId ? CURRENT_PROJECT_HOLDINGS : READABLE_TRANSCRIPTION_SOURCES}) s
-          WHERE s.account_id=n.account_id AND s.file_id=n.file_id AND n.source_id IN (s.source_id,s.legacy_version_id)
-            AND (@library IS NULL OR s.library_id=@library) ${input.projectId ? "AND s.project_id=@project" : ""})
-        ORDER BY updated_at DESC LIMIT 1000
-      `).all({account:accountId, library:input.libraryId ?? null, project:input.projectId ?? null}) as Array<{ id: string; file_id: string; source_id: string; physical_page: number; locator: string | null; body: string; updated_at: string }>;
+      const within = `(@library IS NULL OR s.library_id=@library) ${input.projectId ? "AND s.project_id=@project" : ""}`;
+      const readable = this.deviceOnly
+        ? `(n.file_id,n.source_id) IN (SELECT s.file_id, s.source_id FROM (${input.projectId ? DEVICE_PROJECT_HOLDINGS : DEVICE_TRANSCRIPTION_SOURCES}) s
+            WHERE s.account_id=@account AND ${within})`
+        : `EXISTS (SELECT 1 FROM (${input.projectId ? CURRENT_PROJECT_HOLDINGS : READABLE_TRANSCRIPTION_SOURCES}) s
+            WHERE s.account_id=n.account_id AND s.file_id=n.file_id AND n.source_id IN (s.source_id,s.legacy_version_id) AND ${within})`;
+      const sourceTitle = this.database.prepare<{file:string; source:string}, {title:string | null}>(this.deviceOnly
+        ? "SELECT title FROM device_transcription_sources WHERE file_id=@file AND source_id=@source LIMIT 1"
+        : "SELECT display_name AS title FROM files WHERE id=@file");
+      const notes = this.database.prepare<{account:string; library:string|null; project:string|null},
+        PageNoteText & { id: string; file_id: string; source_id: string; updated_at: string }>(`
+        SELECT id, file_id, source_id, physical_page, locator, body, updated_at FROM personal_page_notes n
+        WHERE n.account_id=@account AND n.deleted_at IS NULL AND ${readable}
+        ORDER BY updated_at DESC, n.rowid DESC
+      `).iterate({account:accountId, library:input.libraryId ?? null, project:input.projectId ?? null});
+      let read = 0;
       for (const n of notes) {
-        const m = scoreMatch(rawQuery, foldedQuery, terms, queryGrams, n.locator ?? `Page ${n.physical_page} note`, n.body, mode);
+        const text = pageNoteText(n);
+        const m = scoreMatch(rawQuery, foldedQuery, terms, queryGrams, text.title, text.body, mode, ++read <= SIMILAR_RECORDS);
         if (m) {
+          const title = sourceTitle.get({file:n.file_id, source:n.source_id})?.title || "阅读批注";
           hits.push({
-            id: `note:${n.id}`, kind: "page_note", title: n.locator ? `阅读批注 (${n.locator})` : `阅读批注 (p.${n.physical_page})`,
+            id: `note:${n.id}`, kind: "page_note", title: `${title} (${n.locator ?? `p.${n.physical_page}`})`,
             snippet: extractSnippet(n.body, rawQuery, foldedQuery), matchKind: m.matchKind, score: m.score,
             locator: { fileId: n.file_id, sourceId: n.source_id, physicalPage: n.physical_page, entityId: n.id },
             updatedAt: n.updated_at,
@@ -532,16 +588,16 @@ export class GlobalHybridSearchService {
     // 4. Private Project Memory
     if (allowedKinds.has("project_memory")) {
       const mems = this.database.prepare(`
-        SELECT id, project_id, entry_kind, title, content, epistemic_status, updated_at
+        SELECT id, project_id, entry_kind, title, content, updated_at
         FROM research_project_memory
         WHERE account_id = ? AND archived_at IS NULL
           AND (? IS NULL OR project_id = ?)
           AND EXISTS (SELECT 1 FROM research_projects p WHERE p.id = research_project_memory.project_id AND p.account_id = research_project_memory.account_id AND p.archived_at IS NULL AND p.status <> 'archived')
-        ORDER BY updated_at DESC LIMIT 1000
-      `).all(accountId, input.projectId ?? null, input.projectId ?? null) as Array<{ id: string; project_id: string; entry_kind: string; title: string; content: string; epistemic_status: string; updated_at: string }>;
+        ORDER BY updated_at DESC, rowid DESC
+      `).iterate(accountId, input.projectId ?? null, input.projectId ?? null) as Iterable<{ id: string; project_id: string; entry_kind: string; title: string; content: string; updated_at: string }>;
+      let read = 0;
       for (const mem of mems) {
-        if (input.projectId && mem.project_id !== input.projectId) continue;
-        const m = scoreMatch(rawQuery, foldedQuery, terms, queryGrams, mem.title, mem.content, mode);
+        const m = scoreMatch(rawQuery, foldedQuery, terms, queryGrams, mem.title, mem.content, mode, ++read <= SIMILAR_RECORDS);
         if (m) {
           hits.push({
             id: `memory:${mem.id}`, kind: "project_memory", title: `[${mem.entry_kind}] ${mem.title}`,
@@ -559,18 +615,17 @@ export class GlobalHybridSearchService {
         FROM research_project_evidence e
         WHERE account_id = ? AND archived_at IS NULL
           AND (? IS NULL OR project_id = ?)
-          AND ${READABLE_PROJECT_EVIDENCE}
-        ORDER BY updated_at DESC LIMIT 1500
-      `).all(accountId, input.projectId ?? null, input.projectId ?? null) as Array<{
-        id: string; project_id: string; library_id: string | null; file_id: string | null; source_id: string | null;
-        physical_page: number | null; locator: string | null; original_text: string; translation_text: string; analysis_note: string; updated_at: string;
+          AND ${this.deviceOnly ? DEVICE_PROJECT_EVIDENCE : READABLE_PROJECT_EVIDENCE}
+        ORDER BY updated_at DESC, e.rowid DESC
+      `).iterate(accountId, input.projectId ?? null, input.projectId ?? null) as Iterable<EvidenceCardText & {
+        id: string; project_id: string; library_id: string | null; file_id: string | null; source_id: string | null; updated_at: string;
       }>;
+      let read = 0;
       for (const c of cards) {
-        if (input.projectId && c.project_id !== input.projectId) continue;
-        if (!this.canReadSource(accountId, c.file_id, c.source_id, input.libraryId)) continue;
-        const body = `${c.original_text} ${c.translation_text} ${c.analysis_note}`;
-        const title = c.locator ? `证据卡 (${c.locator})` : (c.physical_page ? `证据卡 (p.${c.physical_page})` : "证据卡");
-        const m = scoreMatch(rawQuery, foldedQuery, terms, queryGrams, title, body, mode);
+        if (this.deviceOnly ? c.file_id && input.libraryId && c.library_id !== input.libraryId
+          : !this.canReadSource(accountId, c.file_id, c.source_id, input.libraryId)) continue;
+        const {title, body} = evidenceCardText(c);
+        const m = scoreMatch(rawQuery, foldedQuery, terms, queryGrams, title, body, mode, ++read <= SIMILAR_RECORDS);
         if (m) {
           hits.push({
             id: `evidence:${c.id}`, kind: "evidence_card", title,
@@ -592,7 +647,7 @@ export class GlobalHybridSearchService {
     // 6. Private records stay out of the shared page and vector indexes.
     for (const kind of ["translation", "transcription"] as const) {
       if (!allowedKinds.has(kind)) continue;
-      const {table, text, bound} = privateRecords[kind];
+      const {table, text} = privateRecords[kind];
       const trs = this.database.prepare<(string | null)[], PrivateSearchText & {
         id: string; library_id: string | null; file_id: string | null; source_id: string | null;
         project_id: string | null; updated_at: string;
@@ -603,14 +658,16 @@ export class GlobalHybridSearchService {
           AND (? IS NULL OR project_id = ?)
           AND (? IS NULL OR ${kind === "translation" ? "file_id IS NULL OR" : ""} library_id = ?)
           AND ${this.bindings[kind]}
-        ORDER BY updated_at DESC, t.rowid DESC ${bound}
+        ORDER BY updated_at DESC, t.rowid DESC
       `).iterate(accountId, input.projectId ?? null, input.projectId ?? null, input.libraryId ?? null, input.libraryId ?? null);
+      let read = 0;
       for (const tr of trs) {
-        const m = matchPrivateRecord(tr, rawQuery, foldedQuery, terms, queryGrams, mode);
+        const {title, body} = privateRecordText(tr);
+        const m = scoreMatch(rawQuery, foldedQuery, terms, queryGrams, title, body, mode, ++read <= SIMILAR_RECORDS);
         if (m) {
           hits.push({
-            id: `${kind}:${tr.id}`, kind, title: m.title,
-            snippet: extractSnippet(m.body, rawQuery, foldedQuery), matchKind: m.matchKind, score: m.score,
+            id: `${kind}:${tr.id}`, kind, title,
+            snippet: extractSnippet(body, rawQuery, foldedQuery), matchKind: m.matchKind, score: m.score,
             locator: {
               ...(tr.library_id ? { libraryId: tr.library_id } : {}),
               ...(tr.file_id ? { fileId: tr.file_id } : {}),

@@ -21,11 +21,12 @@ interface TabScope {
   pending: Map<string, SavedTab>;
   order: string[];
 }
-const LIMIT = 12;
+// A tab keeps two IDs and a page. Only the visible document is loaded.
+export const MAX_DOCUMENT_TABS = 50;
 const validPage = (page: unknown): page is number => Number.isSafeInteger(page) && Number(page) >= 0 && Number(page) <= 1_000_000;
 function savedTabs(accountId: string | undefined): SavedTab[] {
   const saved = readViewPreference<unknown>(accountId, "research-tabs", []);
-  if (!Array.isArray(saved) || saved.length > LIMIT) return [];
+  if (!Array.isArray(saved) || saved.length > MAX_DOCUMENT_TABS) return [];
   const ids = new Set<string>();
   return saved.filter((entry): entry is SavedTab => {
     if (!entry || typeof entry !== "object" || typeof entry.resourceId !== "string" || !entry.resourceId || entry.resourceId.length > 128
@@ -50,7 +51,7 @@ export function useResearchDocumentTabs(api: WorkspaceApi | undefined, accountId
     current.tabs = [...current.tabs].sort((a, b) => order(a.resource.resourceId) - order(b.resource.resourceId));
     if (current.enabled) writeViewPreference(current.accountId, "research-tabs", [
       ...current.tabs.map(({ resource, page }) => ({ resourceId: resource.resourceId, sourceId: resource.sourceId, page })),
-      ...[...current.pending.values()].slice(0, LIMIT - current.tabs.length),
+      ...[...current.pending.values()].slice(0, MAX_DOCUMENT_TABS - current.tabs.length),
     ].sort((a, b) => order(a.resourceId) - order(b.resourceId)));
     setState({ ...current });
   }, []);
@@ -69,7 +70,7 @@ export function useResearchDocumentTabs(api: WorkspaceApi | undefined, accountId
         } catch { /* An unavailable tab does not block other documents. */ }
         if (controller.signal.aborted || scope.current !== current || current.pending.get(entry.resourceId) !== entry) return;
         current.pending.delete(entry.resourceId);
-        if (restored && current.tabs.length < LIMIT) current.tabs = [...current.tabs, restored];
+        if (restored && current.tabs.length < MAX_DOCUMENT_TABS) current.tabs = [...current.tabs, restored];
         publish(current);
       })();
     }
@@ -87,7 +88,7 @@ export function useResearchDocumentTabs(api: WorkspaceApi | undefined, accountId
     const current = matchingScope();
     if (!current || (page !== undefined && !validPage(page))) return false;
     const existing = current.tabs.find((entry) => entry.resource.resourceId === resource.resourceId);
-    if (!existing && current.tabs.length >= LIMIT) return false;
+    if (!existing && current.tabs.length >= MAX_DOCUMENT_TABS) return false;
     const pending = current.pending.get(resource.resourceId);
     const next = { resource, page: page ?? (existing?.resource.sourceId === resource.sourceId ? existing.page : pending?.sourceId === resource.sourceId ? pending.page : 0) };
     if (existing && existing.resource === next.resource && existing.page === next.page && !pending) return true;

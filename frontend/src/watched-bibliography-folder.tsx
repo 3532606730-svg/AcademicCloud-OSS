@@ -10,7 +10,6 @@ function errorLabel(code:string, zh:boolean) {
     folder_unavailable:["无法读取所选文件夹。","The selected folder is unavailable."],
     no_entries:["未解析出有效书目。","No bibliography entries could be read."],
     invalid_encoding:["文件需要 UTF-8 编码。","UTF-8 encoding is required."],
-    too_many_entries:["请将此文件分成每份最多 100 条书目。","Split this file into batches of up to 100 entries."],
     receipt_unavailable:["处理回执未保存。重试时会核对已有来源。","The receipt could not be saved. A retry checks existing sources."],
     not_authorized:["账户或课题已不可用。","The account or project is unavailable."],
   };
@@ -95,7 +94,7 @@ export function WatchedBibliographyFolder({bridge,projectId,zh,onImport}:{bridge
           <ul>{view.files.map(file=><li key={file.id}>
             {file.state==="pending"?<label><input type="checkbox" disabled={busy} checked={!skip.includes(file.id)}
               onChange={event=>setSkip(current=>event.target.checked?current.filter(id=>id!==file.id):[...current,file.id])}/> {file.name}</label>:
-              <>{file.name} · {file.state==="too_large"?(zh?"超过 512 KiB":"Over 512 KiB"):(zh?"已处理":"Processed")}</>}
+              <>{file.name} · {file.state==="too_large"?(zh?"超过 4 MiB":"Over 4 MiB"):(zh?"已处理":"Processed")}</>}
           </li>)}</ul>}
         {pageCount > 1 && <nav aria-label={zh?"书目文件分页":"Bibliography file pages"}>
           <button type="button" className="button button--quiet" disabled={busy || page === 0}

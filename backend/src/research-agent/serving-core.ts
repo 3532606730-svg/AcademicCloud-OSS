@@ -97,11 +97,11 @@ export interface ResearchAgentCompositionOptions {
   deviceHoldingSearch?: import("./v1-workstation-tools.js").V1WorkstationAgentDeps["searchHoldings"];
   deviceTranscriptions?: DeviceTranscriptionAccess;
   deviceSearch?: import("./v1-workstation-tools.js").V1WorkstationAgentDeps["deviceSearch"];
+  deviceRecordSearch?: import("./v1-workstation-tools.js").V1WorkstationAgentDeps["deviceRecordSearch"];
   databaseDirectory?: import("../directory/directory-provider.js").DirectoryProvider;
   deviceModel?: import("./serving-codecs.js").DeviceModelAdmission;
   deviceContext?: ResearchProviderServicePorts["deviceContext"];
   deviceBudgetApproved?: (accountId: string, profileId: string) => boolean;
-  strictDeviceAccounting?: boolean;
   stepOutputLimit?: (accountId:string, profileId:string) => number;
   codecPolicies?: readonly QualifiedResearchCodecPolicy[];
   /** Deployment-owned endpoint accounting rules (AR2); the application passes QUALIFIED_RESEARCH_ACCOUNTING. */
@@ -232,6 +232,7 @@ export function createResearchAgentCore(services: ResearchAgentCoreServices, opt
     options.devicePage?.locate ? options.devicePage.locate(p.accountId, locator.resourceId, locator.sourceId)
       : Promise.resolve(projectScope.resolveContextSource(p, locator.resourceId, locator.sourceId));
   const v1Workstation = createV1WorkstationTools({ ...services.v1Workstation, ...(options.deviceSearch && {deviceSearch:options.deviceSearch}),
+    ...(options.deviceRecordSearch && {deviceRecordSearch:options.deviceRecordSearch}),
     searchHoldings:options.deviceHoldingSearch ?? ((account,library,...args)=>library ? services.library.searchHoldings(account,library,...args) : null) },
     { store, operations, mayReadDeviceSources, externalDeviceModel, projectScope, nativeReview:true, locateSource, indexedReader,
       ...(options.deviceTranscriptions && {mappingAccess:options.deviceTranscriptions}) }).map(withDeviceSources);
@@ -287,7 +288,7 @@ export function createResearchAgentCore(services: ResearchAgentCoreServices, opt
     modelTools(advertisedResearchTools(businessRegistry, run.envelope, SCOPED_TOOLS_INSTRUCTION_ID),
       run.envelope, researchMode(run), selectedModel(run)==="device", selectedSourcesOnly(run))));
   const tools: ResearchToolRegistry = new ResearchToolRegistry(database,store,RESEARCH_TOOLS_REGISTRY,[...handlers, loader],toolEvidence);
-  const codecs = new ResearchServingCodecs(options.codecPolicies, options.codecRules, options.deviceModel, options.strictDeviceAccounting === true);
+  const codecs = new ResearchServingCodecs(options.codecPolicies, options.codecRules, options.deviceModel);
   const drafts = new ResearchDraftStore();
   const memory = services.v1Workstation?.projectMemory;
   const findActiveWritingProject = memory?.findActiveProject.bind(memory);
@@ -315,7 +316,8 @@ export function createResearchAgentCore(services: ResearchAgentCoreServices, opt
         (!externalDeviceModel(current) || (previous.envelope.provider.profileId === current.envelope.provider.profileId &&
           previous.envelope.provider.profileRevision === current.envelope.provider.profileRevision)) &&
         reasoning.permitsSearchHistory(principal, previous, current.envelope.scope.kind !== "auto" ? undefined : ({source,libraryId}) => {
-          if (libraryId === null) projectScope.authorizeAccountProjectSourceForPrincipal(principal,current,source);
+          if (!source) projectScope.libraryListingScope(principal,current,libraryId);
+          else if (libraryId === null) projectScope.authorizeAccountProjectSourceForPrincipal(principal,current,source);
           else if (options.devicePage?.locate) projectScope.deviceSourceScope(principal,current,source,libraryId);
           else projectScope.authorizeSourceForPrincipal(principal,current,source);
         }));
@@ -401,7 +403,7 @@ export function createResearchAgentCore(services: ResearchAgentCoreServices, opt
       if(scope.kind==="shared_task") return !!await verifyNamedTask(taskLookup,p.accountId,scope);
       if(scope.kind==="shared_page") return !!await verifyDiscussion(discussionLookup,p.accountId,scope);
       if (navigation.word) {
-        try { if (!await verifyWord(p.accountId,navigation)) return false; } catch { return false; }
+        try { if (!await verifyWord(p.accountId,navigation,true)) return false; } catch { return false; }
       }
       const collection=scope.kind==="project" && !navigation.researchProjectId ? scope.projectId : navigation.collectionId ?? navigation.projectId;
       if(collection && workspace.getCollection(p.accountId,collection)?.archivedAt!==null) return false;

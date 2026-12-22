@@ -73,6 +73,8 @@ export function SharedLibraryPanel({
   const [busy, setBusy] = useState(false);
   const catalogueRequestVersion = useRef(0);
   const [successfulCatalogue, setSuccessfulCatalogue] = useState<{ api: AcademicCloudApi; library: LibrarySummary; sort: LibraryHoldingSort; revision: number } | null>(null);
+  const shown = useRef<{ library: LibrarySummary; sort: LibraryHoldingSort; count: number } | null>(null);
+  shown.current = successfulCatalogue && { library: successfulCatalogue.library, sort: successfulCatalogue.sort, count: holdings.length };
   const catalogueReady = !loading && error === null && successfulCatalogue?.api === api
     && successfulCatalogue.library === library && successfulCatalogue.sort === sort && successfulCatalogue.revision === revision;
 
@@ -130,10 +132,19 @@ export function SharedLibraryPanel({
     let cancelled = false;
     setLoading(true);
     setError(null);
-    const loadHoldings = api.listLibraryHoldingsSorted
-      ? api.listLibraryHoldingsSorted(library.id, sort, null)
-      : api.listLibraryHoldings(library.id).then((items) => ({ holdings: items, nextCursor: null }));
-    loadHoldings.then((page) => {
+    // A refresh reads as many entries again as are shown, so a long list keeps its place.
+    const wanted = shown.current?.library === library && shown.current.sort === sort ? shown.current.count : 0;
+    const loadHoldings = async () => {
+      if (!api.listLibraryHoldingsSorted) return { holdings: await api.listLibraryHoldings(library.id), nextCursor: null };
+      let page = await api.listLibraryHoldingsSorted(library.id, sort, null);
+      const rows = [...page.holdings];
+      while (!cancelled && page.nextCursor && rows.length < wanted) {
+        page = await api.listLibraryHoldingsSorted(library.id, sort, page.nextCursor);
+        rows.push(...page.holdings);
+      }
+      return { holdings: rows, nextCursor: page.nextCursor };
+    };
+    loadHoldings().then((page) => {
       if (cancelled) return;
       setHoldings(page.holdings);
       setNextCursor(page.nextCursor);

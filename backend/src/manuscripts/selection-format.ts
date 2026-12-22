@@ -64,7 +64,7 @@ export function selectionSlices(blocks:readonly ManuscriptBlockNode[],{blockId,a
       add(block.children,first,true,true);
     }
   }
-  if (!quote || quote.length>4000 || !quote.isWellFormed()) changed();
+  if (!quote || quote.length>40_000 || !quote.isWellFormed()) changed();
   return {quote,slices};
 }
 

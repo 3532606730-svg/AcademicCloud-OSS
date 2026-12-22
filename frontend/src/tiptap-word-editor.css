@@ -223,7 +223,8 @@ html[data-theme="dark"] .tt-a4-page { background: var(--theme-subtle); color: va
 .tt-prosemirror-host .ProseMirror blockquote { border-left: 3px solid #9ca3af; margin: 0.8em 0; padding: 4px 12px; opacity: 0.88; }
 .tt-prosemirror-host .ProseMirror table { border-collapse: collapse; width: 100%; margin: 12px 0; }
 .tt-prosemirror-host .ProseMirror th, .tt-prosemirror-host .ProseMirror td { border: var(--cell-border, 1px solid #9ca3af); padding: var(--cell-padding, 6px 8px); vertical-align: top; }
-.tt-fn-ref { display: inline-block; padding: 0 2px; margin: 0 1px; font-size: 0.75em; vertical-align: super; color: #2563eb; cursor: pointer; user-select: none; }
+/* An inline block starts a line of its own, so the paragraph's first-line indent would push the number away from its text. */
+.tt-fn-ref { display: inline-block; text-indent: 0; padding: 0 2px; margin: 0 1px; font-size: 0.75em; vertical-align: super; color: #2563eb; cursor: pointer; user-select: none; }
 span.tt-fn-ref { font-size: inherit; vertical-align: baseline; }
 sub.tt-fn-ref { vertical-align: sub; }
 .tt-page-break { border: none; border-top: 2px dashed #9ca3af; margin: 24px 0; }

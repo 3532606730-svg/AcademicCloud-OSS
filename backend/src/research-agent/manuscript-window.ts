@@ -1,6 +1,6 @@
 import { canEditManuscriptNoteText, manuscriptCellText, manuscriptTocEntries } from "@academiccloud/compute-contracts/manuscript-types";
 import { resolveSectionSettings, standardColumns, standardMargins, standardRunningElements } from "@academiccloud/compute-contracts/manuscript-page-layout";
-import { blockFootnotes } from "../manuscripts/bibliography.js";
+import { blockFootnotes, UNAVAILABLE_SOURCE_TITLE } from "../manuscripts/bibliography.js";
 import type { ManuscriptFootnoteRun, ManuscriptDetailView, ManuscriptBibliographyResponse, ManuscriptBlockNode } from "../contracts/manuscripts.js";
 import type { Json } from "./contracts.js";
 import { ResearchToolError, type RegisteredResearchTool } from "./tool-registry.js";
@@ -130,7 +130,7 @@ export function withManuscriptPaging(tool: RegisteredResearchTool): RegisteredRe
     const input = tool.definition.inputSchema as { properties: Record<string, Json> };
     const { $schema, ...edits } = z.toJSONSchema(notePrivateRequests);
     return { ...tool, definition: { ...tool.definition, version: "v5",
-      description: "For a footnote or endnote with textEditable=true use note_text with its id as noteId, complete expectedText and new text in text. Leave its placement unchanged. Use seriesNumber for the number within each placement. " +
+      description: "Change the text, formatting, tables, figures, contents list, sections, existing notes or Word reviews of a private draft. Add each new footnote with propose_manuscript_footnote instead. For a footnote or endnote with textEditable=true use note_text with its id as noteId, complete expectedText and new text in text. Leave its placement unchanged. Use seriesNumber for the number within each placement. " +
         "For private Word review use ONE edit per approval, only as explicitly requested. Read read_manuscript_review_state first. Use its revision and wordRevision id for op=review accept/reject (keep current/restore previous reading) or root wordComment id for resolve/reopen or as parentId for reply. Never decide earlier notes or replacement history here. For op=comment quote a unique exact passage in a paragraph or one table cell from read_manuscript_content. New comments and replies are labelled AI and signed by the approving account. Never supply author or time. " +
         "Propose ordered edits for review. Copy expectedRevision exactly from manuscript.revision in read_manuscript_content. On conflict read again. Use 1-based original block numbers, rows and columns. " +
         "Design research tables from the question, not a fixed template. For new tables insert a research_table with columns and dataRows, omit unsearched cells. Use op=research to expand, merge, split, sort, style or verify. Read project evidence first. Use evidenceIds from the same project for all claims. On desktop cite at most four different originals per approval. Save page quotations as approved evidence cards first if needed. Keep attested, explicit negation, not_found within examined sources, inference and dispute distinct. Use label only for non-factual dimensions. " +
@@ -146,7 +146,7 @@ export function withManuscriptPaging(tool: RegisteredResearchTool): RegisteredRe
     ...tool,
     definition: {
       ...tool.definition, version: "4",
-      description: "For section titles or outline changes read and verify with headingsOnly=true. Read manuscript.revision, pageSettings and formatted blocks. Compare tables by reading each startBlock with tableRow=1. Follow nextTableCell and check revisions. Inspect footnotes and audit citations before updating; manual cells are protected. toc entries show only complete headings on this page. If partialEntries, follow cursors or read the requested headings to verify. For document settings, including custom header/footer content, explicitly request startBlock=1 and endBlock=1. To inspect a section break and its own running content set startBlock=endBlock to its index. Other ranges omit custom header/footer text. Read draft paragraphs with numbered notes. For the first N words use startBlock and firstWords=N. For N characters use startBlock and firstCharacters=N. Copy openingQuote.text exactly. For whole paragraphs use startBlock through endBlock inclusive. To continue a truncated range send only manuscriptId and cursor=nextCursor. Join fragments in order. A partial bibliography is a preview.",
+      description: "Read a private draft with its numbered paragraphs, notes, tables and settings. For section titles or outline changes read and verify with headingsOnly=true. Read manuscript.revision, pageSettings and formatted blocks. Compare tables by reading each startBlock with tableRow=1. Follow nextTableCell and check revisions. Inspect footnotes and audit citations before updating; manual cells are protected. toc entries show only complete headings on this page. If partialEntries, follow cursors or read the requested headings to verify. For document settings, including custom header/footer content, explicitly request startBlock=1 and endBlock=1. To inspect a section break and its own running content set startBlock=endBlock to its index. Other ranges omit custom header/footer text. Read draft paragraphs with numbered notes. For the first N words use startBlock and firstWords=N. For N characters use startBlock and firstCharacters=N. Copy openingQuote.text exactly. For whole paragraphs use startBlock through endBlock inclusive. To continue a truncated range send only manuscriptId and cursor=nextCursor. Join fragments in order. A partial bibliography is a preview. A sourceStatus of not_checked only means that this reading did not ask the Library. audit_manuscript_citations asks it.",
       inputSchema: { ...input, properties: { ...input.properties,
         headingsOnly: { type: "boolean", description: "Only structural headings with original block numbers and levels. Omits body, note contents and bibliography." },
         tableRow:{type:"integer",minimum:1,maximum:2000,description:"Read table cells from this row of startBlock, including statuses, manual flags and citation anchors."},
@@ -209,7 +209,7 @@ function textWindow(text: string, offset: number, pageBytes: number) {
 
 export function readDraftWindow(ms: ManuscriptDetailView, input: ReadInput,
   summarize: (block: ManuscriptBlockNode, count: AgentNoteCounter) => { type: string; text: string },
-  bibliography?: () => ManuscriptBibliographyResponse): Json {
+  bibliography?: () => ManuscriptBibliographyResponse, sourcesChecked = true): Json {
   const pageBytes = 9 * 1024;
   const totalBlocks = ms.content.blocks.length;
   const headingsOnly = input.cursor ? input.cursor.endsWith(":h") : input.headingsOnly;
@@ -378,13 +378,16 @@ export function readDraftWindow(ms: ManuscriptDetailView, input: ReadInput,
     const entries: Json[] = [], citations: Json[] = [];
     let available = pageBytes / 2;
     for (const item of bib.bibliographyEntries) {
-      const row = { sourceId: item.sourceId, displayTitle: item.displayTitle, rendered: item.rendered };
+      const row: Json = !sourcesChecked && item.displayTitle === UNAVAILABLE_SOURCE_TITLE
+        ? { sourceId: item.sourceId, sourceStatus: "not_checked" }
+        : { sourceId: item.sourceId, displayTitle: item.displayTitle, rendered: item.rendered };
       available -= encoded(row);
       if (available < 0) break;
       entries.push(row);
     }
     for (const item of bib.footnotes) {
-      const row = { number: item.number, id: item.id, renderedCitation: item.renderedCitation ?? item.text, sourceStatus: item.sourceStatus };
+      const row = { number: item.number, id: item.id, renderedCitation: item.renderedCitation ?? item.text,
+        sourceStatus: !sourcesChecked && item.sourceStatus === "unavailable" ? "not_checked" : item.sourceStatus };
       available -= encoded(row);
       if (available < 0) break;
       citations.push(row);

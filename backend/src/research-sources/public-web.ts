@@ -30,7 +30,9 @@ export {
   type PublicWebSearchResultItem,
 } from "./public-web-adapters.js";
 
-export const MAX_WEBPAGE_WINDOW = 16_000;
+/** Characters returned when a caller names no window, and the most that one call returns. */
+export const WEBPAGE_WINDOW = 16_000;
+export const MAX_WEBPAGE_WINDOW = 32_000;
 
 export interface WebpageScholarlyMetadata {
   readonly title: string | null;
@@ -242,11 +244,10 @@ export class PublicWebService {
   ): Promise<PublicWebReadResponse> {
     const parsedUrl = validatePublicHttpsUrl(input.url);
     const start = input.startCharacter ?? 0;
-    const maxChars = input.maxCharacters ?? MAX_WEBPAGE_WINDOW;
-    if (!Number.isSafeInteger(start) || start < 0 || start > 200_000 || !Number.isSafeInteger(maxChars) || maxChars < 10 || maxChars > MAX_WEBPAGE_WINDOW) {
-      throw new ResearchSourceError("invalid_input");
-    }
-    if ((start > 0 && !input.expectedTextSha256) || (input.expectedTextSha256 !== undefined && !/^[a-f0-9]{64}$/u.test(input.expectedTextSha256))) {
+    const maxChars = Math.min(input.maxCharacters ?? WEBPAGE_WINDOW, MAX_WEBPAGE_WINDOW);
+    // The text digest is an optional guard. Every window reports its own, so a caller can also compare them afterwards.
+    if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(maxChars) || maxChars < 1
+      || (input.expectedTextSha256 !== undefined && !/^[a-f0-9]{64}$/u.test(input.expectedTextSha256))) {
       throw new ResearchSourceError("invalid_input");
     }
     const readId = randomUUID();
@@ -263,10 +264,12 @@ export class PublicWebService {
       if (input.expectedTextSha256 && input.expectedTextSha256 !== parsed.textSha256) {
         throw new ResearchSourceError("concurrent_change");
       }
-      if (!parsed.text.length || start >= parsed.text.length) {
+      if (!parsed.text.length) {
         return { readId, url: parsedUrl.toString(), retrievedAt, provenanceTier: "public_web", readingDepth: "webpage_text", status: "invalid_response", document: null };
       }
-      const from = start > 0 && /[\udc00-\udfff]/u.test(parsed.text[start]!) ? start - 1 : start;
+      // A position past the end returns the last window. Its offsets show where it lies.
+      const wanted = start < parsed.text.length ? start : Math.max(0, parsed.text.length - maxChars);
+      const from = wanted > 0 && /[\udc00-\udfff]/u.test(parsed.text[wanted]!) ? wanted - 1 : wanted;
       let end = Math.min(parsed.text.length, from + maxChars);
       if (end < parsed.text.length && /[\ud800-\udbff]/u.test(parsed.text[end - 1]!)) end--;
       return {

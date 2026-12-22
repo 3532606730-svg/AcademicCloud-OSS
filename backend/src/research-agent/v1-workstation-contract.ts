@@ -2,12 +2,16 @@ import { allowsScholarlyComputation, DETERMINISTIC_SCHOLARLY_TOOLS } from "./sch
 import type { ExplicitScope, WorkspaceContext, ToolDefinition, Json } from "./contracts.js";
 import { usesV40Tools } from "./research-instructions.js";
 
+/** A list of holdings read without a query. It names works and holds no source or page text. */
+export const LIBRARY_LISTING = "library_listing";
+export const isLibraryListing = (value:Json) => value!==null && typeof value==="object" && !Array.isArray(value) && value.observation===LIBRARY_LISTING;
+
 /** Automatic title and page lookup use the same wholeLibrary override as passage search. */
 export function automaticSearchDefinition(tool:ToolDefinition):ToolDefinition {
   if (tool.name!=="global_hybrid_search") return tool;
   const schema=tool.inputSchema as {properties:Record<string,Json>};
   return {...tool,inputSchema:{...schema,properties:{...schema.properties,wholeLibrary:{
-    type:"boolean", description:"With query, set true to search authorized Library holdings and pages beyond the open collection. Omit projectId. Only library_holding and library_page kinds are valid here. Search personal projects separately without libraryId or wholeLibrary. Without an open Library, only cached copies are available."
+    type:"boolean", description:"With query, set true to search authorized Library holdings and pages beyond the open collection. Omit projectId. Only library_holding and library_page kinds are valid here. Search personal projects separately without libraryId or wholeLibrary. Without an open Library, only cached copies are available. Without query, set true to list every holding instead of the search open on the screen."
   }}}};
 }
 

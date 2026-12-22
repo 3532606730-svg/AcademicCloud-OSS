@@ -51,6 +51,7 @@ export const CATALOGUE_PATCH_SCHEMA: Json = { type: "object", additionalProperti
  * Every propose_ tool ends the model's turn: the run waits for the human as soon as the proposal exists, so the model gets no later step
  * to explain it (AR0c runs 6 and 7, scenario C). The note tells the model, where it decides to propose, to write its findings first.
  */
+export const PROPOSAL_REVIEW_NOTE = "Prepare for explicit human review; this call does not apply the change. ";
 export const PROPOSAL_PAUSE_NOTE = " The run pauses for the user's decision as soon as this call succeeds, so first write in the same message what the evidence shows " +
   "and why you propose this; you cannot add to that message afterwards.";
 const targetSchema: Json = { type: "object", additionalProperties: false,
@@ -128,7 +129,7 @@ export function workstationProposalTool(tool: RegisteredResearchTool, operations
   const request = (input: Json): Json => ({operation:"catalogue_patch",workstationWriteAction:action,input});
   return {...tool,
     definition: {...tool.definition,version:`${tool.definition.version}_confirmed`,effect:"propose",replay:"idempotent_proposal",
-      description:`Prepare for explicit human review; this call does not apply the change. ${tool.definition.description}${PROPOSAL_PAUSE_NOTE}`},
+      description:PROPOSAL_REVIEW_NOTE + tool.definition.description + PROPOSAL_PAUSE_NOTE},
     execute(context,input) {
       return transactionalResult(() => proposalResult(operations.preview(context,request(input)),action));
     },
@@ -531,7 +532,7 @@ export function createResearchWorkspaceWriteTools(operations: ResearchAgentOpera
         translationText: { type: "string", maxLength: 40_000 },
         analysisNote: { type: "string", maxLength: 40_000 },
         comparisonWitnesses: {
-          type: "array", minItems: 1, maxItems: 3,
+          type: "array", minItems: 1, maxItems: 15,
           items: {
             type: "object", additionalProperties: false,
             required: ["libraryId", "fileId", "sourceId", "physicalPage", "originalText"],
@@ -553,7 +554,7 @@ export function createResearchWorkspaceWriteTools(operations: ResearchAgentOpera
   const insertManuscriptFootnoteTool = makeWorkspaceProposalTool(
     PROPOSE_MANUSCRIPT_FOOTNOTE_TOOL,
     "insert_manuscript_footnote",
-    "Prepare appending a footnote to a specific 1-based text block (heading, paragraph, or blockquote) in one of the researcher's own private Manuscripts, protected by expectedRevision CAS. Always call read_manuscript_content first to read the current revision and blockIndex.",
+    "Prepare appending a footnote to a specific 1-based text block (heading, paragraph, or blockquote) in one of the researcher's own private Manuscripts, protected by expectedRevision CAS. Always call read_manuscript_content first to read the current revision and blockIndex. Prepare several footnotes from the same read with the same expectedRevision, one call each. Each is confirmed and written on its own.",
     {
       type: "object",
       additionalProperties: false,
@@ -562,7 +563,7 @@ export function createResearchWorkspaceWriteTools(operations: ResearchAgentOpera
         manuscriptId: identifierSchema,
         expectedRevision: { type: "integer", minimum: 1 },
         blockIndex: { type: "integer", minimum: 1, maximum: 100_000 },
-        text: { type: "string", minLength: 1, maxLength: 4_000 },
+        text: { type: "string", minLength: 1, maxLength: 20_000 },
         sourceLink: {
           anyOf: [
             { type: "null" },
@@ -600,8 +601,9 @@ export function createResearchWorkspaceWriteTools(operations: ResearchAgentOpera
         manuscriptId: identifierSchema,
         expectedRevision: { type: "integer", minimum: 1 },
         blockIndex: { type: "integer", minimum: 1, maximum: 5000 },
-        expectedText: { type: "string", minLength: 1, maxLength: 1000 },
-        replacementText: { type: "string", maxLength: 1000 },
+        expectedText: { type: "string", minLength: 1, maxLength: 40_000 },
+        replacementText: { type: "string", maxLength: 40_000 },
+        changeSummary: { type: "string", maxLength: 500 },
         evidenceReceiptIds: optionalEvidenceReceipts,
       },
     },

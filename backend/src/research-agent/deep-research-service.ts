@@ -57,7 +57,7 @@ export interface DeepResearchRunRecord {
   readonly status: DeepResearchStatus;
   readonly plan: { readonly subQueries: readonly string[]; readonly useExternalDatabases: boolean; readonly roles: readonly LegacyRole[];
     readonly sourceKeys?: readonly string[]; readonly approvedAuthRevision?: number; readonly pausedBeforeStart?: boolean;
-    readonly pauseRequested?: boolean; readonly searchCompleted?: boolean; readonly reportVersion?: 2 | 3 };
+    readonly pauseRequested?: boolean; readonly searchCompleted?: boolean; readonly reportVersion?: 2 | 3 | 4 };
   readonly steps: readonly DeepResearchStep[];
   readonly findings: readonly DeepResearchFinding[];
   readonly provenanceSummary: { readonly personalCorpus: number; readonly academicDatabase: number; readonly publicWeb: number; readonly modelKnowledge: number };
@@ -93,7 +93,17 @@ function safeJson<T>(raw: string, fallback: T): T {
   try { return JSON.parse(raw) as T; } catch { return fallback; }
 }
 
-export const localQueryLimit = 8;
+export const localQueryLimit = 16;
+/** Leads per local query and per database, and what is kept of each text. All leads of a run share one stored list. */
+const HITS_PER_QUERY = 30, RECORDS_PER_DATABASE = 20, EXCERPT_CHARS = 1200, FINDINGS_CHARS = 500_000;
+function fitFindings(findings: SavedFinding[]): string {
+  let encoded = JSON.stringify(findings);
+  for (let kept = EXCERPT_CHARS; encoded.length > FINDINGS_CHARS && kept >= 1; kept = Math.floor(kept / 2)) {
+    findings.forEach((finding, index) => { if (finding.excerpt.length > kept) findings[index] = { ...finding, excerpt: finding.excerpt.slice(0, kept).toWellFormed() }; });
+    encoded = JSON.stringify(findings);
+  }
+  return encoded;
+}
 
 function localSearchPlan(topic: string, queries: readonly string[] | undefined): string[] {
   if (queries === undefined) return [topic];
@@ -429,7 +439,7 @@ export class DeepResearchService {
     if (input.useExternalDatabases && !this.deps.researchSources) throw new Error("capability_unavailable");
     const useExternal = input.useExternalDatabases === true;
     const subQueries = localSearchPlan(topic, input.localQueries);
-    const plan = { subQueries, ...(useExternal && { localPending: true }), useExternalDatabases: useExternal, roles: [], sourceKeys: input.sourceKeys ?? [], approvedAuthRevision, reportVersion: 3 };
+    const plan = { subQueries, ...(useExternal && { localPending: true }), useExternalDatabases: useExternal, roles: [], sourceKeys: input.sourceKeys ?? [], approvedAuthRevision, reportVersion: 4 };
     const budgetCap = Math.max(0, Number(input.budgetCapUsd ?? 0));
 
     this.database.prepare(`
@@ -560,7 +570,7 @@ export class DeepResearchService {
       }
     }
     for (const sq of queries) {
-      const res = this.deps.globalSearch.search(accountId, { query: sq, mode: "hybrid", ...(projectId ? { projectId } : {}), limit: 12 }, !this.deps.deviceHoldings);
+      const res = this.deps.globalSearch.search(accountId, { query: sq, mode: "hybrid", ...(projectId ? { projectId } : {}), limit: HITS_PER_QUERY }, !this.deps.deviceHoldings);
       for (const hit of res.hits) {
         const key = `${hit.kind}:${hit.id}:${hit.locator.physicalPage ?? ""}`;
         if (seenKeys.has(key)) continue;
@@ -578,7 +588,7 @@ export class DeepResearchService {
           ...(hit.locator.physicalPage && { physicalPage: hit.locator.physicalPage }),
           url: null,
           readingDepth: hit.kind === "library_page" || hit.kind === "evidence_card" ? "excerpt" : "bibliographic",
-          excerpt: hit.snippet.slice(0, 360),
+          excerpt: hit.snippet.slice(0, EXCERPT_CHARS).toWellFormed(),
         });
       }
     }
@@ -599,18 +609,18 @@ export class DeepResearchService {
         if (current.status !== "running") throw new Error("concurrent_change");
         this.database.prepare(`UPDATE deep_research_runs SET steps_json=?, findings_json=?, updated_at=?,
           plan_json=json_set(json_remove(plan_json,'$.localPending'),'$.externalPending',json('true'))
-          WHERE id=? AND account_id=? AND status='running'`).run(JSON.stringify(steps), JSON.stringify(findings), new Date().toISOString(), run.id, accountId);
+          WHERE id=? AND account_id=? AND status='running'`).run(JSON.stringify(steps), fitFindings(findings), new Date().toISOString(), run.id, accountId);
       }).immediate();
       const t2 = Date.now();
       try {
         const fed = await this.deps.researchSources.federatedSearch(accountId, {
           query: topic,
           ...(sourceKeys?.length ? { databaseKeys: [...sourceKeys] } : {}),
-          maxResultsPerSource: 6,
+          maxResultsPerSource: RECORDS_PER_DATABASE,
           includePublicWeb: false,
-        }, AbortSignal.any([signal, AbortSignal.timeout(15_000)]));
+        }, AbortSignal.any([signal, AbortSignal.timeout(60_000)]));
         signal?.throwIfAborted();
-        for (const rec of fed.academicDatabaseResults.slice(0, 20)) {
+        for (const rec of fed.academicDatabaseResults) {
           dbCount += 1;
           const excerptSource = rec.excerptSource;
           const primarySource = rec.matchedSources.find(source => source.key === excerptSource?.key && source.nativeId === excerptSource.nativeId) ?? rec.matchedSources[0];
@@ -623,7 +633,7 @@ export class DeepResearchService {
             locator: rec.doi || rec.date || primarySource?.key || rec.dedupKey,
             url: publicLink(primarySource?.url ?? rec.url),
             readingDepth: rec.abstractOrSnippet ? (rec.excerptSource?.kind === "abstract" ? "abstract" : "excerpt") : "bibliographic",
-            excerpt: (rec.abstractOrSnippet || `${rec.creators.join(", ")} (${rec.date ?? "n.d."})`).slice(0, 360),
+            excerpt: (rec.abstractOrSnippet || `${rec.creators.join(", ")} (${rec.date ?? "n.d."})`).slice(0, EXCERPT_CHARS).toWellFormed(),
           });
         }
         const { sourcesQueried, sourcesSucceeded } = fed.provenanceSummary;
@@ -671,9 +681,11 @@ export class DeepResearchService {
       // Settle an in-flight search before pausing. Resume can then consume these rows without repeating the request.
       this.database.prepare(`UPDATE deep_research_runs SET status='paused',steps_json=?,findings_json=?,updated_at=?,
         plan_json=json_set(json_remove(plan_json,'$.pauseRequested','$.externalPending','$.localPending','$.leaseOwner','$.leaseUntil'),'$.searchCompleted',json('true'))
-        WHERE id=? AND account_id=? AND status='running'`).run(JSON.stringify(steps), JSON.stringify(findings), new Date().toISOString(), id, accountId);
+        WHERE id=? AND account_id=? AND status='running'`).run(JSON.stringify(steps), fitFindings(findings), new Date().toISOString(), id, accountId);
       return;
     }
+    // The report and its hash are derived from the stored leads.
+    const encodedFindings = fitFindings(findings);
     const { topic, researchQuestion: question, projectId, plan: { subQueries } } = current;
     const {reportMarkdown, provenanceSummary} = renderReport(topic, question, findings, steps, current.plan.reportVersion);
     const completedAt = new Date().toISOString();
@@ -684,7 +696,7 @@ export class DeepResearchService {
         findings_json = CASE WHEN json_extract(plan_json,'$.searchCompleted')=1 THEN findings_json ELSE ? END, provenance_summary_json = ?,
         report_markdown = ?, reproducibility_hash = ?, updated_at = ?, completed_at = ?
       WHERE id = ? AND account_id = ? AND status = 'running'
-    `).run(JSON.stringify(steps), JSON.stringify(findings), JSON.stringify(provenanceSummary), reportMarkdown, reproducibilityHash, completedAt, completedAt, id, accountId);
+    `).run(JSON.stringify(steps), encodedFindings, JSON.stringify(provenanceSummary), reportMarkdown, reproducibilityHash, completedAt, completedAt, id, accountId);
 
   }
 }

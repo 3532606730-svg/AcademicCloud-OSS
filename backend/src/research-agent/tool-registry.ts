@@ -28,7 +28,8 @@ export interface RegisteredResearchTool {
   executionTimeoutMs?(run: AgentRunState, input: Json): number;
   parse(input: Json): Json;
   execute(context: CoreExecutionContext, input: Json): ToolResult<Json> | Promise<ToolResult<Json>>;
-  revalidate(context: CoreExecutionContext, input: Json, result: ToolResult<Json>, phase?: "fresh" | "replay"): void | Promise<void>;
+  /** "review" is the researcher looking back at an own run. Nothing is sent to a model, and a later draft withdraws nothing. */
+  revalidate(context: CoreExecutionContext, input: Json, result: ToolResult<Json>, phase?: "fresh" | "replay" | "review"): void | Promise<void>;
   recover?(context: CoreExecutionContext, input: Json): ToolResult<Json> | null | Promise<ToolResult<Json> | null>;
 }
 export interface ResearchToolEvidence {
@@ -383,7 +384,7 @@ export class ResearchToolRegistry implements CoreToolPort {
       if (!result.ok) return false;
       const checked=await savedSourceRead(row.tool_name,result.value);
       if (checked===false) return false;
-      if (checked===null) await handler.revalidate(context,JSON.parse(data.input_json) as Json,result,"replay");
+      if (checked===null) await handler.revalidate(context,JSON.parse(data.input_json) as Json,result,"review");
       await this.revalidateReceipts(context,result.receiptIds);
       return true;
     });

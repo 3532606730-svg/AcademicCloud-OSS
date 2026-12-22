@@ -867,37 +867,40 @@ export function createResearchReadTools(services: ResearchReadToolServices,
           : correctionSearch.discover(context, input);
         if (providerJson(result.value) !== providerJson(current)) fail("source_changed");
       } },
-    { definition: definition("read_indexed_pages", `Read whole pages, or a character range, of library documents from the full text, up to ${INDEXED_READER_LIMITS.pages} pages per call. Pass either { pages: [...] } for arbitrary pages, or the compact single-book form { libraryId, source, startPage, endPage } to read a contiguous page range without repeating source metadata. Your own OCR corrections take precedence. Copy libraryId and source from a search result or the workspace.`,
+    { definition: definition("read_indexed_pages", `Read whole pages, or a character range, of library documents from the full text, up to ${INDEXED_READER_LIMITS.pages} pages per call. Pass either { pages: [...] } for arbitrary pages, or the compact single-book form { libraryId, source, startPage, endPage } to read a contiguous page range without repeating source metadata. Your own OCR corrections take precedence. Copy libraryId and source from a search result or the workspace. A longer list or range returns its first ${INDEXED_READER_LIMITS.pages} pages. `
+      + "Pages that cannot be returned are named in unavailable: no_text (nothing recognised yet, the page needs OCR), own_correction (your corrected transcription replaces it, read it with read_private_ocr), "
+      + "past_end (the range starts after the page's text), outside_selection, changed (search again for the current edition), not_accessible, not_available.",
       objectSchema({
-        pages: indexedPageList,
+        pages: { ...indexedPageList, maxItems: 500 },
         libraryId: { type: "string", pattern: "^[A-Za-z0-9_-]{1,128}$", maxLength: 128, description: "Required in range mode (alongside source, startPage, endPage). Omit when using pages[]." },
         source: sourceSchema,
         startPage: { type: "integer", minimum: 1, maximum: 1_000_000 },
         endPage: { type: "integer", minimum: 1, maximum: 1_000_000 },
-      }, []), objectSchema({ reads: readsSchema })),
+      }, []), objectSchema({ reads: readsSchema, unavailable: { type: "array", items: objectSchema({ sourceId: identifierSchema, page: { type: "integer", minimum: 1 },
+        reason: { enum: ["no_text", "own_correction", "past_end", "outside_selection", "changed", "not_accessible", "not_available"] } }) } }, ["reads"])),
       parse: value => {
         if (!value || typeof value !== "object" || Array.isArray(value)) fail("invalid_input");
         const raw = value as Record<string, unknown>;
         if (Object.hasOwn(raw, "pages")) {
           object(raw, ["pages"]);
-          const pages = array(raw.pages, INDEXED_READER_LIMITS.pages);
+          const pages = array(raw.pages, 500);
           if (!pages.length) fail("invalid_input");
-          return json({ pages: pages.map(parseIndexedPageRead) });
+          return json({ pages: pages.map(parseIndexedPageRead).slice(0, INDEXED_READER_LIMITS.pages) });
         }
         object(raw, ["libraryId", "source", "startPage", "endPage"]);
         id(raw.libraryId);
         const src = source(raw.source);
         integer(raw.startPage, 1, 1_000_000);
-        integer(raw.endPage, raw.startPage as number, Math.min(1_000_000, (raw.startPage as number) + INDEXED_READER_LIMITS.pages - 1));
+        integer(raw.endPage, raw.startPage as number, 1_000_000);
         const expanded = [];
-        for (let p = raw.startPage as number; p <= (raw.endPage as number); p++) {
+        for (let p = raw.startPage as number; p <= (raw.endPage as number) && expanded.length < INDEXED_READER_LIMITS.pages; p++) {
           expanded.push(parseIndexedPageRead({ libraryId: raw.libraryId, source: src, physicalPage: p }));
         }
         return json({ pages: expanded });
       },
       execute: async (context, input) => {
-        const reads = await services.indexedReader.readToolPages(context,input,services.mayReadDeviceSources);
-        return success(json({ reads: reads.map(summary) }), reads);
+        const { reads, unavailable } = await services.indexedReader.readAvailablePages(context,input,services.mayReadDeviceSources);
+        return success(json({ reads: reads.map(summary), ...(unavailable.length ? { unavailable } : {}) }), reads);
       }, revalidate },
     { definition: definition("search_indexed_passages", "Full-text search of the library and of your own OCR corrections. The query is one or more keywords separated by spaces, not a sentence: "
         + "a page matches when it contains any of them, each Chinese keyword exactly as written (traditional and simplified forms match each other; "
@@ -997,7 +1000,7 @@ export function createResearchReadTools(services: ResearchReadToolServices,
         canEditMetadataAtObservation: result.canEditMetadata, observedAt: observedAt() }), [result.read]); }, revalidate },
     ...(["ocr_request", "ocr_book"] as const).map(kind => ({
       definition: definition(kind === "ocr_request" ? "read_ocr_request_diagnostics" : "read_ocr_book_diagnostics",
-        "Read actual account-private Core OCR observations. Error codes are recorded facts, not an engine-cause diagnosis. Cached results are explicitly historical; no engine/request/retry is started."+RESEARCH_LIBRARY_ID_NOTE,
+        "Find out why an OCR task failed or stopped, from actual account-private Core OCR observations. Error codes are recorded facts, not an engine-cause diagnosis. Cached results are explicitly historical; no engine/request/retry is started."+RESEARCH_LIBRARY_ID_NOTE,
         kind === "ocr_request" ? objectSchema({ libraryId: optionalLibraryId, source: sourceSchema, requestId: ocrTaskIdSchema }, ["source","requestId"])
           : objectSchema({ libraryId: optionalLibraryId, source: sourceSchema, bookId: identifierSchema, afterSequence: { type: "integer", minimum: 0, maximum: 2048 } }, ["source", "bookId"]),
         objectSchema({ observation: kind === "ocr_request" ? requestObservationSchema : bookObservationSchema, reads: readsSchema }), ["source:read", "personal_ocr:read"]),

@@ -13,6 +13,7 @@ import type { ResearchSourceSearchInput, ResearchSourceSearchResponse, ResearchS
 import type { ResearchSourceDocumentAuthority, ResearchSourceDocumentInput, ResearchSourceDocumentResponse } from "./public-contracts.js";
 import {
   DOCUMENT_HANDLE_TTL_MS,
+  DOCUMENT_WINDOW,
   MAX_DOCUMENT_WINDOW,
   locItemId,
   officialDocumentPath,
@@ -378,11 +379,11 @@ export class ResearchSourcesRuntime {
   }
   async readDocument(accountId: string, input: ResearchSourceDocumentInput, signal: AbortSignal): Promise<ResearchSourceDocumentResponse> {
     exact(input, ["documentHandle"], ["startCharacter", "maxCharacters", "expectedTextSha256"]);
-    const start = input.startCharacter ?? 0, maximum = input.maxCharacters ?? MAX_DOCUMENT_WINDOW;
-    if (!Number.isSafeInteger(start) || start < 0 || start > 400_000 || !Number.isSafeInteger(maximum) || maximum < 2 || maximum > MAX_DOCUMENT_WINDOW
+    const start = input.startCharacter ?? 0, maximum = Math.min(input.maxCharacters ?? DOCUMENT_WINDOW, MAX_DOCUMENT_WINDOW);
+    if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(maximum) || maximum < 1
       || Object.keys(input).some(key => input[key] === undefined)) throw new ResearchSourceError("invalid_input");
-    if ((start > 0 && input.expectedTextSha256 === undefined) || (input.expectedTextSha256 !== undefined
-      && (typeof input.expectedTextSha256 !== "string" || !/^[a-f0-9]{64}$/u.test(input.expectedTextSha256)))) throw new ResearchSourceError("invalid_input");
+    if (input.expectedTextSha256 !== undefined
+      && (typeof input.expectedTextSha256 !== "string" || !/^[a-f0-9]{64}$/u.test(input.expectedTextSha256))) throw new ResearchSourceError("invalid_input");
     const grant = this.persistence.runInTransaction(() => this.documentGrant(accountId, input.documentHandle));
     let release: () => void;
     try { release = this.admission.acquire(accountId); }
@@ -416,9 +417,10 @@ export class ResearchSourcesRuntime {
           current();
           const parsed = parseOfficialDocument(body, grant.authority.nativeId, docProvider);
           if (input.expectedTextSha256 !== undefined && input.expectedTextSha256 !== parsed.textSha256) throw new ResearchSourceError("concurrent_change");
-          if (start >= parsed.text.length) throw new ResearchSourceError("invalid_input");
+          // A position past the end returns the last window. Its offsets show where it lies.
+          const wanted = start < parsed.text.length ? start : Math.max(0, parsed.text.length - maximum);
           // UTF-16 offsets match JS string windows; never split an astral character.
-          const from = start > 0 && /[\udc00-\udfff]/u.test(parsed.text[start]!) ? start - 1 : start;
+          const from = wanted > 0 && /[\udc00-\udfff]/u.test(parsed.text[wanted]!) ? wanted - 1 : wanted;
           let end = Math.min(parsed.text.length, from + maximum);
           if (end < parsed.text.length && /[\ud800-\udbff]/u.test(parsed.text[end - 1]!)) end--;
           document = { readId: randomUUID(), retrievedAt: this.now().toISOString(), url: `${scope.origin}${scope.path}`,

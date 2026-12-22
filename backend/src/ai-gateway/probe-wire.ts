@@ -58,7 +58,7 @@ function validateChallenge(input: AiProbeChallenge): void {
 }
 
 /** Build the complete allowlisted request before DNS. No caller-supplied prompt, schema or payload survives. */
-export function createAiProbeWire(input: AiProbeChallenge, dialect: AiDialect = "openai", documentedDeepSeekChat = false): Readonly<AiProbeWire> {
+export function createAiProbeWire(input: AiProbeChallenge, dialect: AiDialect = "openai", documentedDeepSeekChat = false, openAiPlatform = false): Readonly<AiProbeWire> {
   validateChallenge(input);
   if (!(dialect in AI_DIALECT_PROBES) || !AI_DIALECT_PROBES[dialect].includes(input.capability)) throw new AiConnectionError("egress_denied");
   if (documentedDeepSeekChat && (dialect !== "openai" || input.modelId !== "deepseek-flash" ||
@@ -110,10 +110,12 @@ export function createAiProbeWire(input: AiProbeChallenge, dialect: AiDialect = 
       : [{ type: "text", text: `The attached one-page PDF shows a six-character code. ${reply}` },
         { type: "file", file: { filename: "academiccloud-capability-test.pdf", file_data: `data:application/pdf;base64,${renderAiProbeCodePdf(aiProbeCode(nonce)).toString("base64")}` } }];
     payload = { model: modelId, messages: [{ role: "user", content }],
-      [documentedDeepSeekChat ? "max_tokens" : "max_completion_tokens"]: challenge.maxOutputTokens, stream: capability === "stream", store: false, n: 1,
+      // The same names as a research step sends: compatible services know max_tokens, OpenAI's newer models only the other one.
+      [openAiPlatform ? "max_completion_tokens" : "max_tokens"]: challenge.maxOutputTokens, stream: capability === "stream",
+      ...(openAiPlatform ? { store: false } : {}),
       ...thinkingFields,
       ...(capability === "stream" ? { stream_options: { include_usage: true } } : {}),
-      ...(capability === "tools" ? { parallel_tool_calls: false,
+      ...(capability === "tools" ? {
         tools: [{ type: "function", function: { name: AI_PROBE_FUNCTION, ...(documentedDeepSeekChat ? {} : { strict: true }), parameters: schema } }],
         tool_choice: documentedDeepSeekChat ? "auto" : { type: "function", function: { name: AI_PROBE_FUNCTION } },
       } : {}),

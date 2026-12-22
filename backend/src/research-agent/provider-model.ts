@@ -42,6 +42,9 @@ export function providerStepDiagnostic(error: unknown): string {
   const slug = named.toLowerCase().replace(/[^a-z0-9]+/gu, "_").replace(/^_+|_+$/gu, "").slice(0, 48);
   return slug ? `error_${slug}` : "unknown_error";
 }
+/** Beside a completed step, when the service says that another model id answered than the one requested. */
+export const replyModelIdentity = (model: string) =>
+  "answered_by_" + (model.toLowerCase().replace(/[^a-z0-9.]+/gu, "_").replace(/^_+|_+$/gu, "").slice(0, 52) || "other");
 /** A transport failure carries both its code and, for a provider refusal, the status the provider answered with. */
 function connectionIdentity(error: { readonly code: unknown; readonly httpStatus?: unknown; readonly interruptedDeviceResponse?: unknown }): string {
   const code = String(error.code);
@@ -66,7 +69,7 @@ export const MAX_THINKING_SIGNATURE = 1_048_576;
 /** Marks reasoning a chat-format endpoint returned as reasoning_content (DeepSeek, Kimi, GLM, Qwen): it has no provider signature, is sent
  * back only as reasoning_content on that wire, and never as an Anthropic thinking block. */
 export const CHAT_REASONING_SIGNATURE = "chat-reasoning-content";
-export const PROVIDER_STEP_LIMITS = { messages: 1024, parts: 256, tools: 128, receipts: 4096, calls: 32,
+export const PROVIDER_STEP_LIMITS = { messages: 1024, parts: 256, tools: 128, receipts: 4096, calls: 128,
   inputBytes: 16_777_216, outputBytes: 16_777_216, textChars: 2_000_000, events: 400_000,
   /** One step's thinking text; it is replayed to the provider, never shown as the answer. */
   reasoningChars: 4_000_000,
@@ -106,7 +109,8 @@ function canonicalProviderJson(value:unknown,limit:number,rootDepth:number) {
   let nodes = 0, budget = 0;
   const charge = (n: number) => { budget += n; if (budget > limit) providerFail("invalid_input"); };
   function visit(v: unknown, depth: number): Json {
-    if (++nodes > 20000 || depth > 24) providerFail("invalid_input");
+    // The byte limit bounds a long conversation. This count only stops a runaway structure.
+    if (++nodes > 2_000_000 || depth > 24) providerFail("invalid_input");
     if (v === null || typeof v === "boolean") { charge(5); return v; }
     if (typeof v === "number") { if (!Number.isFinite(v)) providerFail("invalid_input"); charge(String(v).length); return v; }
     if (typeof v === "string") { providerString(v,limit,true); charge(Buffer.byteLength(JSON.stringify(v))); return v; }
@@ -196,6 +200,8 @@ export interface ResearchProviderCodec {
   readonly resumableNativeState: boolean;
   prepare(step: ProviderStep, systemInstruction: string, nativeState?: readonly ResearchNativeCodecState[]): Promise<ResearchPreparedStep>;
   takeNativeState?(prepared: ResearchPreparedStep): ResearchNativeCodecState | null;
+  /** The model that the service says answered. It can differ from the requested id: a dated release, a deployment name or a gateway route. */
+  replyModel?(prepared: ResearchPreparedStep): string | null;
   decode(prepared: ResearchPreparedStep, response: ReadableStream<Uint8Array>, signal: AbortSignal, onReasoningStarted?: () => void): AsyncIterable<ProviderEvent>;
   release?(prepared: ResearchPreparedStep): void;
 }

@@ -6,6 +6,7 @@ import type { ResearchReadEvidence } from "./read-tools.js";
 import { isStrictEvidenceScope } from "./contracts.js";
 import { sameDialogueScope } from "./scoped-dialogue.js";
 import { sameResearchSource } from "./project-scope.js";
+import { isLibraryListing } from "./v1-workstation-contract.js";
 
 const PAGE = 65_536;
 // Serial investigations share lane zero with the lead. Exclude their reserved
@@ -20,19 +21,26 @@ const activityRows = foregroundRows + ` AND s.tool_calls>0
     AND json_extract(o.output_json,'$[#-2].kind')='tool_call'
     AND (json_extract(o.output_json,'$[0].kind')='text_delta' OR
       (json_extract(o.output_json,'$[0].kind')='reasoning' AND json_extract(o.output_json,'$[1].kind')='text_delta'))`;
+const NOTE_CHARS = 4000;
 function publicNote(text:string) {
-  const note=text.trim();
-  if (!note || note.length>600 || !/\p{L}/u.test(note)) return null;
-  // Drop a technical block as a whole instead of rewriting a model statement.
-  if (/[{}`<>]|\w+_\w+|\b(?:sourceId|resourceId|artifactId|libraryId|projectId|physicalPage|toolCallId|receiptId|runId|stepId|toolName)\b|[a-f0-9]{24,}|https?:\/\/|\[\[|\]\(/iu.test(note)) return null;
-  return note;
+  const kept: string[]=[];
+  let code=false;
+  for (const line of text.trim().split("\n")) {
+    if (/^\s*```/u.test(line)) { code=!code; continue; }
+    // A line with internal names, identifiers or arguments is left out as a whole instead of rewriting a model statement.
+    if (!code && !/[{}]|[a-z0-9]+_[a-z0-9]+|\b(?:sourceId|resourceId|artifactId|libraryId|projectId|physicalPage|toolCallId|receiptId|runId|stepId|toolName)\b|[a-f0-9]{24,}/iu
+      .test(line.replace(/https?:\/\/[^\s)\]>]+/giu,""))) kept.push(line);
+  }
+  const note=kept.join("\n").replace(/\n{3,}/gu,"\n\n").trim();
+  return /\p{L}/u.test(note) ? note.length>NOTE_CHARS ? note.slice(0,NOTE_CHARS-1).toWellFormed()+"…" : note : null;
 }
 const rows = foregroundRows + ` AND s.dialect=?
     AND json_extract(o.output_json,'$[0].kind')='reasoning' AND json_type(o.output_json,'$[0].text')='text'
     AND length(json_extract(o.output_json,'$[0].text'))>0 AND (s.dialect='anthropic' OR json_extract(o.output_json,'$[0].signature')=?)`;
 type Locator = {resourceId:string;sourceId:string;artifactId?:string;artifactVersionId?:string};
 type ResolvedSource = {source:SourceVersion;libraryId:string|null};
-type CheckCurrentSource = (actual:ResolvedSource)=>void;
+/** Without source it asks for the Library as a whole. */
+type CheckCurrentSource = (actual:{source?:SourceVersion;libraryId:string|null})=>void;
 interface Authority {
   workspace(principal:ResearchAgentPrincipal,run:AgentRunState):Promise<boolean>;
   review(principal:ResearchAgentPrincipal,run:AgentRunState,callId:string,sourceRead:(name:string,result:Json)=>Promise<boolean|null>):Promise<boolean>;
@@ -65,7 +73,7 @@ export class ResearchModelReasoning {
     if (run.envelope.devicePageOcr || run.envelope.retainedDesktopOcrId) return {activity};
     const notes=this.db.prepare<[string,string],{started:string;receipts:string;text:string}>(`SELECT s.started_at started,
       s.evidence_receipt_ids_json receipts, substr(CASE WHEN json_extract(o.output_json,'$[0].kind')='text_delta'
-        THEN json_extract(o.output_json,'$[0].text') ELSE json_extract(o.output_json,'$[1].text') END,1,601) text`
+        THEN json_extract(o.output_json,'$[0].text') ELSE json_extract(o.output_json,'$[1].text') END,1,${2*NOTE_CHARS}) text`
       +activityRows+" ORDER BY s.rowid").all(p.accountId,runId);
     if (!notes.length || !await this.historyAllowed(p,run,true)) return {activity};
     const permits=await this.dependencies(p,run,undefined,true);
@@ -185,7 +193,10 @@ export class ResearchModelReasoning {
           const hits=Array.isArray(data.hits) ? data.hits.filter(hit=>object(hit) &&
             (hit.kind==="library_page" || hit.kind==="library_holding")) : [];
           const books=object(data.cloudHoldings) ? data.cloudHoldings.items : undefined;
-          const lists=[data.items,data.sources,data.libraryPageMatches,data.devicePageMatches,books].filter(Array.isArray);
+          // A list of a whole Library names no edition. Its Library is checked instead of every title.
+          const listing=isLibraryListing(data);
+          if (listing) checkCurrent({libraryId:typeof data.libraryId==="string" ? data.libraryId : null});
+          const lists=[listing ? undefined : data.items,data.sources,data.libraryPageMatches,data.devicePageMatches,books].filter(Array.isArray);
           if (!await verify([...hits,...lists.flat()],false)) return false;
         }
         if (name==="list_project_sources" && Array.isArray(data.sources)
@@ -204,6 +215,8 @@ export class ResearchModelReasoning {
         if(!sources.length) return null;
         return verify(sources);
       }
+      if(name==="global_hybrid_search" && library && data.observation==="current_library_search" && Array.isArray(data.items) && data.items.length)
+        return verify(data.items);
       if(name==="search_indexed_passages" && (library || checkCurrent) && Array.isArray(data.documents) && data.documents.length) {
         // The registered passage handler rechecks the original search scope, which
         // can span Libraries. A navigation Library alone cannot describe it.

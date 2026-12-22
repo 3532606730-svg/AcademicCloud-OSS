@@ -61,7 +61,8 @@ export function validDeviceRequest(value: unknown,nativeOcr = false): value is D
   const route = path.split("?")[0]!;
   if (method === "POST" && route === localCloudOcrRequestPath
     && (typeof body.deviceId !== "string" || !body.deviceId.startsWith("cloud-ds-"))) return false;
-  const limit = manuscriptImportPath.test(route) ? 24 : manuscriptDocumentPath.test(route) ? 9 : route === localCloudOcrRequestPath ? 4 : 1;
+  const limit = manuscriptImportPath.test(route) ? 24 : manuscriptDocumentPath.test(route) ? 9 : route === localCloudOcrRequestPath ? 4
+    : route === "/api/research/bibliography/import" ? 8 : 1;
   return Buffer.byteLength(JSON.stringify(body)) <= limit * 1024 * 1024;
 }
 
@@ -257,7 +258,7 @@ export async function openLocalWorkstation(options: { databasePath: string; data
     new InMemoryStorageAdapter(), undefined, bytes ? {version:"device-v1",bytes} : null, undefined, undefined,
     { egress: gateway.egress, transport: gateway.transport, retryBeforeRequest: false, stepOutputLimit: gateway.stepOutputLimit, deviceModel:gateway.deviceModel,
       deviceContext: deviceContextReader(),
-      deviceBudgetApproved: (id, profileId) => id === accountId && gateway.hasGrant(profileId), strictDeviceAccounting: true,
+      deviceBudgetApproved: (id, profileId) => id === accountId && gateway.hasGrant(profileId),
       deviceCatalogue: new DeviceCatalogueAuthority(async (id, kind, input) => id === accountId && host.deviceEvidence
         ? host.deviceEvidence(id, kind, input) : null),
       deviceMcp: {
@@ -333,6 +334,7 @@ export async function openLocalWorkstation(options: { databasePath: string; data
       },
       deviceHoldingSearch: searchHoldings,
       deviceTranscriptions:(id,target,work)=>reader.withAgentTranscriptions(id,target,host.deviceEvidence,work),
+      ...(host.deviceEvidence && {deviceRecordSearch:(id,input,search)=>reader.withAgentSearch(id,input,host.deviceEvidence,search)}),
       attestsOcrCorrection: (id,source,page,revision) => pages.attestsCorrection(id,source,page,revision),
       taskLookup:async(id,selection)=>id===accountId ? await host.deviceEvidence?.(id,"named_task",selection) as import("../contracts/shared-projects.js").TaskStatusView|null ?? null : null,
       deviceFontCheck: async (id,names,external) => id===accountId && host.deviceEvidence
@@ -417,10 +419,11 @@ export async function openLocalWorkstation(options: { databasePath: string; data
       },
       readerPageTargets(request: unknown, after?: string) {
         if (!validDeviceRequest(request)) return null;
-        return request.path.startsWith("/api/workspace/collections/") ? reader.collectionPageTargets(request, after) : reader.pageTargets(request, after);
+        return request.path.startsWith("/api/workspace/collections/") || request.path.split("?")[0] === "/api/workspace/reading"
+          ? reader.collectionPageTargets(request, after) : reader.pageTargets(request, after);
       },
       registerCollectionReference: (resourceId: string, proof: HoldingProof) => reader.registerCollectionReference(resourceId, proof),
-      collectionIds: (resourceId: string, proof: HoldingProof) => reader.collectionIds(resourceId, proof),
+      personalRecords: (resourceId: string, proof: HoldingProof) => reader.personalRecords(resourceId, proof),
       projectTargets(request: unknown) {
         return validDeviceRequest(request) ? reader.projectTargets(request) : null;
       },
@@ -450,7 +453,8 @@ export async function openLocalWorkstation(options: { databasePath: string; data
           headers: { cookie: "ac_session=" + secret, origin: deviceOrigin, ...(request.body ? { "content-type": "application/json" } : {}) },
           ...(request.body ? { payload: request.body } : {}) });
         const targets = reader.projectTargets(request);
-        const isCollection = route === "/api/workspace/collections" || route.startsWith("/api/workspace/collections/");
+        const isReading = route === "/api/workspace/reading" || /^\/api\/workspace\/resources\/[^/]+\/reading$/u.test(route);
+        const isCollection = isReading || route === "/api/workspace/collections" || route.startsWith("/api/workspace/collections/");
         const isTranscription = route === "/api/scholarly/corpus/search" || route === "/api/scholarly/transcriptions" || route.startsWith("/api/scholarly/transcriptions/");
         const decisions = request.method === "GET" && /^\/api\/research-agent\/runs\/([A-Za-z0-9_-]{1,128})\/proposals$/u.exec(route)?.[1];
         const confirm = request.method === "POST" && /^\/api\/research-agent\/proposals\/([A-Za-z0-9_-]{1,128})\/confirm$/u.exec(route)?.[1];

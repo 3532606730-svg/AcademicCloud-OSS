@@ -6,7 +6,8 @@ import { useLanguage } from "./i18n-react.tsx";
 
 type Page = { physicalPage: number; language: string; engineVersion: string };
 type Source = { resourceId: string; sourceId: string };
-const PAGE_LIMIT = 32;
+/** Core takes a backup in parts of this size. */
+const PAGES_PER_REQUEST = 32;
 const STATES: Record<DesktopRetentionRequest["state"], [string, string]> = {
   pending: ["旧申请，待本人确认", "Earlier request, awaiting your confirmation"],
   approved: ["待备份", "Ready for backup"],
@@ -31,7 +32,7 @@ export function DesktopOcrRetentionPanel({ api, entry }: {
   const [label, setLabel] = useState("");
   const [action, setAction] = useState<string | null>(null);
   const [readVersion, setReadVersion] = useState(0);
-  const idempotency = useRef<string | null>(null);
+  const idempotency = useRef(new Map<string, string>());
   const read = useRef<AbortController | null>(null);
   const source = { resourceId: entry.resourceId, sourceId: entry.sourceId };
 
@@ -54,7 +55,6 @@ export function DesktopOcrRetentionPanel({ api, entry }: {
   }, [api, entry.resourceId, entry.sourceId, readVersion, zh]);
 
   function toggle(page: Page) {
-    idempotency.current = null;
     setSelection(selected => selected.some(item => item.physicalPage === page.physicalPage)
       ? selected.filter(item => item.physicalPage !== page.physicalPage)
       : [...selected, page]);
@@ -63,20 +63,27 @@ export function DesktopOcrRetentionPanel({ api, entry }: {
   async function submit() {
     const first = selection[0];
     if (!first || action || loading) return;
-    const clientRequestId = idempotency.current ??= crypto.randomUUID();
+    const all = [...selection].sort((a, b) => a.physicalPage - b.physicalPage);
     setAction("submit"); setError(""); setLabel("");
     try {
-      const request = await api.submit({ ...source, clientRequestId, engineVersion: first.engineVersion, language: first.language,
-        physicalPages: selection.map(page => page.physicalPage), consent: true });
-      if (request.resourceId !== source.resourceId || request.sourceId !== source.sourceId ||
-          request.physicalPages.length !== selection.length || !selection.every(page => request.physicalPages.includes(page.physicalPage))) throw new Error("source_changed");
-      if (request.state !== "stored") {
-        if (request.state !== "approved") throw new Error("backup_unavailable");
-        const saved = await compute?.retainOcr?.(entry.key, request.id);
-        if (!saved?.ok) throw new Error("backup_unconfirmed");
+      for (let start = 0; start < all.length; start += PAGES_PER_REQUEST) {
+        const pages = all.slice(start, start + PAGES_PER_REQUEST), key = pages.map(page => page.physicalPage).join(",");
+        const clientRequestId = idempotency.current.get(key) ?? crypto.randomUUID();
+        idempotency.current.set(key, clientRequestId);
+        const request = await api.submit({ ...source, clientRequestId, engineVersion: first.engineVersion, language: first.language,
+          physicalPages: pages.map(page => page.physicalPage), consent: true });
+        if (request.resourceId !== source.resourceId || request.sourceId !== source.sourceId ||
+            request.physicalPages.length !== pages.length || !pages.every(page => request.physicalPages.includes(page.physicalPage))) throw new Error("source_changed");
+        if (request.state !== "stored") {
+          if (request.state !== "approved") throw new Error("backup_unavailable");
+          const saved = await compute?.retainOcr?.(entry.key, request.id);
+          if (!saved?.ok) throw new Error("backup_unconfirmed");
+        }
+        idempotency.current.delete(key);
+        // Saved pages leave the selection, so a retry goes on with the rest.
+        setSelection(selected => selected.filter(page => !pages.includes(page)));
+        if (all.length > PAGES_PER_REQUEST) setLabel(zh ? `已备份 ${start + pages.length} / ${all.length} 页…` : `${start + pages.length} of ${all.length} pages backed up…`);
       }
-      idempotency.current = null;
-      setSelection([]);
       setLabel(zh ? "已备份，仅本人可读。" : "Backed up for your private use.");
       setReadVersion(version => version + 1);
     } catch { setError(zh ? "备份结果待确认。请刷新记录或重试。" : "Submission could not be confirmed. Refresh or retry this request."); }
@@ -129,12 +136,17 @@ export function DesktopOcrRetentionPanel({ api, entry }: {
     {available === null ? <p role="status">{zh ? "正在读取本机识别页…" : "Reading device OCR pages…"}</p>
       : available.length ? <>
         <fieldset className="dw-retention-pages" disabled={Boolean(action) || loading}>
-          <legend>{zh ? "选择同一语言和引擎版本的 PDF 物理页，每次最多 32 页" : "Select up to 32 physical PDF pages with one OCR language and engine version"}</legend>
+          <legend>{zh ? "选择同一语言和引擎版本的 PDF 物理页" : "Select physical PDF pages with one OCR language and engine version"}</legend>
+          <button type="button" className="button button--small button--quiet" onClick={() => {
+            const engine = first ?? available[0]!, same = available.filter(page => sameEngine(engine, page));
+            setSelection(selection.length === same.length ? [] : same);
+          }}>{first && selection.length === available.filter(page => sameEngine(first, page)).length
+            ? (zh ? "取消全选" : "Clear selection") : (zh ? "全选" : "Select all")}</button>
           <div>{available.map(page => {
             const checked = selection.some(item => item.physicalPage === page.physicalPage);
             return <label key={page.physicalPage} title={page.engineVersion}>
               <input type="checkbox" checked={checked}
-                disabled={!checked && (!!first && !sameEngine(first, page) || selection.length >= PAGE_LIMIT)}
+                disabled={!checked && !!first && !sameEngine(first, page)}
                 onChange={() => toggle(page)} />
               {zh ? `第 ${page.physicalPage} 页` : `Page ${page.physicalPage}`} · {page.language}
             </label>;

@@ -6,7 +6,8 @@ import { SealedJsonStore } from "./sealed-store.mjs";
 
 const pageSize = 128;
 const maxScanned = 4096;
-const maxBytes = 512 * 1024;
+/** Core accepts 8 MiB per request. Line breaks and backslashes take two bytes there. */
+const maxBytes = 4 * 1024 * 1024;
 const digest = value => createHash("sha256").update(value).digest("hex");
 const fileType = name => /\.(?:bib|ris)$/iu.test(name);
 const identity = stat => [stat.dev,stat.ino,stat.birthtimeNs].join(":");
@@ -158,22 +159,25 @@ export class BibliographyFolder {
       const previous=receipts.find(row=>row.hash===hash);
       let rawText;
       try {rawText=new TextDecoder("utf-8",{fatal:true}).decode(bytes);} catch {return failed("invalid_encoding");}
-      const request=write=>context.request({method:"POST",path:"/api/research/bibliography/import",body:{
-        rawText,...(write && {projectId:context.projectId})}});
-      // The same bytes can reuse their parse count. Only the private project Core
+      const request=(body={})=>context.request({method:"POST",path:"/api/research/bibliography/import",body:{rawText,...body}});
+      // The same bytes need no second check for entries. Only the private project Core
       // decides which sources are still present when the member confirms import.
-      let parsed=previous?.parsed;
-      if (parsed===undefined) {
-        const preview=await request(false);
+      if (!previous?.parsed) {
+        const preview=await request();
         if (preview.statusCode!==200) return failed("import_unavailable");
-        parsed=preview.body.parsedCount;
+        if (!preview.body.parsedCount) return failed("no_entries");
       }
-      if (!parsed) return failed("no_entries");
-      if (parsed>100) return failed("too_many_entries");
-      if (!await context.current()) return failed("not_authorized");
-      const response=await request(true);
-      if (response.statusCode!==200 || response.body.parsedCount!==parsed) return failed("import_unavailable");
-      const added=response.body.importedCount, duplicates=parsed-added;
+      // Core writes a long list in batches. After an interruption a retry finds the earlier ones as duplicates.
+      let parsed=0, added=0;
+      for (let offset=0; offset!==null;) {
+        if (!await context.current()) return failed("not_authorized");
+        const response=await request({offset,projectId:context.projectId});
+        const next=response.body?.nextOffset ?? null;
+        if (response.statusCode!==200 || (next!==null && !(Number.isSafeInteger(next) && next>offset))) return failed("import_unavailable");
+        parsed+=response.body.parsedCount; added+=response.body.importedCount;
+        offset=next;
+      }
+      const duplicates=parsed-added;
       if (!await store.update(async state=>{
         if (state.folder?.id!==folder.id || !await context.current()) return false;
         state.receipts=state.receipts.filter(row=>row.id!==entry.id);

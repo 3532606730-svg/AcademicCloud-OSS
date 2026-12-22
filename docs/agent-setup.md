@@ -8,7 +8,7 @@ Choose A for an existing site, B for a disposable Drive trial, C for a new team 
 
 ## A · 加入已有站点 / Join a site
 
-Windows 0.5.2 通用版首次打开，或从数据库名称菜单选「添加或管理数据库」。输入管理员提供的 HTTPS 根地址，或导入下列 UTF-8 JSON 文件。文件最多 8192 字节，名称可省略，最多 80 个字符。地址不含路径、账号、查询或片段。仅在自己的测试环境可用带明确端口的 HTTP 回环地址。选择「测试连接」，看到「服务器已就绪」后点「连接」并登录。切换前保存文稿、完成导出、关闭设置。应用会重新启动，按站点分别登录。
+Windows 0.5.3 通用版首次打开，或从数据库名称菜单选「添加或管理数据库」。输入管理员提供的 HTTPS 根地址，或导入下列 UTF-8 JSON 文件。文件最多 8192 字节，名称可省略，最多 80 个字符。地址不含路径、账号、查询或片段。仅在自己的测试环境可用带明确端口的 HTTP 回环地址。选择「测试连接」，看到「服务器已就绪」后点「连接」并登录。切换前保存文稿、完成导出、关闭设置。应用会重新启动，按站点分别登录。
 
 On first launch of the generic client, or via the database menu, enter the HTTPS origin or import this UTF-8 JSON file. Only origin and the optional display name are accepted. Test the connection, connect and sign in. Save drafts, finish exports and close settings before switching. The client relaunches with the selected workspace. Removing a server entry does not erase local research data.
 

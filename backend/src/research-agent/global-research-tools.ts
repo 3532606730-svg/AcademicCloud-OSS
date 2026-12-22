@@ -225,7 +225,7 @@ export function createGlobalResearchTools(
           cbetaSearchMode: { type: "string", enum: ["catalog", "fulltext"], description: "With cbeta_canon selected, catalog searches a scripture title or exact work ID (e.g. T0251); fulltext (default) searches occurrences in texts. Both return bibliographic records and official reader links." },
           includeConfiguredSources: { type: "boolean" },
           includePublicWeb: { type: "boolean" },
-          maxResultsPerSource: { type: "integer", minimum: 1, maximum: 15 },
+          maxResultsPerSource: { type: "integer", minimum: 1, maximum: 20 },
         },
       },
       outputSchema: {
@@ -296,15 +296,16 @@ export function createGlobalResearchTools(
     definition: {
       name: READ_PUBLIC_WEBPAGE_TOOL,
       version: "public_webpage_read_v1",
-      description: "Read the main article text and scholarly meta tags (OpenGraph, Dublin Core, Highwire citation_*) from a public HTTPS webpage using @mozilla/readability behind SSRF/egress guards. Results are strictly tagged provenanceTier='public_web' (Part 2 supplemental web material, never presented as an academic database or local library holding). Requires webEnabled=true.",
+      description: "Read the main article text and scholarly meta tags (OpenGraph, Dublin Core, Highwire citation_*) from a public HTTPS webpage using @mozilla/readability behind SSRF/egress guards. Results are strictly tagged provenanceTier='public_web' (Part 2 supplemental web material, never presented as an academic database or local library holding). Requires webEnabled=true. "
+        + `One call returns up to ${MAX_WEBPAGE_WINDOW} characters. To read on, pass nextStartCharacter as startCharacter. Add expectedTextSha256 only to refuse a page that changed between two windows.`,
       inputSchema: {
         type: "object",
         required: ["url"],
         additionalProperties: false,
         properties: {
           url: { type: "string", minLength: 10, maxLength: 2048 },
-          startCharacter: { type: "integer", minimum: 0, maximum: 200_000 },
-          maxCharacters: { type: "integer", minimum: 10, maximum: MAX_WEBPAGE_WINDOW },
+          startCharacter: { type: "integer", minimum: 0, maximum: 10_000_000 },
+          maxCharacters: { type: "integer", minimum: 1, maximum: 1_000_000 },
           expectedTextSha256: { type: "string", pattern: "^[a-f0-9]{64}$" },
         },
       },

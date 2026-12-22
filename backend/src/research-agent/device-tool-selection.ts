@@ -4,7 +4,8 @@ import { matchesPagePassage } from "./quote-normalization.js";
 import { CATALOGUE_DISCOVERY_TOOL, CATALOGUING_STATUS, LIBRARY_PDF_STATES_TOOL, READ_LIBRARY_TEXT, START_CATALOGUING, START_LIBRARY_TEXT } from "./catalogue-contract.js";
 import { selectedWholeSource, EDITION_LIBRARY_ID_GUIDANCE, RESEARCH_LIBRARY_ID_FIELD, RESEARCH_LIBRARY_ID_NOTE, type CoreExecutionContext, type Json, type ProviderStep, type RunEnvelope, type ToolDefinition } from "./contracts.js";
 import { foundPageListInput, indexedPageListInput } from "./read-tools.js";
-import { PROPOSE_EVIDENCE_CARD_TOOL, LIST_RESEARCH_PROJECTS_TOOL, READ_RESEARCH_PROJECT_WORKSPACE_TOOL, PROPOSE_PROJECT_SOURCE_LINK_TOOL, PROPOSE_MANUSCRIPT_PATCH_TOOL, READ_MANUSCRIPT_CONTENT_TOOL } from "./manuscript-tools-contract.js";
+import { PROPOSE_EVIDENCE_CARD_TOOL, LIST_RESEARCH_PROJECTS_TOOL, READ_RESEARCH_PROJECT_WORKSPACE_TOOL, PROPOSE_PROJECT_SOURCE_LINK_TOOL, PROPOSE_MANUSCRIPT_FOOTNOTE_TOOL, PROPOSE_MANUSCRIPT_PATCH_TOOL, READ_MANUSCRIPT_CONTENT_TOOL } from "./manuscript-tools-contract.js";
+import { PROPOSAL_REVIEW_NOTE } from "./operations-tools.js";
 import { deviceResearchInstruction } from "./research-instructions.js";
 import { parseBoundedToolObject } from "./tool-input.js";
 import { ResearchToolError, type RegisteredResearchTool } from "./tool-registry.js";
@@ -12,10 +13,17 @@ import { ResearchToolError, type RegisteredResearchTool } from "./tool-registry.
 import { exactMappingProject, exactMappingSchema } from "./v1-workstation-contract.js";
 import { SELECTED_HOLDING_KEYS } from "../drive/document-source.js";
 
-const LOAD_TOOLS = "load_research_tools";
-const namesSchema: Json = { type: "array", minItems: 1, maxItems: 8, uniqueItems: true,
-  items: { type: "string", pattern: "^[a-z][a-z0-9_]*$", maxLength: 80 } };
+export const LOAD_TOOLS = "load_research_tools";
+const namesSchema: Json = { type: "array", minItems: 1, maxItems: 32, uniqueItems: true,
+  items: { type: "string", minLength: 1, maxLength: 128 } };
 const inputSchema: Json = { type: "object", required: ["names"], additionalProperties: false, properties: { names: namesSchema } };
+
+/** One line for a tool that is not loaded: its exact name and what it is for. With bare names a model
+ * reported that footnotes cannot be added, although the tool for them was on the list. */
+function listed({ name, description }: ToolDefinition): string {
+  const purpose = description.replace(PROPOSAL_REVIEW_NOTE, "").split(/(?<=(?<!e\.g)[.!?])\s/u, 1)[0]!;
+  return name + ": " + (purpose.length > 110 ? purpose.slice(0, 109) + "…" : purpose);
+}
 
 export type InvestigationMode = "parallel" | "serial" | "off";
 
@@ -137,21 +145,22 @@ export function researchToolLoader(available: (context: CoreExecutionContext) =>
   function check(context: CoreExecutionContext, input: Json) {
     const { names } = input as { names: string[] };
     const permitted = new Set(available(context).map(tool => tool.name));
-    if (names.some(name => !permitted.has(name))) throw new ResearchToolError("tool_not_allowed");
-    return names;
+    const unavailable = names.filter(name => !permitted.has(name));
+    return { names: names.filter(name => permitted.has(name)),
+      ...(unavailable.length && { unavailable, advice: "These names are not tools here. Copy names exactly from the list of available tools." }) };
   }
   return {
     definition: { name: LOAD_TOOLS, version: "tool_selection_v2", effect: "read", replay: "reauthorize_read",
-      description: "Inspect the argument signatures of one to eight listed research tools on your next step. Loading does not execute them."
-        + " Successful loads in one step combine. A later successful batch replaces previously loaded tools that you have not called.",
-      inputSchema, outputSchema: { type: "object", required: ["names"], properties: { names: namesSchema } },
+      description: "Inspect the argument signatures of listed research tools on your next step. Loading does not execute them."
+        + " Loaded tools stay available while you work on this question.",
+      inputSchema, outputSchema: { type: "object", required: ["names"], properties: { names: { type: "array", items: { type: "string" } } } },
       requiredPermissions: ["workspace:read"], timeoutMs: 5000, maxOutputBytes: 2048 },
     parse: input => parseBoundedToolObject(input, inputSchema),
     execute(context, input) {
-      return { ok: true, value: { names: check(context, input) }, receiptIds: [], operationReceiptId: null };
+      return { ok: true, value: check(context, input), receiptIds: [], operationReceiptId: null };
     },
-    revalidate(context, input, result) {
-      if (result.ok) check(context, input);
+    revalidate(context, _input, result) {
+      if (result.ok && check(context, { names: (result.value as { names: string[] }).names }).unavailable) throw new ResearchToolError("tool_not_allowed");
     },
   };
 }
@@ -274,8 +283,13 @@ function bindPageQuote(step:ProviderStep, input:Json, field:"sourceText"|"origin
         addTarget(row.libraryId ?? (open ? navigation.libraryId : undefined),resourceId,sourceId,row.page);
       }
     }
-    if (part.name !== "read_indexed_pages" || !pages || pages.length !== results.length) continue;
-    for (const [i,page] of pages.entries()) {
+    if (part.name !== "read_indexed_pages" || !pages) continue;
+    // Results keep the order of the readable pages. A page named as unavailable has no result.
+    const missing = Array.isArray(part.result.value.unavailable) ? part.result.value.unavailable : [];
+    const readable = pages.filter(page => !missing.some(gap => record(gap) && record(page) && record(page.source) &&
+      gap.page === page.physicalPage && gap.sourceId === page.source.sourceId));
+    if (readable.length !== results.length) continue;
+    for (const [i,page] of readable.entries()) {
       const result = results[i];
       if (!record(page) || !record(page.source) || !record(result) || result.page !== page.physicalPage ||
           typeof page.libraryId !== "string" || typeof page.source.resourceId !== "string" || typeof page.source.sourceId !== "string" ||
@@ -316,7 +330,7 @@ export function researchToolsForModel(step: ProviderStep, memberDevice: boolean,
       if (tool.name==="search_indexed_passages") return {...tool,
         description:tool.description+" Use documentId only by copying documentId or resourceId from a verified result. A filename is a title query. If the work is unknown, search by keyword without IDs. Use a small limit for leads."};
       if (books && tool.name === "read_indexed_pages") return {...tool, inputSchema: foundPageListInput(automatic ? [...books.keys()] : undefined),
-        description: "Read original PDF pages. Each entry in pages needs only sourceId and physicalPage from your leads."};
+        description: "Read original PDF pages. Each entry in pages needs only sourceId and physicalPage from your leads. Pages without text are named in unavailable."};
       if (libraryBranch && tool.name === "global_hybrid_search" && record(tool.inputSchema) && record(tool.inputSchema.properties)) {
         const {libraryId, projectId, ...properties} = tool.inputSchema.properties;
         return {...tool, inputSchema: {...tool.inputSchema, properties},
@@ -359,11 +373,8 @@ export function researchToolsForModel(step: ProviderStep, memberDevice: boolean,
       (part.name==="read_classical_transcriptions" && record(part.result.value) &&
         Array.isArray(part.result.value.transcriptions) && part.result.value.transcriptions.length>0)
     )))) selected.add("save_document_translation");
-  // A single assistant batch may span several tool messages. Only a
-  // later batch with a successful load supersedes earlier selections.
   const loaded = new Set<string>();
-  for (const message of [...step.messages].reverse()) {
-    if (message.role === "assistant" && loaded.size) break;
+  for (const message of step.messages) {
     if (message.role !== "tool") continue;
     for (const part of message.parts) {
       if (part.kind !== "tool_result" || part.name !== LOAD_TOOLS || !part.result.ok) continue;
@@ -386,7 +397,10 @@ export function researchToolsForModel(step: ProviderStep, memberDevice: boolean,
   const sharedEditor = automatic && navigation.word?.editionId;
   if (!sharedEditor && navigation.manuscriptId && navigation.researchProjectId) {
     selected.add(READ_MANUSCRIPT_CONTENT_TOOL);
-    if (!selection || readSelection) selected.add(PROPOSE_MANUSCRIPT_PATCH_TOOL);
+    if (!selection || readSelection) {
+      selected.add(PROPOSE_MANUSCRIPT_PATCH_TOOL);
+      selected.add(PROPOSE_MANUSCRIPT_FOOTNOTE_TOOL);
+    }
   }
   if (sharedEditor) {
     selected.add("read_shared_manuscript_edition");
@@ -443,15 +457,14 @@ export function researchToolsForModel(step: ProviderStep, memberDevice: boolean,
         record(call.input) && call.input.wholeLibrary === true && Array.isArray(call.input.kinds) && call.input.kinds.includes("project")))) {
       selected.add(LIST_RESEARCH_PROJECTS_TOOL);
     }
-    if (last?.role === "tool" && last.parts.some(part=>part.kind==="tool_result" &&
-        part.name==="read_indexed_pages" && !part.result.ok &&
-        ["context_unavailable","invalid_input"].includes(part.result.error.code))) {
+    if (last?.role === "tool" && last.parts.some(part=>part.kind==="tool_result" && part.name==="read_indexed_pages" &&
+        (part.result.ok ? record(part.result.value) && Array.isArray(part.result.value.unavailable)
+          : ["context_unavailable","invalid_input"].includes(part.result.error.code)))) {
       selected.add("search_indexed_passages");
       if (books) detailedPages = false;
     }
   }
-  // Wire validation checks historical calls against the declared tools. A later
-  // load may supersede unused signatures, but cannot erase calls still in the request.
+  // Wire validation checks historical calls against the declared tools.
   // Filter against step.tools below so history can never restore revoked access.
   let usedLoader = false;
   for (const message of step.messages) {
@@ -461,7 +474,7 @@ export function researchToolsForModel(step: ProviderStep, memberDevice: boolean,
       if (part.name === LOAD_TOOLS) usedLoader = true;
     }
   }
-  const remaining = step.tools.filter(tool => !selected.has(tool.name)).map(tool => tool.name).sort();
+  const remaining = step.tools.filter(tool => !selected.has(tool.name)).map(listed).sort();
   const pageGuidance = selected.has("read_document_page_mappings") &&
     step.tools.some(tool=>tool.name==="read_document_page_mappings") && step.tools.some(tool=>tool.name==="read_indexed_pages")
     ? "\nFor requested page mappings, read the exact page once. If a lookup lacked page context, retry read_document_page_mappings after that read. Report only a successful result for that edition and page in plain language without field names. On failure the mapping remains unverified." : "";
@@ -474,6 +487,7 @@ export function researchToolsForModel(step: ProviderStep, memberDevice: boolean,
     ...tool, inputSchema: books ? foundPageListInput(automatic ? [...books.keys()] : undefined) : indexedPageListInput,
     description: (books ? "Read physical PDF pages from the search results. Each entry in pages needs only sourceId (copy source.sourceId from a page or holding result) and physicalPage starting at 1. For character ranges or other sources load the detailed read_indexed_pages signature with load_research_tools."
       : "Read exact physical PDF pages. Each entry in pages needs libraryId, source copied from the result, and physicalPage starting at 1. Omit range and pageTextId for whole pages. Cite the returned text.")
+      + " Pages that cannot be returned are named in unavailable: no_text means nothing is recognised yet and the page needs OCR, own_correction means read_private_ocr has the researcher's corrected text."
       + " For contiguous pages load read_indexed_pages with load_research_tools to use startPage and endPage."
       + " Reuse passages already returned for the same page. Reading the PDF does not check saved page mappings.",
   } : tool.name === "save_document_translation" && record(tool.inputSchema) && record(tool.inputSchema.properties) &&

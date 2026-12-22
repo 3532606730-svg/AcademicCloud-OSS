@@ -1,9 +1,11 @@
+import { isOpenAiPlatform } from "../ai-gateway/contracts.js";
 import { AI_LOCAL_ENDPOINTS } from "../ai-gateway/profile-policy.js";
 import type { ModelProviderView, ProviderModelView } from "./contracts.js";
 
 export interface DeviceModelPricing {
   inputMicrosPerMillion: number;
   outputMicrosPerMillion: number;
+  /** The provider's price page. Empty for another cloud model, null for a model on this computer. */
   source: string | null;
   maxInputTokensPerRequest?: number;
 }
@@ -28,6 +30,12 @@ export function openAiDeviceModel(baseUrl: string, modelId: string) {
     ? OPENAI_DEVICE_MODELS.find(model => model.ids.some(id => id === modelId)) : undefined;
 }
 
+/** OpenAI's own endpoint takes the same request fields for every chat model. Its reasoning models refuse the older ones. */
+export function openAiChatShape(baseUrl: string, modelId: string): "text" | "reasoning" | undefined {
+  if (!isOpenAiPlatform(baseUrl)) return undefined;
+  return openAiDeviceModel(baseUrl, modelId)?.chat ?? (/^(?:gpt-[34]|chatgpt-)/u.test(modelId) ? "text" : "reasoning");
+}
+
 function microRate(amount: string | null): number {
   if (!amount) return 0;
   const [whole, fraction = ""] = amount.split(".");
@@ -40,15 +48,23 @@ export function deviceModelPricing(provider: ModelProviderView | undefined, mode
     return provider.protocol === "openai_chat" && provider.credentialStatus !== "configured" && AI_LOCAL_ENDPOINTS.some(url => url === provider.baseUrl)
       ? {inputMicrosPerMillion: 0, outputMicrosPerMillion: 0, source: null} : null;
   }
-  if (provider.credentialStatus !== "configured" || (model.price && model.price.currency !== "USD")) return null;
+  if (provider.credentialStatus !== "configured") return null;
+  // Limits are counted in US dollars. A price saved in another currency cannot raise or replace the published one.
+  const own = model.price?.currency === "USD" ? model.price : null;
+  const input = microRate(own?.inputPerMillion ?? null), output = microRate(own?.outputPerMillion ?? null);
   const openAi = provider.protocol === "openai_chat" && openAiDeviceModel(provider.baseUrl, model.remoteModelId);
   const deepSeek = ((provider.protocol === "openai_chat" && DEEPSEEK_CHAT_ENDPOINTS.some(url => url === provider.baseUrl))
     || (provider.protocol === "anthropic_messages" && provider.baseUrl === DEEPSEEK_ANTHROPIC_ENDPOINT))
     && DEEPSEEK_DEVICE_MODELS.find(entry => entry.id === model.remoteModelId);
   const tariff = openAi || deepSeek;
-  if (!tariff) return null;
-  return {inputMicrosPerMillion: Math.max(tariff.input, microRate(model.price?.inputPerMillion ?? null)),
-    outputMicrosPerMillion: Math.max(tariff.output, microRate(model.price?.outputPerMillion ?? null)),
+  if (!tariff) {
+    // Any other connection in one of these two formats runs once the person approves it (Owner, 17 November 2026).
+    if (provider.protocol !== "openai_chat" && provider.protocol !== "anthropic_messages") return null;
+    const priced = input > 0 && output > 0;
+    return {inputMicrosPerMillion: priced ? input : 0, outputMicrosPerMillion: priced ? output : 0, source: ""};
+  }
+  return {inputMicrosPerMillion: Math.max(tariff.input, input),
+    outputMicrosPerMillion: Math.max(tariff.output, output),
     // DeepSeek publishes 1M. The larger binary interpretation bounds either meaning.
     maxInputTokensPerRequest: openAi ? openAi.inputLimit : 1_048_576,
     source: openAi ? "https://developers.openai.com/api/docs/pricing" : "https://api-docs.deepseek.com/quick_start/pricing/"};

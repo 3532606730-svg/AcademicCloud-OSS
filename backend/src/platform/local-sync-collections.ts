@@ -1,7 +1,7 @@
 import {createHash} from "node:crypto";
 import type {SqliteDatabase} from "../persistence/sqlite/database.js";
 import type {SqlitePersistence} from "../persistence/sqlite/persistence.js";
-import type {WorkspaceRepository} from "../workspace/model.js";
+import {MAX_COLLECTIONS_OR_TAGS,type WorkspaceRepository} from "../workspace/model.js";
 import {WorkspaceService} from "../workspace/service.js";
 import type {Row} from "./local-sync-http.js";
 
@@ -77,7 +77,7 @@ export class CollectionSync {
     const service=new WorkspaceService(this.persistence,this.workspace,undefined,()=>id);
     if(kind==="collection" && row){
       const prior=this.header(account,id),parent=row.parent_id as string|null;
-      if(!prior && this.workspace.listCollections(account).length>=200)return null;
+      if(!prior && this.workspace.listCollections(account).length>=MAX_COLLECTIONS_OR_TAGS)return null;
       if(parent!==null && parent!==prior?.parent_id){
         const seen=new Set([id]);let ancestor:string|null=parent;
         while(ancestor!==null){

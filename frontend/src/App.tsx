@@ -596,7 +596,8 @@ function WorkstationShell({
   }, [api.workspace, desktop]);
   function closeResearch(): void {
     if (!isWorkstationResearchRoute(window.location.pathname)) { setResearchPage(null); return; }
-    if (window.history.state?.academiccloudResearch?.fromApp) {
+    // Closing the source beside a manuscript leaves the manuscript where it is.
+    if (!desktopSplit && window.history.state?.academiccloudResearch?.fromApp) {
       window.history.back();
       return;
     }
@@ -801,6 +802,12 @@ function WorkstationShell({
   }, [account.id, workbenchLibrary, researchRequest, libraryCatalogue, librarySearch, searchingLibrary, selectedKeys, resourceDetailsRequest, narrowWorkbench, preview, citationRequest]);
 
   const refresh = useCallback(() => setRevision((value) => value + 1), []);
+  useEffect(() => {
+    // A change the researcher confirmed in the assistant is written. The open list and details may show older titles.
+    const committed = () => { setCatalogRevision((value) => value + 1); refresh(); };
+    window.addEventListener("academiccloud:operation-committed", committed);
+    return () => window.removeEventListener("academiccloud:operation-committed", committed);
+  }, [refresh]);
   const upload = useUploadManager({
     api, checksumFile, directUpload, directPartUpload, currentFolderId, setError, setNotice, refresh,
     successDismissMs: ACTIVITY_SUCCESS_DISMISS_MS,

@@ -18,6 +18,7 @@ export type GlobalSearchDestinations = {
 type Hit = GlobalHybridSearchResponse["hits"][number];
 export type SearchMode = "hybrid" | "exact";
 export const researchKinds = ["page_note", "evidence_card", "project", "project_memory", "transcription", "translation", "manuscript"] as const;
+const privatePageKinds: readonly GlobalSearchEntityKind[] = ["page_note", "evidence_card", "transcription", "translation"];
 export const kindNames: Record<GlobalSearchEntityKind, readonly [string, string]> = {
   library_holding: ["馆藏", "Library item"], library_page: ["原文", "Source text"],
   page_note: ["页注", "Page note"], evidence_card: ["摘录与笔记", "Excerpts and notes"],
@@ -76,8 +77,8 @@ function Results({ result, destinations, zh, onOpened }: {
         (zh ? `找到 ${result.totalHits} 条结果` : `${result.totalHits} ${result.totalHits === 1 ? "result" : "results"}`)}
       {!result.moreDevicePages && result.totalHits > result.hits.length && (zh ? ` · 显示前 ${result.hits.length} 条` : ` · Showing first ${result.hits.length}`)}
     </p>}
-    {result.limitedSources && <p role="status">{zh ? "录文和译文仅核对了最相关的 128 份原件。请缩小检索范围查看更多结果。"
-      : "Transcriptions and translations were checked against the 128 closest matching sources. Narrow your search to find more results."}</p>}
+    {result.limitedSources && <p role="status">{zh ? "页注、摘录、录文和译文仅核对了最相关的 128 份原件。请缩小检索范围查看更多结果。"
+      : "Notes, excerpts, transcriptions and translations were checked against the 128 closest matching sources. Narrow your search to find more results."}</p>}
     {!!result.hits.length && <ul className="global-search-results" aria-label={zh ? "检索结果" : "Search results"}>
       {result.hits.map(hit => {
         const action = actionForHit(hit, destinations, zh);
@@ -168,7 +169,7 @@ export function HybridSearchMatches({ api, input, delay = 0, zh, destinations, o
     const schedule = (result: GlobalHybridSearchResponse) => {
       window.clearTimeout(deadline);
       const devices = result.hits.filter(hit => hit.locator.deviceKey);
-      const privatePages = result.hits.some(hit => (hit.kind === "translation" || hit.kind === "transcription") && hit.locator.fileId);
+      const privatePages = result.hits.some(hit => privatePageKinds.includes(hit.kind) && hit.locator.fileId);
       if (!devices.length && !privatePages) return;
       // Refresh early, but never extend the previous 30 s disclosure window on a stalled check.
       deadline = window.setTimeout(() => { fail(); controller.abort(); }, 30_000);

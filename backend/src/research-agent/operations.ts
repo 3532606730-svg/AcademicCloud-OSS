@@ -40,7 +40,13 @@ import { ResearchProjectScope, ResearchProjectScopeError, sameResearchSource } f
 import { RESEARCH_AGENT_LIMITS, ResearchAgentStoreError, type ResearchAgentPrincipal, type ResearchAgentStore } from "./store.js";
 import { type DesktopOcrBook, type ReadDesktopOcr, desktopOcrLanguage, desktopOcrPages, desktopOcrScope } from "./desktop-ocr.js";
 
-export const RESEARCH_OPERATION_LIMITS = Object.freeze({ lifetimeMs: 30 * 60_000, proposalsPerRun: 64, previewBytes: 262_144, evidenceReceipts: 32 });
+/** A decision may wait a week. Every confirmation and write checks access, sources and revisions again. */
+export const RESEARCH_OPERATION_LIMITS = Object.freeze({ lifetimeMs: 7 * 86_400_000, proposalsPerRun: 256, previewBytes: 262_144, evidenceReceipts: 32 });
+/** Refusals raised before anything is written. The change can be prepared again from the current state. */
+const UNAPPLIED: ReadonlySet<AgentErrorCode> = new Set(["version_conflict", "source_changed", "approval_expired", "invalid_input",
+  "not_found_or_forbidden", "context_unavailable", "tool_not_allowed", "capability_unavailable"]);
+/** These cannot resolve by waiting, so an undecided change is closed as well. */
+const OUTDATED: ReadonlySet<AgentErrorCode> = new Set(["version_conflict", "source_changed", "approval_expired", "invalid_input"]);
 const ID = /^[A-Za-z0-9_-]{1,128}$/u, SHA = /^[a-f0-9]{64}$/u, VERSION = /^[A-Za-z0-9_-]{43}$/u;
 const TERMINAL = new Set(["completed", "partial", "failed", "cancelled", "expired"]);
 export class ResearchOperationError extends Error {
@@ -49,6 +55,12 @@ export class ResearchOperationError extends Error {
 // The synchronous preflight validated the reviewed effect. The caller must send it outside SQLite.
 class DeviceWriteReady extends Error {}
 function fail(code: AgentErrorCode): never { throw new ResearchOperationError(code); }
+/** Models may write Windows line breaks. The document stores plain ones. */
+function plainLineBreaks(value: unknown): unknown {
+  if (typeof value === "string") return value.replace(/\r\n?/gu, "\n");
+  if (Array.isArray(value)) return value.map(plainLineBreaks);
+  return value !== null && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, plainLineBreaks(item)])) : value;
+}
 function isDesktopOcrCatalogue(run: AgentRunState, input?: OperationInput): boolean {
   return run.envelope.desktopOcrCatalogue === true && run.envelope.scope.kind === "reader_page"
     && (!!run.envelope.devicePageOcr || !!run.envelope.retainedDesktopOcrId)
@@ -104,7 +116,7 @@ function source(value: unknown): SourceVersion {
   return { resourceId: id(s.resourceId), artifactId: id(s.artifactId), artifactVersionId: id(s.artifactVersionId), sourceId: id(s.sourceId) };
 }
 function parseComparisonWitnesses(value: unknown): ComparisonWitness[] {
-  if (!Array.isArray(value) || value.length < 1 || value.length > 3) return fail("invalid_input");
+  if (!Array.isArray(value) || value.length < 1 || value.length > 15) return fail("invalid_input");
   return value.map(raw => {
     const witness = exact(raw, ["libraryId", "fileId", "sourceId", "physicalPage", "originalText",
       ...(raw && typeof raw === "object" && Object.hasOwn(raw, "locator") ? ["locator"] : [])]);
@@ -166,7 +178,7 @@ type EvidenceCardCreateInput = EvidenceQuote & {
 type ManuscriptFootnoteInsertInput = { operation: "catalogue_patch"; workspaceWriteAction: "insert_manuscript_footnote"; libraryId: string | null; target: SourceVersion;
   manuscriptId: string; expectedRevision: number; blockIndex: number; text: string; sourceLink: ManuscriptFootnoteSourceLink | null; changeSummary: string; evidenceReceiptIds: string[] };
 type ManuscriptTextPatchInput = { operation: "catalogue_patch"; workspaceWriteAction: "patch_manuscript_text"; libraryId: null; target: SourceVersion;
-  manuscriptId: string; expectedRevision: number; evidenceReceiptIds: string[] } & ({ edits: ManuscriptEdit[]; reviewStamp?:ReviewStamp } | { blockIndex: number; expectedText: string; replacementText: string });
+  manuscriptId: string; expectedRevision: number; changeSummary?: string; evidenceReceiptIds: string[] } & ({ edits: ManuscriptEdit[]; reviewStamp?:ReviewStamp } | { blockIndex: number; expectedText: string; replacementText: string });
 export type ResearchWorkspaceWriteInput = ProjectSourceLinkInput | EvidenceCardCreateInput | ManuscriptFootnoteInsertInput | ManuscriptTextPatchInput;
 export type ResearchWorkstationWriteInput = { operation: "catalogue_patch"; workstationWriteAction: string; input: Json;
   libraryId: null; target: SourceVersion; evidenceReceiptIds: [] };
@@ -428,7 +440,7 @@ function parse(value: unknown): OperationInput {
       const expectedRevision = integer(v.expectedRevision, 1);
       const blockIndex = integer(v.blockIndex, 1);
       if (blockIndex > 100_000) return fail("invalid_input");
-      const text = boundedText(v.text, 4_000).trim();
+      const text = boundedText(v.text, 20_000).trim();
       if (!text) return fail("invalid_input");
       const sourceLink = parseOptionalFootnoteSourceLink(v.sourceLink);
       if (sourceLink && ((sourceLink.libraryId !== null) !== (sourceLink.fileId !== null)) &&
@@ -452,22 +464,24 @@ function parse(value: unknown): OperationInput {
     }
     if (action === "patch_manuscript_text") {
       if (rawObj.libraryId === null) delete rawObj.libraryId;
+      const summary = rawObj.changeSummary === undefined || rawObj.changeSummary === null || rawObj.changeSummary === "" ? {} : { changeSummary: boundedText(rawObj.changeSummary, 500) };
+      delete rawObj.changeSummary;
       if ("edits" in rawObj) {
         const v = exact(rawObj, ["operation", "workspaceWriteAction", "manuscriptId", "expectedRevision", "edits", "evidenceReceiptIds"]);
-        const edits = manuscriptEdits.safeParse(v.edits);
+        const edits = manuscriptEdits.safeParse(plainLineBreaks(v.edits));
         if (!edits.success) return fail("invalid_input");
         const manuscriptId = id(v.manuscriptId);
         return { operation: "catalogue_patch", workspaceWriteAction: action, libraryId: null, target: syntheticWorkspaceTarget(manuscriptId),
-          manuscriptId, expectedRevision: integer(v.expectedRevision, 1), edits: edits.data, evidenceReceiptIds: receipts(v.evidenceReceiptIds, true) };
+          manuscriptId, expectedRevision: integer(v.expectedRevision, 1), edits: edits.data, ...summary, evidenceReceiptIds: receipts(v.evidenceReceiptIds, true) };
       }
       const v = exact(rawObj, ["operation", "workspaceWriteAction", "manuscriptId", "expectedRevision", "blockIndex",
         "expectedText", "replacementText", "evidenceReceiptIds"]);
       const manuscriptId = id(v.manuscriptId), blockIndex = integer(v.blockIndex, 1);
-      const expectedText = boundedText(v.expectedText, 1000);
-      const replacementText = boundedText(v.replacementText, 1000).replace(/\r\n?/gu, "\n");
-      if (blockIndex > 5000 || !expectedText.trim() || expectedText === replacementText) return fail("invalid_input");
+      const expectedText = boundedText(v.expectedText, 40_000);
+      const replacementText = boundedText(v.replacementText, 40_000).replace(/\r\n?/gu, "\n");
+      if (!expectedText.trim() || expectedText === replacementText) return fail("invalid_input");
       return { operation: "catalogue_patch", workspaceWriteAction: action, libraryId: null, target: syntheticWorkspaceTarget(manuscriptId),
-        manuscriptId, expectedRevision: integer(v.expectedRevision, 1), blockIndex, expectedText, replacementText,
+        manuscriptId, expectedRevision: integer(v.expectedRevision, 1), blockIndex, expectedText, replacementText, ...summary,
         evidenceReceiptIds: receipts(v.evidenceReceiptIds, true) };
     }
     return fail("invalid_input");
@@ -554,7 +568,21 @@ interface OperationPreview {
   recordVersion: string | null;
   cloudResumeBinding?: CloudOcrProviderBinding;
 }
-interface PrivateProposal { desktopBook?: DesktopOcrBook; proposal: ProposedChange; input: OperationInput; cloudResumeBinding?: CloudOcrProviderBinding }
+/** The passage a draft change was shown for. A later revision of the draft is accepted while this passage still stands. */
+interface DraftPassage { blockId: string | null; textSha256: string | null; blocksSha256: string }
+interface PrivateProposal { desktopBook?: DesktopOcrBook; proposal: ProposedChange; input: OperationInput; cloudResumeBinding?: CloudOcrProviderBinding; passage?: DraftPassage }
+type DraftWriteInput = Extract<ResearchWorkspaceWriteInput, { manuscriptId: string }>;
+const isDraftWrite = (input: OperationInput): input is DraftWriteInput => isWorkspaceWrite(input) &&
+  (input.workspaceWriteAction === "patch_manuscript_text" || input.workspaceWriteAction === "insert_manuscript_footnote");
+const blocksDigest = (ms: ManuscriptDetailView) => hash(ms.content.blocks.map(block => block.id));
+/** Notes and formatting do not change the sentence a person reviewed. */
+function passageDigest(block: ManuscriptDocumentV1["blocks"][number]) {
+  return "children" in block ? hash(block.children.flatMap(node => node.type === "footnote" ? [] : [node.type === "text" ? node.text : canonical(node)]).join("")) : null;
+}
+function draftPassage(ms: ManuscriptDetailView, input: DraftWriteInput): DraftPassage {
+  const block = "edits" in input ? undefined : ms.content.blocks[input.blockIndex - 1];
+  return { blockId: block?.id ?? null, textSha256: block ? passageDigest(block) : null, blocksSha256: blocksDigest(ms) };
+}
 
 function verifyReviewedPreview(current: OperationPreview, stored: PrivateProposal, deviceWriting = false): void {
   if ((isDesktopOcr(stored.input) || isWorkstationWrite(stored.input) || (isWorkspaceWrite(stored.input) &&
@@ -1131,9 +1159,6 @@ export class ResearchAgentOperations {
         }
         return;
       }
-      const {word,manuscriptId}=run.envelope.workspace.navigation;
-      if (word && manuscriptId===input.manuscriptId && word.revision!==input.expectedRevision)
-        return fail("source_changed");
       const ms = this.workspaceWrite.manuscripts.getManuscript(actor, input.manuscriptId);
       if (scope.kind === "project" && scope.projectId !== ms.projectId) return fail("tool_not_allowed");
       const project = this.workspaceWrite.projects.getProject(actor, ms.projectId);
@@ -1257,7 +1282,27 @@ export class ResearchAgentOperations {
       } catch (error) { if (error instanceof LocalOcrError) return fail(error.code === "invalid_request" ? "invalid_input" : "not_found_or_forbidden"); throw error; }
     });
   }
-  private current(principal: ResearchAgentPrincipal, run: AgentRunState, input: OperationInput, expected: boolean, desktopBook?:DesktopOcrBook): OperationPreview {
+  /** Places a reviewed change on the current draft. Other text may have changed meanwhile, by this run's confirmed writes or by the researcher.
+   * Anything that touches the reviewed passage itself is a version conflict. */
+  private carriedDraft<T extends DraftWriteInput>(principal: ResearchAgentPrincipal, run: AgentRunState, ms: ManuscriptDetailView, input: T, passage?: DraftPassage): T {
+    if (ms.revision === input.expectedRevision) return input;
+    if (!passage || ms.revision < input.expectedRevision) return fail("version_conflict");
+    const own = new Set(this.database.prepare<[string, string, string], { revision: number }>(
+      `SELECT json_extract(outcome_json,'$.researchWorkspace.manuscriptRevision') AS revision FROM research_agent_operation_receipts
+        WHERE account_id=? AND run_id=? AND json_extract(outcome_json,'$.researchWorkspace.manuscriptId')=?`)
+      .all(principal.accountId, run.envelope.runId, ms.id).map(row => row.revision));
+    const onlyOwnWrites = Array.from({ length: ms.revision - input.expectedRevision }, (_, i) => input.expectedRevision + i + 1).every(revision => own.has(revision));
+    if ("edits" in input) {
+      if (!onlyOwnWrites || blocksDigest(ms) !== passage.blocksSha256) return fail("version_conflict");
+      return { ...input, expectedRevision: ms.revision };
+    }
+    const index = ms.content.blocks.findIndex(block => block.id === passage.blockId), block = ms.content.blocks[index];
+    // A replacement is guarded by its own quoted text. A note belongs to the sentence as it was reviewed.
+    if (!block || (input.workspaceWriteAction === "insert_manuscript_footnote" && !onlyOwnWrites && passageDigest(block) !== passage.textSha256)) return fail("version_conflict");
+    return { ...input, expectedRevision: ms.revision, blockIndex: index + 1 };
+  }
+  private current(principal: ResearchAgentPrincipal, run: AgentRunState, input: OperationInput, expected: boolean, stored?: Partial<PrivateProposal>): OperationPreview {
+    const desktopBook = stored?.desktopBook;
     const actor = this.actor(principal);
     const sources = this.authorizeTarget(principal,run,input);
     if (isWorkstationWrite(input)) {
@@ -1363,6 +1408,11 @@ export class ResearchAgentOperations {
             ((edit.op === "move" || edit.op === "remove") && ms.content.blocks[edit.blockIndex - 1]?.type === "toc") ||
             edit.op === "section" || (edit.op === "insert" && edit.block.type === "page_break" && edit.block.section) ||
             (edit.op === "page" && (edit.settings.academicStyles || edit.settings.runningContent || edit.settings.columns || edit.settings.lineGridPitch !== undefined || typeof edit.settings.pageSize === "object")))) return fail("tool_not_allowed");
+          if (expected && stored?.proposal && ms.revision !== input.expectedRevision) {
+            manuscriptPatch(ms, this.carriedDraft(principal, run, ms, input, stored.passage), this.workspaceWrite.manuscripts.reviewLogin(actor), sources ?? new Map());
+            return { before: stored.proposal.before, recordVersion: null, after: asJson({ ...(stored.proposal.after as Record<string, Json>), ...(sources?.size && {
+              researchEvidence:Array.from(sources,([evidenceId,note]) => ({evidenceId,text:note.text,...(note.editionDigest && {editionDigest:note.editionDigest})})) }) }) };
+          }
           const result = manuscriptPatch(ms, input,this.workspaceWrite.manuscripts.reviewLogin(actor),sources ?? new Map());
           if ("edits" in input) {
             const anchor = { manuscriptId: ms.id, manuscriptTitle: ms.title, revision: ms.revision };
@@ -1412,8 +1462,8 @@ export class ResearchAgentOperations {
             recordVersion: null,
           };
         }
-        if (expected && ms.revision !== input.expectedRevision) return fail("version_conflict");
-        const targetBlock = ms.content.blocks[input.blockIndex - 1];
+        const carried = expected && ms.revision !== input.expectedRevision ? this.carriedDraft(principal, run, ms, input, stored?.passage) : null;
+        const targetBlock = ms.content.blocks[(carried ?? input).blockIndex - 1];
         if (!targetBlock) return fail("invalid_input");
         if (targetBlock.type !== "heading" && targetBlock.type !== "paragraph" && targetBlock.type !== "blockquote") {
           return fail("invalid_input");
@@ -1421,6 +1471,8 @@ export class ResearchAgentOperations {
         const sourceLink = this.workspaceFootnoteLink(principal, actor, ms.projectId, input.sourceLink);
         const edition = this.workspaceWrite.deviceLinks && sourceLink?.libraryId && sourceLink.fileId && sourceLink.sourceId
           ? this.workspaceWrite.resolveSource(principal,sourceLink.fileId,sourceLink.sourceId).source : null;
+        if (carried && stored?.proposal) return { before: stored.proposal.before, recordVersion: null, after: asJson({ ...(stored.proposal.after as Record<string, Json>),
+          sourceLink, ...(edition && { artifactId:edition.artifactId, artifactVersionId:edition.artifactVersionId }) }) };
         const blockPreview = targetBlock.children
           .map(node => (node.type === "text" ? node.text : `[注]`))
           .join("")
@@ -1637,7 +1689,7 @@ export class ResearchAgentOperations {
       if (isWorkspaceWrite(input) && "edits" in input && input.edits.some(e=>e.op==="comment" || e.op==="reply")) {
         input.reviewStamp={id:randomUUID(),...wordReviewTime(this.now())};
       }
-      let current = this.current(principal, run, input, true, desktopBook);
+      let current = this.current(principal, run, input, true, desktopBook ? { desktopBook } : undefined);
       // Keep the caller digest for retries. Only prepare the private copy before signing the preview.
       let restored = false;
       this.verifyEvidence(context, run, input, false, (witness, quote) => {
@@ -1650,13 +1702,16 @@ export class ResearchAgentOperations {
       const previous = this.database.prepare<[string, string], ProposalRow>("SELECT * FROM research_agent_proposals WHERE run_id=? AND tool_call_id=?").get(context.runId, context.toolCallId);
       if (previous) { if (previous.request_digest !== requestDigest) return fail("idempotency_conflict"); return (JSON.parse(previous.body_json) as PrivateProposal).proposal; }
       const count = this.database.prepare<[string], { n: number }>("SELECT count(*) AS n FROM research_agent_proposals WHERE run_id=?").get(context.runId)!.n;
-      if (count >= Math.min(RESEARCH_OPERATION_LIMITS.proposalsPerRun, run.envelope.budget.maxToolCalls) || run.pendingApprovalIds.length >= 64) return fail("budget_exhausted");
+      if (count >= Math.min(RESEARCH_OPERATION_LIMITS.proposalsPerRun, run.envelope.budget.maxToolCalls)) return fail("budget_exhausted");
+      // The run continues with the decisions already waiting. More can be prepared afterwards.
+      if (run.pendingApprovalIds.length >= 64) return fail("approval_required");
       const expiresAt = new Date(Math.min(this.now().getTime() + RESEARCH_OPERATION_LIMITS.lifetimeMs, runDeadlineTime(run.envelope.budget))).toISOString();
       const proposal: ProposedChange = { id: this.newId(), accountId: principal.accountId, runId: context.runId, toolCallId: context.toolCallId,
         operation: input.operation, target: input.target, expectedRecordVersion: current.recordVersion,
         expectedPrivateOcrResult: input.operation === "ocr_correction" ? { id: input.resultId, revision: input.resultRevision } : null,
         before: current.before, after: current.after, evidenceReceiptIds: input.evidenceReceiptIds, digest: "", expiresAt };
-      const binding = desktopBook ? {desktopBook} : current.cloudResumeBinding ? { cloudResumeBinding: current.cloudResumeBinding } : {};
+      const binding = desktopBook ? {desktopBook} : current.cloudResumeBinding ? { cloudResumeBinding: current.cloudResumeBinding }
+        : isDraftWrite(input) ? { passage: draftPassage(this.workspaceWrite!.manuscripts.getManuscript(this.actor(principal), input.manuscriptId), input) } : {};
       proposal.digest = hash({ ...proposal, libraryId: input.libraryId, ...binding });
       const approvalId = this.newId(), now = this.now().toISOString();
       this.database.prepare("INSERT INTO research_agent_proposals VALUES(?,?,?,?,?,?,?,?,?,?,?)").run(proposal.id, principal.accountId, context.runId,
@@ -1813,11 +1868,31 @@ export class ResearchAgentOperations {
         return null;
       }
       if (Date.parse(row.expires_at) <= this.now().getTime() || Date.parse(approval.expires_at) <= this.now().getTime()) return fail("approval_expired");
-      verifyReviewedPreview(this.current(principal,run,body.input,true,body.desktopBook), body, !!this.workspaceWrite?.deviceLinks);
+      verifyReviewedPreview(this.current(principal,run,body.input,true,body), body, !!this.workspaceWrite?.deviceLinks);
       this.verifyEvidence(context,run,body.input,false);
       if (approval.state !== "approved") return null;
       if (clientExecution) return null;
       return this.publicApproval(approval,row.tool_call_id);
+    });
+  }
+  /** Closes a change that Core refused before writing, so that one outdated change does not end the run. Returns null while the person can
+   * still decide, and undefined when this path does not own the change and the refusal stands. */
+  withdrawUnapplied(context: CoreExecutionContext, approvalId: string, reason: AgentErrorCode): { action: string; proposalId: string } | null | undefined {
+    id(approvalId);
+    if (!UNAPPLIED.has(reason)) return undefined;
+    return this.store.inRunTransaction(context, run => {
+      const principal = { accountId: context.authenticatedAccountId, authRevision: context.authRevision };
+      const approval = this.database.prepare<[string,string,string],ApprovalRow>(
+        "SELECT * FROM research_agent_human_approvals WHERE id=? AND account_id=? AND run_id=?").get(approvalId, principal.accountId, context.runId);
+      if (!approval || !run.pendingApprovalIds.includes(approvalId) || !["pending","approved"].includes(approval.state) || this.dispatched(approvalId)) return undefined;
+      const row = this.proposal(principal, approval.proposal_id), { input } = JSON.parse(row.body_json) as PrivateProposal;
+      // A native page task or its catalogue entry is settled by the desktop client.
+      if (isDesktopOcr(input) || isDesktopOcrCatalogue(run, input) || isPageRetry(input)) return undefined;
+      if (approval.state === "pending" && !OUTDATED.has(reason)) return null;
+      this.database.prepare("UPDATE research_agent_human_approvals SET state='revoked' WHERE id=?").run(approvalId);
+      this.updateRunLists(context.runId, principal.accountId, run.pendingApprovalIds.filter(value => value !== approvalId), run.completedOperationReceiptIds);
+      this.event(context.runId, principal.accountId, row.id, approvalId, "revoked");
+      return { proposalId: row.id, action: isWorkspaceWrite(input) ? input.workspaceWriteAction : isWorkstationWrite(input) ? input.workstationWriteAction : input.operation };
     });
   }
   /** Runtime resume reads actual human rejections for this run so the model knows not to retry or claim them. */
@@ -1828,7 +1903,7 @@ export class ResearchAgentOperations {
         `SELECT a.id,a.proposal_id,p.operation FROM research_agent_human_approvals a
           JOIN research_agent_proposals p ON p.id=a.proposal_id AND p.account_id=a.account_id
          WHERE a.account_id=? AND a.run_id=? AND a.auth_revision=? AND p.auth_revision=a.auth_revision AND a.state='revoked'
-         ORDER BY a.id LIMIT 64`).all(context.authenticatedAccountId, context.runId, context.authRevision);
+         ORDER BY a.id LIMIT 256`).all(context.authenticatedAccountId, context.runId, context.authRevision);
       return rows.map(row => ({ id: row.id, proposalId: row.proposal_id, operation: row.operation, state: "revoked" as const }));
     });
   }
@@ -1844,7 +1919,7 @@ export class ResearchAgentOperations {
       }
       if (TERMINAL.has(run.status)) return fail(run.status === "cancelled" ? "cancelled" : "approval_expired");
       if (Date.parse(row.expires_at) <= this.now().getTime() || runDeadlineTime(run.envelope.budget) <= this.now().getTime()) return fail("approval_expired");
-      verifyReviewedPreview(this.current(principal, run, body.input, true,body.desktopBook), body, !!this.workspaceWrite?.deviceLinks);
+      verifyReviewedPreview(this.current(principal, run, body.input, true, body), body, !!this.workspaceWrite?.deviceLinks);
       this.verifyEvidence(principal, run, body.input, true);
       if (approval.state === "pending") {
         this.database.prepare("UPDATE research_agent_human_approvals SET state='approved',operation_key=?,approved_at=? WHERE id=? AND state='pending'")
@@ -2139,7 +2214,7 @@ export class ResearchAgentOperations {
     if (plan.instanceId !== id(instanceId) || approval.proposal_digest !== row.digest ||
       approval.auth_revision !== principal.authRevision || row.auth_revision !== principal.authRevision) return fail("approval_mismatch");
     this.authorizeCached(principal, run, input);
-    verifyReviewedPreview(this.current(principal,run,input,true,body.desktopBook),body);
+    verifyReviewedPreview(this.current(principal,run,input,true,body),body);
     return { row, body, approval, input, run, pages: plan.pages, wholeBook: plan.wholeBook };
   }
   private guardDesktopOcrStart(decision: ReturnType<ResearchAgentOperations["desktopOcrDecision"]>) {
@@ -2270,7 +2345,7 @@ export class ResearchAgentOperations {
       if (approval.id !== approvalId || approval.proposal_digest !== row.digest || approval.operation_key !== operationKey) return fail(approval.state === "pending" ? "approval_required" : "approval_mismatch");
       if (approval.state !== "approved") return fail(approval.state === "consumed" ? "outcome_unknown" : "approval_required");
       if (Date.parse(approval.expires_at) <= this.now().getTime()) return fail("approval_expired");
-      const current = this.current(principal, run, body.input, true);
+      const current = this.current(principal, run, body.input, true, body);
       const verifiedQuotes = this.verifyEvidence(context, run, body.input, false);
       verifyReviewedPreview(current, body);
       if (hash(current.before) !== hash(body.proposal.before) || hash(current.after) !== hash(body.proposal.after)) return fail("version_conflict");
@@ -2344,13 +2419,13 @@ export class ResearchAgentOperations {
               },
             };
           } else if (body.input.workspaceWriteAction === "patch_manuscript_text") {
-            const patch = body.input;
-            const ms = this.workspaceWrite.manuscripts.getManuscript(actor, patch.manuscriptId);
+            const ms = this.workspaceWrite.manuscripts.getManuscript(actor, body.input.manuscriptId);
+            const patch = this.carriedDraft(principal, run, ms, body.input, body.passage);
             const result = manuscriptPatch(ms, patch,this.workspaceWrite.manuscripts.reviewLogin(actor),this.researchSources(principal,run,actor,ms.projectId,patch));
             const saved = this.workspaceWrite.manuscripts.updateManuscript(actor, ms.id, {
               content: result.content, revision: patch.expectedRevision, preservePriorRevision: true, expectedAccountId: actor.id,
               ...("edits" in patch && patch.reviewStamp && {authoredReview:{comments:[patch.reviewStamp.id],revisions:[]}}),
-              changeSummary: result.reviewSummary ?? ("edits" in patch ? "AI 助手修改文稿结构与排版" : "AI 助手修改文稿文字"), createRevisionSnapshot: true,
+              changeSummary: result.reviewSummary ?? (patch.changeSummary || ("edits" in patch ? "AI 助手修改文稿结构与排版" : "AI 助手修改文稿文字")), createRevisionSnapshot: true,
             });
             if (saved.revision !== ms.revision + 1 || createHash("sha256").update(JSON.stringify(saved.content)).digest("hex") !== result.digest) {
               return fail("version_conflict");
@@ -2359,9 +2434,8 @@ export class ResearchAgentOperations {
               action: patch.workspaceWriteAction, projectId: saved.projectId, manuscriptId: saved.id, manuscriptRevision: saved.revision,
             } };
           } else {
-            const fnInput = body.input;
-            const ms = this.workspaceWrite.manuscripts.getManuscript(actor, fnInput.manuscriptId);
-            if (ms.revision !== fnInput.expectedRevision) return fail("version_conflict");
+            const ms = this.workspaceWrite.manuscripts.getManuscript(actor, body.input.manuscriptId);
+            const fnInput = this.carriedDraft(principal, run, ms, body.input, body.passage);
             const footnoteId = this.newId();
             const sourceLink = this.workspaceFootnoteLink(principal, actor, ms.projectId, fnInput.sourceLink);
             const updatedBlocks = ms.content.blocks.map((block, index) => {

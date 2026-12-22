@@ -154,9 +154,15 @@
     border-bottom: 1px solid var(--line, #e5e7eb);
     box-shadow: none;
   }
+  /* With matches the list gets the space. The page stays visible below it. */
+  .pdf-reader__body > .pdf-reader__context.is-open[data-panel="search"]:has(.pdf-reader__results li) { flex-basis: clamp(200px, 55%, 480px); }
+  .pdf-reader__panel:has(.pdf-reader__results li) .pdf-reader__hint { display: none; }
+  .pdf-reader__context[data-panel="search"] .pdf-reader__result-count { margin: 6px 0 0; }
   .pdf-reader__context[data-panel="search"] .pdf-reader__context-heading { min-height: 32px; padding: 0 6px 0 10px; }
   .pdf-reader__context[data-panel="search"] .pdf-reader__panel { padding: 6px 10px; }
-  .pdf-reader__context[data-panel="search"] .pdf-reader__search-form { gap: 4px; }
+  .pdf-reader__context[data-panel="search"] .pdf-reader__search-form { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+  .pdf-reader__context[data-panel="search"] .pdf-reader__search-form > input { flex: 1 1 180px; width: auto; }
+  .pdf-reader__context[data-panel="search"] .pdf-reader__search-range { flex: 0 1 190px; }
   .pdf-reader__context[data-panel="search"] .pdf-reader__search-form :is(input,button) { min-height: 32px; padding: 4px 6px; }
   .pdf-reader__body:has(.pdf-reader__ocr-region-picker) { flex-direction: column; }
   .pdf-reader__body:has(.pdf-reader__ocr-region-picker) > .pdf-reader__context.is-open {

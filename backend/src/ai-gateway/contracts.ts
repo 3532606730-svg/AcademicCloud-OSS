@@ -18,6 +18,8 @@ export const aiThinkingEffort = (control: AiThinkingControl | null | undefined):
 /** Explicit effort choices on Messages and the documented DeepSeek Chat wire. */
 export const aiThinkingEnables = (control: AiThinkingControl | null | undefined): boolean => aiThinkingEffort(control) !== null;
 /** Identifies the exact provider-owned Flash endpoints, excluding compatible proxies. */
+/** OpenAI itself, with its regional hosts. Only it gets OpenAI's own request fields. */
+export const isOpenAiPlatform = (baseUrl: string): boolean => /^https:\/\/(?:[a-z]{2}\.)?api\.openai\.com\/v1$/u.test(baseUrl);
 export function isOfficialDeepSeekFlash(dialect: string, baseUrl: string, modelId: string): boolean {
   if (modelId !== "deepseek-flash") return false;
   return dialect === "anthropic" ? baseUrl === "https://api.deepseek.com/anthropic"

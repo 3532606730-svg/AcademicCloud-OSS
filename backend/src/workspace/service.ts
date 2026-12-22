@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Persistence } from "../persistence/contracts.js";
-import { WorkspaceError, type PageNote, type ReadingState, type ReaderProgress, type TextHighlight, type ResearchCollection, type ResourceTag,
+import { MAX_COLLECTIONS_OR_TAGS, WorkspaceError, type PageNote, type ReadingState, type ReaderProgress, type TextHighlight, type ResearchCollection, type ResourceTag,
   type WorkspaceRepository, type WorkspacePage, type WorkspaceResource } from "./model.js";
 
 function identifier(value: string): string {
@@ -181,7 +181,7 @@ export class WorkspaceService {
   createCollection(accountId: string, name: string, parentId: string | null = null) {
     return this.persistence.runInTransaction(() => {
       this.requireAccount(accountId);
-      if (this.repository.listCollections(accountId).length >= 200) throw new WorkspaceError("limit_exceeded");
+      if (this.repository.listCollections(accountId).length >= MAX_COLLECTIONS_OR_TAGS) throw new WorkspaceError("limit_exceeded");
       const now = this.now().toISOString();
       const id = this.newId();
       const collection: ResearchCollection = { id, parentId: this.collectionParent(accountId, id, parentId), name: text(name, 120), revision: 1,
@@ -233,7 +233,7 @@ export class WorkspaceService {
   createTag(accountId: string, name: string): ResourceTag {
     return this.persistence.runInTransaction(() => {
       this.requireAccount(accountId);
-      if (this.repository.listTags(accountId).length >= 200) throw new WorkspaceError("limit_exceeded");
+      if (this.repository.listTags(accountId).length >= MAX_COLLECTIONS_OR_TAGS) throw new WorkspaceError("limit_exceeded");
       const now = this.now().toISOString();
       const tag: ResourceTag = { id: this.newId(), name: text(name, 120), revision: 1,
         archivedAt: null, createdAt: now, updatedAt: now, itemCount: 0 };

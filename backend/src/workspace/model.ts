@@ -82,6 +82,8 @@ export interface WorkspaceResource {
   materialClass: MaterialClass | null;
 }
 export interface WorkspacePage<T> { items: T[]; nextBeforeId: string | null }
+/** Collections, and separately tags, one account can have. */
+export const MAX_COLLECTIONS_OR_TAGS = 2000;
 export type WorkspaceErrorCode = "not_found" | "invalid_input" | "concurrent_change" | "limit_exceeded";
 export class WorkspaceError extends Error {
   constructor(readonly code: WorkspaceErrorCode) { super(code); this.name = "WorkspaceError"; }

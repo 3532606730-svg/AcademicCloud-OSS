@@ -12,7 +12,7 @@ import { pageTokens, retrievePassages, tokenize } from "../retrieval/document-re
 import { matchAny, queryTerms } from "../retrieval/text-index.js";
 import type { AgentErrorCode, AgentRunState, CoreExecutionContext, EvidenceRead, SourceReadReceipt, SourceVersion } from "./contracts.js";
 import type { ResearchAgentPrincipal, SourceReadInput } from "./store.js";
-import { ResearchProjectScope, sameResearchSource, sourceSearchScope, type ResearchSearchScope } from "./project-scope.js";
+import { ResearchProjectScope, ResearchProjectScopeError, sameResearchSource, sourceSearchScope, type ResearchSearchScope } from "./project-scope.js";
 import { ResearchPrivateCorrectionSearch, type ResearchCombinedSearchResult } from "./private-correction-search.js";
 import type { ResearchSourceReader } from "./source-reader.js";
 
@@ -26,12 +26,28 @@ function once<T>(memo: RecheckMemo | undefined, key: string, make: () => T): T {
 export const INDEXED_READER_LIMITS = { pages: 20, queryChars: 1000, pageCandidates: 80, candidateBytes: 4*1024*1024, textUnits: 16000, totalBytes: 262144, receiptIds: RESEARCH_SEARCH_WINDOW.max } as const;
 const ID = /^[A-Za-z0-9_-]{1,128}$/u;
 const digest = (text: string) => createHash("sha256").update(text,"utf8").digest("hex");
+/** Why one page of a call has no text. The other pages of the call are returned all the same. */
+export type PageGap = "no_text"|"own_correction"|"past_end"|"outside_selection"|"changed"|"not_accessible"|"not_available";
+export interface UnavailablePage { sourceId:string; page:number; reason:PageGap }
+/** These describe the page itself. The others are refusals and still fail a call that read nothing. */
+const PAGE_STATES: ReadonlySet<PageGap> = new Set(["no_text","own_correction","past_end"]);
 export class ResearchIndexedReadError extends Error {
-  constructor(readonly code: AgentErrorCode, readonly details?: { availableTool: "read_private_ocr"; results: { resultId: string; revision: number }[] }) {
+  constructor(readonly code: AgentErrorCode, readonly details?: { availableTool: "read_private_ocr"; results: { resultId: string; revision: number }[] },
+    readonly gap?: PageGap) {
     super(code); this.name="ResearchIndexedReadError";
   }
 }
-function fail(code: AgentErrorCode): never { throw new ResearchIndexedReadError(code); }
+function fail(code: AgentErrorCode, gap?: PageGap): never { throw new ResearchIndexedReadError(code,undefined,gap); }
+function pageGap(error: unknown): PageGap | null {
+  if (error instanceof ResearchIndexedReadError && error.gap) return error.gap;
+  if (!(error instanceof ResearchIndexedReadError || error instanceof ResearchProjectScopeError)) return null;
+  switch (error.code) {
+    case "source_changed": return "changed";
+    case "not_found_or_forbidden": case "tool_not_allowed": return "not_accessible";
+    case "context_unavailable": return "not_available";
+    default: return null;
+  }
+}
 function object(v: unknown, required: readonly string[], optional: readonly string[]=[]): asserts v is Record<string,unknown> {
   if (typeof v!=="object" || v===null || Array.isArray(v) || ![Object.prototype,null].includes(Object.getPrototypeOf(v) as object|null)) fail("invalid_input");
   const descriptors=Object.getOwnPropertyDescriptors(v), keys=Reflect.ownKeys(descriptors);
@@ -116,7 +132,7 @@ export class ResearchIndexedReader {
   }
   private noCorrection(principal:ResearchAgentPrincipal,s:SourceVersion,page:number):void {
     const results=this.repository.researchPrivateCorrections(principal.accountId,s.resourceId,s.sourceId,page);
-    if(results.length) throw new ResearchIndexedReadError("context_unavailable",{availableTool:"read_private_ocr",results});
+    if(results.length) throw new ResearchIndexedReadError("context_unavailable",{availableTool:"read_private_ocr",results},"own_correction");
   }
   private windows(scope:ResearchSearchScope,s:SourceVersion,page:ResearchIndexedPage):{start:number;end:number}[] {
     if(scope.wholeSources===null||scope.wholeSources.some(candidate=>sameResearchSource(candidate,s))) return [{start:0,end:page.text.length}];
@@ -145,7 +161,8 @@ export class ResearchIndexedReader {
       if(found&&(!found.text.isWellFormed()||digest(found.text)!==found.textDigest)) fail("source_changed");
       return found;
     });
-    if(!page) fail(input.pageTextId===undefined?"context_unavailable":"source_changed");
+    if(!page&&input.pageTextId===undefined) fail("context_unavailable","no_text");
+    if(!page) fail("source_changed");
     // A model cannot know a page's length: a new read's range is shortened to the text that exists and to this call's bounds (16,000 units,
     // and its share of 256 KiB across the call's pages), never across a surrogate pair; the receipt records exactly what was read, so the
     // model can continue from there. A range starting past the text is still refused, and revalidation (no share) reads exact ranges.
@@ -159,8 +176,8 @@ export class ResearchIndexedReader {
     if(end>start&&end<page.text.length&&!scalar(page.text,end))end--;
     const selected={start,end};
     if(selected.end>page.text.length||selected.start>selected.end||(selected.start===selected.end&&page.text.length!==0)||
-      !scalar(page.text,selected.start)||!scalar(page.text,selected.end)) fail("invalid_input");
-    if(!this.windows(scope,actual,page).some(w=>selected.start>=w.start&&selected.end<=w.end)) fail("context_unavailable");
+      !scalar(page.text,selected.start)||!scalar(page.text,selected.end)) fail("invalid_input",start>0&&start>=page.text.length?"past_end":undefined);
+    if(!this.windows(scope,actual,page).some(w=>selected.start>=w.start&&selected.end<=w.end)) fail("context_unavailable","outside_selection");
     const text=page.text.slice(selected.start,selected.end);
     if(text.length>INDEXED_READER_LIMITS.textUnits||Buffer.byteLength(text,"utf8")>INDEXED_READER_LIMITS.totalBytes) fail("budget_exhausted");
     if(text.length && !remote) {
@@ -341,6 +358,56 @@ export class ResearchIndexedReader {
       return result ?? fail(input.pageTextId ? "source_changed" : "context_unavailable");
     };
     return bind(0);
+  }
+  /** Reads every page of a call that can be read and names the others with a reason. Each page keeps its own checks and receipt.
+   * A call that reads nothing and contains only refusals fails with the first refusal. */
+  async readAvailablePages(context: CoreExecutionContext, value: unknown, mayReadDeviceSources?: (run: AgentRunState) => boolean):
+    Promise<{ reads: IndexedEvidenceRead[]; unavailable: UnavailablePage[] }> {
+    const inputs = this.pageInputs(value), device = this.devicePage, principal = this.principal(context);
+    const refused = new Map<number, { error: unknown; reason: PageGap }>();
+    const refuse = (index: number, error: unknown) => {
+      const reason = pageGap(error);
+      if (!reason) throw error;
+      refused.set(index,{ error, reason });
+    };
+    const read = () => {
+      const share = Math.floor(INDEXED_READER_LIMITS.totalBytes / inputs.length), memo:RecheckMemo = new Map();
+      return this.store.inRunTransaction(context,run=>{
+        if (device && !mayReadDeviceSources?.(run)) fail("tool_not_allowed");
+        const current = inputs.flatMap((input,index)=>{
+          if (refused.has(index)) return [];
+          try { return [this.current(principal,run,input,undefined,share,memo)]; }
+          catch (error) { refuse(index,error); return []; }
+        });
+        return this.publish(context,current);
+      });
+    };
+    if (device) this.store.inRunTransaction(context, run => {
+      if (!mayReadDeviceSources?.(run) || !["auto","library","objects","project"].includes(run.envelope.scope.kind)) fail("tool_not_allowed");
+      for (const [index,input] of inputs.entries()) {
+        try {
+          const grant = this.scopes.deviceSourceScope(principal,run,input.source,input.libraryId);
+          const allowed = sourceSearchScope(run,input.source,grant);
+          if (!allowed.wholeSources?.length && !allowed.selections.some(selection => selection.physicalPage === input.physicalPage &&
+            (!input.range || selection.start <= input.range.start && input.range.start < selection.end))) fail("context_unavailable","outside_selection");
+        } catch (error) { refuse(index,error); }
+      }
+    });
+    // Bind each remote page before entering SQLite. A page the host cannot supply is named and the next one is bound.
+    const bind = async (index: number): Promise<IndexedEvidenceRead[]> => {
+      if (context.signal.aborted) fail("cancelled");
+      const input = inputs[index];
+      if (!input) return read();
+      if (!device || refused.has(index) || device.current(principal.accountId,input.libraryId,input.source,input.physicalPage)) return bind(index+1);
+      const skip = (gap?: PageGap) => {
+        refuse(index,new ResearchIndexedReadError(input.pageTextId ? "source_changed" : "context_unavailable",undefined,input.pageTextId ? undefined : gap));
+        return bind(index+1);
+      };
+      return await device.run(principal.accountId,input.source,input.libraryId,input.physicalPage,()=>bind(index+1),()=>skip("no_text")) ?? skip();
+    };
+    const reads = await bind(0), missing = [...refused].sort(([a],[b])=>a-b);
+    if (!reads.length && !missing.some(([,{reason}])=>PAGE_STATES.has(reason))) throw missing[0]![1].error;
+    return { reads, unavailable: missing.map(([index,{reason}])=>({ sourceId:inputs[index]!.source.sourceId, page:inputs[index]!.physicalPage, reason })) };
   }
   searchPassages(context:CoreExecutionContext,value:unknown):IndexedSearchResult {
     object(value,["query"],["libraryId","projectId","limit"]);

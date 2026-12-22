@@ -1,8 +1,8 @@
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { AiConnectionError } from "../ai-gateway/connection-ports.js";
-import { isPublicAiAddress, NodeAiAddressResolver, type AiAddressResolver } from "../ai-gateway/egress-policy.js";
-import { isCrossrefJournalRequest, isGeneralizedOpenSourceRequest, isOpenScholarlyHtmlRequest, isPublicFindingListRequest, isImperialCatalogueRequest, isPalaceCatalogueRequest, isRailwayCatalogueRequest, ResearchSourceRequestError, sourceRequestBudgets, type ApprovedSourceTarget, type SourceEgressPort, type SourceRequestScope } from "./ports.js";
+import { isPublicAiAddress, NodeAiAddressResolver, permittedAiAddress, type AiAddressResolver } from "../ai-gateway/egress-policy.js";
+import { isOpenScholarlyHtmlRequest, isPublicFindingListRequest, isImperialCatalogueRequest, isPalaceCatalogueRequest, isRailwayCatalogueRequest, ResearchSourceRequestError, sourceRequestBudgets, type ApprovedSourceTarget, type SourceEgressPort, type SourceRequestScope } from "./ports.js";
 
 interface PinnedSourceTarget {
   hostname: string; hostHeader: string; port: number; path: string; address: string; family: 4 | 6; expiresAt: number;
@@ -26,6 +26,8 @@ export function consumeApprovedSourceTarget(target: ApprovedSourceTarget, now: n
   return pin;
 }
 
+/** A first lookup through a VPN or proxy often takes several seconds. */
+const DNS_TIMEOUT_MS = 8000;
 // On Windows the native resolver honors per-interface DNS and VPN configuration. Every returned
 // address still passes the shared public-address check below before a single address is pinned.
 const windowsSourceResolver: AiAddressResolver = {
@@ -78,8 +80,7 @@ export class PublicSourceEgress implements SourceEgressPort {
     let timedOut = false;
     const abort = () => controller.abort(signal.reason);
     signal.addEventListener("abort", abort, { once: true });
-    const dnsTimeout = isCrossrefJournalRequest(scope) || isGeneralizedOpenSourceRequest(scope) ? 8000 : 2000;
-    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, Math.max(1, Math.min(dnsTimeout, scope.deadlineAt - this.now())));
+    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, Math.max(1, Math.min(DNS_TIMEOUT_MS, scope.deadlineAt - this.now())));
     let rejectAbort: ((error: ResearchSourceRequestError) => void) | undefined;
     const rejectCancelled = () => rejectAbort?.(new ResearchSourceRequestError(timedOut ? "timeout" : "cancelled"));
     const cancelled = new Promise<never>((_resolve, reject) => { rejectAbort = reject; });
@@ -93,7 +94,7 @@ export class PublicSourceEgress implements SourceEgressPort {
       check(signal);
       if (this.now() >= scope.deadlineAt) throw new ResearchSourceRequestError("timeout");
       if (controller.signal.aborted) throw new ResearchSourceRequestError(timedOut ? "timeout" : "cancelled");
-      if (!Array.isArray(addresses) || !addresses.length || addresses.length > 64 || !addresses.every(isPublicAiAddress)) throw new ResearchSourceRequestError("egress_denied");
+      if (!Array.isArray(addresses) || !addresses.length || addresses.length > 64 || !addresses.every(literalFamily ? isPublicAiAddress : permittedAiAddress)) throw new ResearchSourceRequestError("egress_denied");
       const selected = addresses[0]!;
       const target = Object.freeze({ accountId: scope.accountId, sourceAccountId: scope.sourceAccountId, sourceAccountRevision: scope.sourceAccountRevision,
         definitionId: scope.definitionId, definitionRevision: scope.definitionRevision, credentialRevision: scope.credentialRevision,

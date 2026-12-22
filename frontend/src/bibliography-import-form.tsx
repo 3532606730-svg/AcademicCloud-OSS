@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { V1WorkstationApi } from "./v1-workstation-api.ts";
 
+const MAX_IMPORT_BYTES = 8 * 1024 * 1024;
 class ImportInputError extends Error {}
 
 export function BibliographyImportForm({ api, projectId, zh, onImported, files, onFilesChange, projectPicker, onBusy }: {
@@ -49,13 +50,13 @@ export function BibliographyImportForm({ api, projectId, zh, onImported, files, 
       if (!current() || stopRequested.current) break;
       const label = file?.name ?? t("粘贴内容", "Pasted reference");
       try {
-        if (file && (!file.size || file.size > 1024 * 1024)) throw new ImportInputError(t("请选择 1 MiB 以内的非空书目文件。", "Choose a non-empty bibliography file of up to 1 MiB."));
+        if (file && (!file.size || file.size > MAX_IMPORT_BYTES)) throw new ImportInputError(t("请选择 8 MiB 以内的非空书目文件。", "Choose a non-empty bibliography file of up to 8 MiB."));
         const raw = file ? (await file.text()).trim() : input.trim();
         if (!current() || stopRequested.current) break;
         const structured = /^[{[@]/u.test(raw) || /^TY\s*-\s*/mu.test(raw);
         const identifier = !structured && raw && !raw.includes("\n");
-        if (raw.length > 1024 * 1024 || new Blob([JSON.stringify(identifier ? { projectId, identifier: raw } : { projectId, rawText: raw, offset: raw.length })]).size > 1024 * 1024) {
-          throw new ImportInputError(t("书目超过单次 1 MiB 的传输上限，请拆分输入。", "This bibliography exceeds the 1 MiB request limit. Split the input into smaller files."));
+        if (raw.length > MAX_IMPORT_BYTES || new Blob([JSON.stringify(identifier ? { projectId, identifier: raw } : { projectId, rawText: raw, offset: raw.length })]).size > MAX_IMPORT_BYTES) {
+          throw new ImportInputError(t("书目超过单次 8 MiB 的传输上限，请拆分输入。", "This bibliography exceeds the 8 MiB request limit. Split the input into smaller files."));
         }
         let offset = cursors.current.get(file) ?? 0;
         let valid = 0;

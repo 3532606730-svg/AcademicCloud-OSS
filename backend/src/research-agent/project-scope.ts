@@ -514,6 +514,12 @@ export class ResearchProjectScope {
     return null;
   }
   /** The host authorizes the holding. The local run still limits which of those holdings it may use. */
+  /** An earlier list of a whole Library may be used again while the same Library, or none, is open. */
+  libraryListingScope(context: ResearchAgentPrincipal, run: AgentRunState, libraryId: string | null) {
+    this.actor(context, run);
+    const open = operationLibrary(run.envelope.scope, run.envelope.workspace);
+    if (open ? open !== libraryId : !openAutomatic(run)) fail("tool_not_allowed");
+  }
   deviceSourceScope(context: ResearchAgentPrincipal, run: AgentRunState, source: SourceVersion, libraryId: string) {
     this.actor(context, run);
     const { scope, workspace: { navigation, reader } } = run.envelope;

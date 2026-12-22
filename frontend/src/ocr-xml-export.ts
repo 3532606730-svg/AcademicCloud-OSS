@@ -6,7 +6,7 @@ import type { LocalOcrApi, LocalOcrBook, LocalOcrResult } from "./local-ocr-api.
  * So the browser renders each page again at the recorded frame size and rotation, and one store-only ZIP carries image and XML side by
  * side. Only machine text is exported line by line; a saved correction is not line-aligned and stays in the TXT/JSONL exports.
  */
-export const OCR_XML_EXPORT_LIMITS = { maxPages: 100, jpegQuality: 0.85 } as const;
+export const OCR_XML_EXPORT_LIMITS = { maxPages: 500, jpegQuality: 0.85 } as const;
 export type OcrXmlFormat = "page" | "alto";
 
 export interface OcrExportLine { text: string; x0: number; y0: number; x1: number; y1: number; vertical: boolean }

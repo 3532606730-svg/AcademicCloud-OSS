@@ -18,6 +18,8 @@ export interface NativeResourceLease { signal: AbortSignal; release(): Promise<v
 export interface NativeResourceGuard { acquire(signal?: AbortSignal): Promise<NativeResourceLease | null> }
 const HELPER = fileURLToPath(new URL("../scripts/native_resource_lease.py", import.meta.url));
 const RELEASE = fileURLToPath(new URL("../../", import.meta.url));
+/** A busy disk can hold up the helper's first write for many seconds. */
+const HELPER_START_MILLISECONDS = 30_000;
 function localPath(value: unknown): string {
   if (typeof value !== "string" || !isAbsolute(value) || value.length > 1024 || /[\x00\r\n]/u.test(value)) throw new NativeResourceError("unavailable");
   return value;
@@ -82,7 +84,7 @@ export function createNativeResourceGuard(config: NativeResourceConfig): NativeR
       const child=spawn(config.pythonPath,["-I",HELPER,config.lockPath],{stdio:["pipe","pipe","ignore"],shell:false,windowsHide:true});
       const lost=new AbortController();let settled=false;let releasing=false;let buffer="";
       const fail=()=>{clearTimeout(timer);lost.abort();if(!settled){settled=true;reject(new NativeResourceError("unavailable"));}};
-      const timer=setTimeout(()=>{child.kill("SIGKILL");fail();},5000);
+      const timer=setTimeout(()=>{child.kill("SIGKILL");fail();},HELPER_START_MILLISECONDS);
       const abort=()=>{if(!settled){child.stdin.end();child.kill("SIGKILL");fail();}else lost.abort();};
       signal?.addEventListener("abort",abort,{once:true});
       child.on("error",fail);

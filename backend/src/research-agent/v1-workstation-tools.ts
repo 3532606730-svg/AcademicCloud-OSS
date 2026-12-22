@@ -22,18 +22,21 @@ import type { ResearchAgentStore, ResearchAgentPrincipal } from "./store.js";
 import { workstationProposalTool } from "./operations-tools.js";
 import { parseBoundedToolObject } from "./tool-input.js";
 import { usesV40Tools } from "./research-instructions.js";
-import { automaticSearchDefinition, exactMappingSchema, v1WorkstationToolScopeAllows } from "./v1-workstation-contract.js";
+import { automaticSearchDefinition, exactMappingSchema, isLibraryListing, LIBRARY_LISTING, v1WorkstationToolScopeAllows } from "./v1-workstation-contract.js";
 import { selectedWholeSource, type SourceVersion } from "./contracts.js";
 import { sameResearchSource } from "./project-scope.js";
 import type { DeviceTranscriptionAccess } from "./device-transcription-tools.js";
 import { SearchInputError, type LibrarySearchPage } from "../library/search.js";
 import { LibraryError } from "../library/library-service.js";
+import { LIBRARY_HOLDING_SORTS } from "../library/holding-sort.js";
 
 export interface V1WorkstationAgentDeps {
   readonly globalSearch?: GlobalHybridSearchService;
   readonly searchHoldings?: (accountId:string, libraryId:string|null, query:string, limit:number, cursor:string|null, filters:Record<string,string>, sort:string, mode?:"hybrid"|"exact", resourceIds?: readonly string[]) =>
     LibrarySearchPage | null | Promise<LibrarySearchPage | null>;
   readonly deviceSearch?: (accountId:string, input:Record<string,unknown>) => Promise<unknown>;
+  /** Runs a search on the device while the host proves the originals quoted by matching private records. */
+  readonly deviceRecordSearch?: <T>(accountId:string, input:Record<string,unknown>, search:() => T) => Promise<{value:T; unchecked:number}>;
   readonly projectMemory?: ProjectMemoryService;
   readonly readerScholarly?: ReaderScholarlyService;
   readonly historyTools?: HistoryToolsService;
@@ -45,8 +48,21 @@ export interface V1WorkstationAgentDeps {
 
 const json = (v: unknown): Json => JSON.parse(providerJson(v)) as Json;
 const catalogueOrigin = (page: LibrarySearchPage) => page.catalogueOrigin ?? "unspecified";
+type HoldingRow = LibrarySearchPage["results"][number];
+/** What the catalogue says about an edition besides title, authors and date. Unknown fields are left out. */
+const editionFields = (row: HoldingRow) => {
+  const type = row.materialClass && row.materialClass !== "unknown" ? row.materialClass : row.materialType;
+  return {...(row.publisher && {publisher:row.publisher}), ...(row.editionStatement && {edition:row.editionStatement}),
+    ...(row.language && {language:row.language}), ...(type && {type})};
+};
+const LISTED_AUTHORS = 12;
+/** One line of a Library list. An edition's source comes from a title search, so a long list stays short. */
+const listedHolding = (row: HoldingRow) => ({resourceId:row.fileId, title:row.catalogueDisplayTitle.slice(0,400),
+  ...(row.authorLabels?.length && {authors:row.authorLabels.slice(0,LISTED_AUTHORS)}),
+  ...(row.authorLabels?.length > LISTED_AUTHORS && {moreAuthors:row.authorLabels.length-LISTED_AUTHORS}),
+  ...(row.date && {date:row.date}), ...editionFields(row)});
 const holdingSummaries = (page:LibrarySearchPage, libraryId?: string) => page.results.map(row =>
-  ({libraryId:libraryId ?? (row.holding && "libraryId" in row.holding && typeof row.holding.libraryId === "string" ? row.holding.libraryId : null),resourceId:row.fileId,catalogueOrigin:catalogueOrigin(page),title:row.catalogueDisplayTitle,...(row.displayName && {filename:row.displayName}),authors:row.authorLabels,date:row.date,
+  ({libraryId:libraryId ?? (row.holding && "libraryId" in row.holding && typeof row.holding.libraryId === "string" ? row.holding.libraryId : null),resourceId:row.fileId,catalogueOrigin:catalogueOrigin(page),title:row.catalogueDisplayTitle,...(row.displayName && {filename:row.displayName}),authors:row.authorLabels,date:row.date,...editionFields(row),
     ...(row.holding?.sourceId && {source:{resourceId:row.fileId,sourceId:row.holding.sourceId,artifactId:row.holding.artifactId,artifactVersionId:row.holding.versionId}})}));
 function searchWorkspace(deps: V1WorkstationAgentDeps, context: CoreExecutionContext, input: Record<string,unknown>, representedHoldings?: ReadonlySet<string>) {
   if (!deps.globalSearch) throw new ResearchToolError("capability_unavailable");
@@ -60,6 +76,20 @@ function searchWorkspace(deps: V1WorkstationAgentDeps, context: CoreExecutionCon
       ...(typeof input.limit === "number" ? {limit:input.limit} : {}),
     }, !deps.deviceSearch, representedHoldings);
   } catch (error) { wrapErr(error); }
+}
+
+const sourceRecords: readonly unknown[] = ["page_note", "evidence_card", "translation"];
+/** An external model receives records tied to an original only from the writing project selected for it. */
+async function searchWithRecords(deps: V1WorkstationAgentDeps, context: CoreExecutionContext, input: Record<string,unknown>,
+  representedHoldings: ReadonlySet<string>, permitted: boolean) {
+  const search = () => searchWorkspace(deps, context, input, representedHoldings);
+  const wanted = !Array.isArray(input.kinds) || !input.kinds.length || input.kinds.some(kind => sourceRecords.includes(kind));
+  if (!deps.deviceRecordSearch || !wanted) return {base:search(), limits:{}};
+  if (!permitted) return {base:search(), limits:{recordsNotSearched:
+    "Page notes, evidence cards and translations tied to a document were left out. The researcher can open the writing project that holds them; projectId then searches them."}};
+  const {value, unchecked} = await deps.deviceRecordSearch(context.authenticatedAccountId, input, search);
+  return {base:value, limits:unchecked ? {recordsNotSearched:
+    `Matching page notes, evidence cards and translations tied to ${unchecked} originals could not be checked. Narrow the query to reach them.`} : {}};
 }
 
 function mergeLibraryMatches(base: GlobalHybridSearchResponse, pages: unknown, holdings: ReturnType<typeof holdingSummaries>, libraryId: string | null, limit: number) {
@@ -90,22 +120,23 @@ function scopedInput(run: AgentRunState, name: string, raw: Json): Record<string
     registryVersion, workspace, run.envelope.webEnabled)) throw new ResearchToolError("tool_not_allowed");
   const input = { ...(raw as Record<string, unknown>) }, scope = run.envelope.scope;
   if (DETERMINISTIC_SCHOLARLY_TOOLS.has(name)) return input;
-  // Re-run the submitted workspace search through the ordinary scoped path.
+  // Re-run the submitted workspace search through the ordinary scoped path. Fields given with the call replace its own.
   // A displayed result is never evidence or a grant to its original.
-  if (name==="global_hybrid_search" && workspace.navigation.module==="search" && scope.kind==="auto" && input.query===undefined) {
+  if (name==="global_hybrid_search" && workspace.navigation.module==="search" && scope.kind==="auto" && input.query===undefined &&
+      workspace.navigation.search.query && input.wholeLibrary!==true &&
+      ["libraryId","projectId","sort","cursor"].every(key=>input[key]===undefined)) {
     const {query,filters}=workspace.navigation.search;
-    if (!query) throw new ResearchToolError("context_unavailable");
-    if (Object.keys(input).some(key=>key!=="limit")) throw new ResearchToolError("invalid_input");
-    if (filters.kinds?.includes("transcription")) throw new ResearchToolError("tool_not_allowed");
+    const kinds=(input.kinds ?? filters.kinds) as readonly string[] | undefined;
+    if (kinds?.includes("transcription")) throw new ResearchToolError("tool_not_allowed");
     input.query=query;
-    if (filters.mode) input.mode=filters.mode[0];
-    if (filters.kinds) input.kinds=filters.kinds;
-    if (filters.kinds?.[0]?.startsWith("library_") && workspace.navigation.libraryId)
+    if (filters.mode && input.mode===undefined) input.mode=filters.mode[0];
+    if (kinds) input.kinds=kinds;
+    if (kinds?.[0]?.startsWith("library_") && workspace.navigation.libraryId)
       input.libraryId=workspace.navigation.libraryId;
   }
   if (name==="global_hybrid_search" && input.wholeLibrary!==undefined) {
     if (scope.kind!=="auto" || !usesV40Tools(registryVersion)) throw new ResearchToolError("tool_not_allowed");
-    if (input.query===undefined || input.projectId!==undefined) throw new ResearchToolError("invalid_input");
+    if (input.projectId!==undefined) throw new ResearchToolError("invalid_input");
   }
   if (scope.kind === "project") {
     if (input.projectId !== undefined && input.projectId !== scope.projectId) throw new ResearchToolError("tool_not_allowed");
@@ -153,6 +184,7 @@ function makeReadTool(
   optional: string[],
   properties: Record<string, Json>,
   run: (ctx: CoreExecutionContext, input: Record<string, unknown>) => unknown,
+  timeoutMs = 10_000,
 ): RegisteredResearchTool {
   return {
     definition: {
@@ -161,7 +193,7 @@ function makeReadTool(
       outputSchema: anyObjOutput,
       effect: "read",
       requiredPermissions: ["workspace:read"],
-      timeoutMs: 10_000,
+      timeoutMs,
       maxOutputBytes: 131_072,
       replay: "reauthorize_read",
     },
@@ -222,17 +254,20 @@ function buildV1WorkstationTools(deps: V1WorkstationAgentDeps, historicalV37 = f
   // 1. Global Hybrid Search
   tools.push(makeReadTool(
     "global_hybrid_search", "global_hybrid_search_v2",
-    "Unified global search across Library holdings, full-text PDF pages, private page notes, evidence cards, research projects, persistent project memory, translations, and manuscripts. Supports mode='exact' (strict philological match) vs mode='hybrid' (simplified/traditional/historical variant folding 异体字), returning explicit matchKind and jump locators. On the workstation cloudHoldings lists matching online catalogue records and devicePageMatches lists separately authorized cached page locators with native_text, windows_ocr_unverified or account_private_ocr_correction and its revision. These are matches only. For saved private transcriptions use read_classical_transcriptions or search_academic_corpus with authorization. The Reader can explicitly send a saved OCR transcription for one turn." + RESEARCH_LIBRARY_ID_NOTE,
-    [], ["query", "mode", "kinds", "libraryId", "projectId", "limit", "cursor"],
+    "Unified global search across Library holdings, full-text PDF pages, private page notes, evidence cards, research projects, persistent project memory, translations, and manuscripts. Supports mode='exact' (strict philological match) vs mode='hybrid' (simplified/traditional/historical variant folding 异体字), returning explicit matchKind and jump locators. Without query it lists the Library's holdings with authors, date, language and type, e.g. to survey, count or date them; follow nextCursor for the rest. On the workstation cloudHoldings lists matching online catalogue records and devicePageMatches lists separately authorized cached page locators with native_text, windows_ocr_unverified or account_private_ocr_correction and its revision. These are matches only. For saved private transcriptions use read_classical_transcriptions or search_academic_corpus with authorization. The Reader can explicitly send a saved OCR transcription for one turn." + RESEARCH_LIBRARY_ID_NOTE,
+    [], ["query", "mode", "kinds", "libraryId", "projectId", "limit", "cursor", "sort"],
     {
-      query: { type: "string", minLength: 1, maxLength: 300, description:"Search term. Omit query to read the current Library search results, including filter-only searches." },
-      cursor: { type: "string", minLength:1, maxLength:8000, description:"Next cursor from the current Library search. Omit query when continuing it." },
+      query: { type: "string", minLength: 1, maxLength: 300, description:"Search term. Omit query to list the Library's holdings, or the results of the search or filter open in the Library." },
+      cursor: { type: "string", minLength:1, maxLength:8000, description:"nextCursor of a list read without query. Omit query and keep sort when continuing it." },
+      sort: { enum: [...LIBRARY_HOLDING_SORTS], description:"Order of a list read without query. year_asc starts with the oldest work that has a year; works without one come last." },
       mode: { enum: ["exact", "hybrid"] },
       kinds: { type: "array", items: { enum: GLOBAL_SEARCH_KINDS.filter(kind => kind !== "transcription") } },
       libraryId: { type: "string", description: RESEARCH_LIBRARY_ID_FIELD }, projectId: { type: "string" },
       limit: { type: "integer", minimum: 1, maximum: 80 },
     },
     (ctx,i) => searchWorkspace(deps,ctx,i),
+    // One call can ask several Libraries and check the originals of many private records.
+    60_000,
   ));
 
   // 2. Persistent Project Memory (read + reversible write)
@@ -904,8 +939,8 @@ export function createV1WorkstationTools(deps: V1WorkstationAgentDeps,
           check();
           if (!page) throw new ResearchToolError("context_unavailable");
           for (const book of holdingSummaries(page,libraryId)) {
-            if (!book.source || !group.some(source=>sameResearchSource(source,book.source!))) throw new ResearchToolError("source_changed");
-            books.push(book);
+            // A replaced file is another edition than the selected one. The other books are still valid matches.
+            if (book.source && group.some(source=>sameResearchSource(source,book.source!))) books.push(book);
           }
           hasMore ||= page.nextCursor!==null || books.length>limit;
         }
@@ -914,20 +949,26 @@ export function createV1WorkstationTools(deps: V1WorkstationAgentDeps,
         return {ok:true as const,value:json({...mergeLibraryMatches(base,[],sources,null,limit),sources,hasMore}),receiptIds:[],operationReceiptId:null};
       }
       if (tool.definition.name === "global_hybrid_search" && input.query === undefined) {
+        if (input.projectId) throw new ResearchToolError("context_unavailable");
         const { sort: storedSort, mode: storedMode, ...storedFilters } = navigation.search.filters;
-        const filters = Object.fromEntries(Object.entries(storedFilters).flatMap(([key, values]) => values.length === 1 ? [[key, values[0]!]] : []));
-        const sort = storedSort?.[0] ?? "relevance";
-        const mode = storedMode?.[0] === "exact" ? "exact" : undefined;
-        const libraryId = navigation.libraryId, query = navigation.search.query.trim();
-        if (run.envelope.scope.kind !== "auto" || navigation.module !== "library" || !libraryId || (!query && !Object.keys(filters).length)) {
-          throw new ResearchToolError("context_unavailable");
-        }
-        if (input.projectId || input.mode || input.kinds || (input.libraryId && input.libraryId !== libraryId)) throw new ResearchToolError("invalid_input");
+        const openFilters = Object.fromEntries(Object.entries(storedFilters).flatMap(([key, values]) => values.length === 1 ? [[key, values[0]!]] : []));
+        const openQuery = navigation.search.query.trim();
+        // The search or filter open in the Library, otherwise every holding.
+        const asked = typeof input.libraryId === "string" ? input.libraryId : null;
+        const open = scope.kind === "auto" && navigation.module === "library" && !!navigation.libraryId && input.wholeLibrary !== true &&
+          (!asked || asked === navigation.libraryId) && (!!openQuery || !!Object.keys(openFilters).length);
+        // Without a Library the device can still list its verified cached originals.
+        const libraryId = open ? navigation.libraryId : asked ?? operationLibrary(scope, run.envelope.workspace);
+        const filters = open ? openFilters : {}, query = open ? openQuery : "";
+        const mode = open && storedMode?.[0] === "exact" ? "exact" : undefined;
+        const sort = typeof input.sort === "string" ? input.sort : open ? storedSort?.[0] ?? "relevance" : "title_asc";
+        if (Array.isArray(input.kinds) && input.kinds.some(kind => kind !== "library_holding" && kind !== "library_page"))
+          throw new ResearchToolError("invalid_input");
         if (!deps.searchHoldings || (deps.deviceSearch && !options.mayReadDeviceSources?.(run))) throw new ResearchToolError("tool_not_allowed");
         const cursor = typeof input.cursor === "string" ? input.cursor : null;
         let page:LibrarySearchPage|null;
         try {
-          page = await deps.searchHoldings(context.authenticatedAccountId,libraryId,query,Number(input.limit ?? 40),cursor,filters,sort,mode);
+          page = await deps.searchHoldings(context.authenticatedAccountId,libraryId,query,Number(input.limit ?? (open ? 40 : 80)),cursor,filters,sort,mode);
         } catch (error) {
           if (error instanceof SearchInputError) throw new ResearchToolError("invalid_input");
           if (error instanceof LibraryError && error.code === "not_found") throw new ResearchToolError("not_found_or_forbidden");
@@ -935,6 +976,10 @@ export function createV1WorkstationTools(deps: V1WorkstationAgentDeps,
         }
         if (!page) throw new ResearchToolError("context_unavailable");
         if (cursor && page.nextCursor === cursor) throw new ResearchToolError("source_changed");
+        if (!open) return {ok:true as const,value:json({observation:LIBRARY_LISTING,catalogueOrigin:catalogueOrigin(page),libraryId,
+          // Cached copies come in no particular order.
+          ...(page.catalogueOrigin !== "device_cache" && {sort}),
+          items:page.results.map(listedHolding),hasMore:page.nextCursor !== null,nextCursor:page.nextCursor}),receiptIds:[],operationReceiptId:null};
         return {ok:true as const,value:json({observation:"current_library_search",catalogueOrigin:catalogueOrigin(page),libraryId,query,filters,sort,...(mode && {mode}),
           items:holdingSummaries(page),hasMore:page.nextCursor !== null,nextCursor:page.nextCursor}),receiptIds:[],operationReceiptId:null};
       }
@@ -948,7 +993,12 @@ export function createV1WorkstationTools(deps: V1WorkstationAgentDeps,
       const personal = Array.isArray(input.kinds) && input.kinds.some(kind => kind !== "library_holding" && kind !== "library_page");
       const defaultTarget = wholeLibrary || input.libraryId || personal ? null : navigation.collectionId ?? navigation.projectId;
       const target = !selectTarget ? null : typeof input.projectId === "string" ? input.projectId : defaultTarget;
-      if (target && options.externalDeviceModel?.(run) && !selectedProjectTarget(run,target)) throw new ResearchToolError("tool_not_allowed");
+      if (target && options.externalDeviceModel?.(run) && !selectedProjectTarget(run,target)) {
+        if (!project?.isWritingProject(run, target)) throw new ResearchToolError("tool_not_allowed");
+        // An online model may search the drafts and records of every project. Those tied to an original stay with the open project.
+        const {base, limits} = await searchWithRecords(deps, context, {...input, projectId:target}, new Set(), false);
+        return {ok:true as const, value:json({...base, ...limits}), receiptIds:[], operationReceiptId:null};
+      }
       if (target && !deps.deviceSearch && navigation.researchProjectId !== target &&
           (navigation.collectionId === target || project?.hasCollection(context.authenticatedAccountId, target))) {
         const collectionId = target;
@@ -992,9 +1042,9 @@ export function createV1WorkstationTools(deps: V1WorkstationAgentDeps,
             if (pages.length === limit && books.length === limit) break;
           }
           if (providerJson(editions) !== providerJson(members())) throw new ResearchToolError("source_changed");
-          const base = searchWorkspace(deps, context, input, new Set(books.map(book => book.resourceId)));
+          const {base, limits} = await searchWithRecords(deps, context, input, new Set(books.map(book => book.resourceId)), true);
           const libraryId = libraries.size === 1 ? editions[0]!.libraryId : null;
-          return { ok: true as const, value: json({ ...mergeLibraryMatches(base, pages, books, libraryId, limit), devicePageMatches: pages, libraryCoverage:coverage,
+          return { ok: true as const, value: json({ ...mergeLibraryMatches(base, pages, books, libraryId, limit), ...limits, devicePageMatches: pages, libraryCoverage:coverage,
             ...(libraryId ? {cloudHoldings:{...singleLibraryHoldings,libraryId, items:books}} : {sources:books}) }), receiptIds: [], operationReceiptId: null };
         }
         if (target && (target === navigation.collectionId || project.hasCollection(context.authenticatedAccountId, target))) {
@@ -1021,9 +1071,9 @@ export function createV1WorkstationTools(deps: V1WorkstationAgentDeps,
         const libraryId = typeof input.libraryId === "string" ? input.libraryId : navigation.libraryId;
         const { pages, books, details } = await searchDeviceLibrary(
           deps, context, run, input, libraryId, Number(input.limit ?? 40), !!options.externalDeviceModel?.(run));
-        const base = searchWorkspace(deps, context, input, new Set(books.map(book => book.resourceId)));
+        const {base, limits} = await searchWithRecords(deps, context, input, new Set(books.map(book => book.resourceId)), !options.externalDeviceModel?.(run));
         const merged = mergeLibraryMatches(base, pages, books, libraryId, Number(input.limit ?? 40));
-        return {ok:true as const, receiptIds:[], operationReceiptId:null, value:json({...merged, ...details})};
+        return {ok:true as const, receiptIds:[], operationReceiptId:null, value:json({...merged, ...limits, ...details})};
       }
       return tool.execute(context,json(input));
     }
@@ -1038,6 +1088,12 @@ export function createV1WorkstationTools(deps: V1WorkstationAgentDeps,
       execute: read,
       async revalidate(context, raw, result, phase) {
         if (phase === "fresh" || !result.ok) return;
+        if (isLibraryListing(result.value)) {
+          // Titles read earlier stay what they were when books are added or renamed. Only access to the Library is checked again.
+          const {cursor:_cursor, ...rest} = raw as Record<string,Json>;
+          await read(context,{...rest,limit:1});
+          return;
+        }
         const current = await read(context,raw);
         // Task progress changes continuously; only current account authorization is rechecked for that observation.
         if (tool.definition.name !== "inspect_task_center" && providerJson(current) !== providerJson(result)) throw new ResearchToolError("source_changed");

@@ -66,13 +66,13 @@ function toolArray(value: unknown, expected: number): unknown[] {
   return value;
 }
 
-function openAi(body: Record<string, unknown>, allowed: Set<string>, officialChat?: "text" | "reasoning"): void {
-  // The SDK uses developer instructions for official reasoning models and disables reasoning when their Chat API requires that for tools.
-  const developerInstruction = officialChat === "reasoning";
+function openAi(body: Record<string, unknown>, allowed: Set<string>): void {
+  // For an OpenAI reasoning model, at OpenAI or behind a gateway, the SDK sends the instruction as developer and turns reasoning off when
+  // the Chat API requires that for tools.
+  const developerInstruction = Array.isArray(body.messages) && object(body.messages[0]) && body.messages[0].role === "developer";
   const sdkToolEffort = developerInstruction && allowed.size > 0 && body.reasoning_effort === "none";
-  keys(body, ["model","messages","tools","max_tokens","max_completion_tokens","stream","stream_options","store","n","parallel_tool_calls",
+  keys(body, ["model","messages","tools","max_tokens","max_completion_tokens","stream","stream_options",
     ...(sdkToolEffort ? ["reasoning_effort"] : [])]);
-  if (body.store !== false || body.n !== 1 || body.parallel_tool_calls !== false) deny();
   if (body.stream_options !== undefined) {
     keys(body.stream_options, ["include_usage"]);
     if (body.stream !== true || body.stream_options.include_usage !== true) deny();
@@ -309,7 +309,7 @@ export function createAiAgentWire(input: {
     } else {
       const cap = body.max_tokens ?? body.max_completion_tokens;
       if (cap !== input.maxOutputTokens || (body.max_tokens !== undefined && body.max_completion_tokens !== undefined)) deny();
-      if (input.dialect === "openai") { endpoint = "chat/completions"; openAi(body, allowed, input.standardOpenAiChat); }
+      if (input.dialect === "openai") { endpoint = "chat/completions"; openAi(body, allowed); }
       else { endpoint = "v1/messages"; anthropic(body, allowed); }
     }
   }
@@ -348,6 +348,8 @@ export function createAiAgentWire(input: {
   // would retain duplicate control keys whose provider interpretation may differ.
   if (input.standardOpenAiChat) {
     if (input.dialect !== "openai") deny();
+    // OpenAI's own fields. Another service may refuse a request for a field it does not know.
+    body.store = false;
     body.service_tier = "default";
     if (body.max_tokens !== undefined) { body.max_completion_tokens = body.max_tokens; delete body.max_tokens; }
   }
@@ -371,7 +373,7 @@ export function createDeviceDecisionWire(input: {
   const wire = createAiAgentWire({
     dialect:"openai", modelId:input.modelId, deviceBaseUrl:input.baseUrl, loadedLlamaCpp:input.loadedLlamaCpp === true, allowedToolNames:[],
     maxOutputTokens: input.maxOutputTokens, remainingTimeMs:input.remainingTimeMs, thinkingControl:"thinking_disabled",
-    nativeBody:JSON.stringify({model:input.modelId, stream:false, n:1, store:false, parallel_tool_calls:false,
+    nativeBody:JSON.stringify({model:input.modelId, stream:false,
       max_tokens:input.maxOutputTokens, messages:[{role:"system",content:input.system},{role:"user",content:input.prompt}]}),
   });
   const request = JSON.parse(wire.body);

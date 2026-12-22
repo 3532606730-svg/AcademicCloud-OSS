@@ -29,7 +29,9 @@ export const INSPECT_COMPUTE_CAPABILITIES_TOOL = "inspect_compute_capabilities";
 export const LOOKUP_DUPLICATE_FILES_TOOL = "lookup_duplicate_files";
 export const WAIT_OCR_BOOK_JOB_TOOL = "wait_ocr_book_job";
 
-const MAX_COVERAGE_BATCH = 20;
+const MAX_COVERAGE_BATCH = 50;
+/** A desktop report describes the gaps of every book in detail. */
+const MAX_DEVICE_BATCH = 20;
 const ID_SCHEMA: Json = { type: "string", pattern: "^[A-Za-z0-9_-]{1,128}$" };
 const OPTIONAL_LIBRARY_ID_SCHEMA: Json = { anyOf: [ID_SCHEMA, { type: "null" }], description: RESEARCH_LIBRARY_ID_FIELD };
 const SOURCE_SCHEMA: Json = {
@@ -174,22 +176,38 @@ export function createCoverageAndOcrTools(services: CoverageAndOcrToolServices, 
     });
 
   const device = services.deviceCoverage;
-  function checkTargets(context: CoreExecutionContext, ids: string[]) {
-    services.store.inRunTransaction(context,run=>{
-      if (usesV40Tools(run.envelope.registryVersion) && run.envelope.scope.kind==="objects" &&
-        ids.some(id=>!selectedWholeSource(run.envelope,id))) throw new ResearchToolError("tool_not_allowed");
+  /** The documents of a request that belong to the current question. Without `all`, only a request without any is refused. */
+  function permittedTargets(context: CoreExecutionContext, ids: string[], all=false): string[] {
+    return services.store.inRunTransaction(context,run=>{
+      let permitted=ids;
+      if (usesV40Tools(run.envelope.registryVersion) && run.envelope.scope.kind==="objects")
+        permitted=permitted.filter(id=>selectedWholeSource(run.envelope,id));
       if (device && !device.permitted(run)) throw new ResearchToolError("tool_not_allowed");
       if (device && run.envelope.scope.kind==="project") {
         try {
           const members=new Set(services.projectScope.collectionResourceIds(context,run,{}));
-          if (ids.some(id=>!members.has(id))) throw new ResearchToolError("tool_not_allowed");
+          permitted=permitted.filter(id=>members.has(id));
         } catch (error) {
           if (error instanceof ResearchProjectScopeError) throw new ResearchToolError(error.code);
           throw error;
         }
       }
+      if (all ? permitted.length!==ids.length : !permitted.length) throw new ResearchToolError("tool_not_allowed");
+      return permitted;
     });
   }
+  /** The documents a recorded result reports on. */
+  function reportedTargets(result: Json, ids: string[]): string[] {
+    const documents=(result as {documents?:{source?:{resourceId?:unknown}}[]}|null)?.documents;
+    const reported=Array.isArray(documents) ? documents.map(entry=>entry?.source?.resourceId) : [];
+    if (!reported.length || reported.some(id=>typeof id!=="string" || !ids.includes(id))) throw new ResearchToolError("source_changed");
+    return reported as string[];
+  }
+  const notChecked=(ids: string[], documents: readonly {source:SourceVersion}[]) => {
+    const checked=new Set(documents.map(entry=>entry.source.resourceId));
+    const missing=ids.filter(id=>!checked.has(id));
+    return missing.length ? {notChecked:missing} : {};
+  };
   type CoverageEdition = {source:SourceVersion;libraryId:string|null};
   function verifyCoverageEdition(previous:Json|undefined, count:number, index:number, current:CoverageEdition) {
     if (previous===undefined) return;
@@ -214,7 +232,20 @@ export function createCoverageAndOcrTools(services: CoverageAndOcrToolServices, 
     if (!device) throw new ResearchToolError("capability_unavailable");
 
     const accountId=context.authenticatedAccountId;
-    const grants=await device.read(accountId,ids,grantsOnly || previous!==undefined,context.signal);
+    const replay=grantsOnly || previous!==undefined;
+    let grants;
+    try { grants=await device.read(accountId,ids,replay,context.signal); }
+    catch (error) {
+      // One document out of reach: ask for each alone and report the others.
+      if (replay || ids.length===1 || !(error instanceof ResearchToolError) || error.code!=="not_found_or_forbidden") throw error;
+      const found: typeof ids=[], alone: Awaited<ReturnType<DeviceCoverageAccess["read"]>>=[];
+      for (const id of ids) {
+        try { alone.push(...await device.read(accountId,[id],false,context.signal)); found.push(id); }
+        catch (single) { if (!(single instanceof ResearchToolError) || single.code!=="not_found_or_forbidden") throw single; }
+      }
+      if (!found.length) throw error;
+      ids=found; grants=alone;
+    }
     return services.store.inRunTransaction(context, run=>{
       if (!device.permitted(run)) throw new ResearchToolError("tool_not_allowed");
       if (grants.length!==ids.length)
@@ -244,7 +275,7 @@ export function createCoverageAndOcrTools(services: CoverageAndOcrToolServices, 
       maxOutputBytes: 262_144,
       description: device ? "Check shared index coverage for authorized Library PDFs by resourceIds. Counts cover indexed text, not all readable pages. Unknown counts or zero indexed pages do not establish that a PDF needs OCR. Read the requested pages to verify. Private OCR, duplicates and prices are not measured." :
         "Inspect factual text coverage, file identity (size and exact checksum to distinguish same-title multi-volume works from true duplicates), " +
-        "and upfront DeepSeek Cloud OCR cost/eligibility for 1 to 20 authorized PDF resourceIds. " +
+        "and upfront DeepSeek Cloud OCR cost/eligibility for 1 to 50 authorized PDF resourceIds. " +
         "Use this before deciding whether a PDF lacks usable text or needs OCR (never infer missing text from search zero-hits or ocr_waiting alone).",
       inputSchema: {
         type: "object",
@@ -271,6 +302,7 @@ export function createCoverageAndOcrTools(services: CoverageAndOcrToolServices, 
           availableCloudEngines: { type: "array" },
           privateOcrQuota: { type: "object" },
           documents: { type: "array" },
+          notChecked: { type: "array", items: ID_SCHEMA, description: "Requested documents that do not exist, are not accessible or lie outside the current question." },
         },
       },
     } satisfies ToolDefinition,
@@ -296,16 +328,25 @@ export function createCoverageAndOcrTools(services: CoverageAndOcrToolServices, 
     execute(context, input) {
       const parsed = input as { resourceIds: string[]; purpose?: "rich_layout_recognition" | "text_recognition" };
       const accountId = context.authenticatedAccountId;
-      checkTargets(context,parsed.resourceIds);
-      if (device) return readDeviceCoverage(context,parsed.resourceIds).then(documents=>({
-        ok:true as const,value:toJson({observation:"core_document_text_coverage",observedAt:now().toISOString(),documents}),
+      const permitted=permittedTargets(context,parsed.resourceIds);
+      if (device) return readDeviceCoverage(context,permitted).then(documents=>({
+        ok:true as const,value:toJson({observation:"core_document_text_coverage",observedAt:now().toISOString(),documents,...notChecked(parsed.resourceIds,documents)}),
         receiptIds:[],operationReceiptId:null,
       }));
       const availableCloudEngines = services.localOcr.cloudEngines(accountId);
       const privateOcrQuota = services.localOcr.resultQuota(accountId);
 
-      const documents = parsed.resourceIds.map((resourceId) => {
-        const auth = authorizeResource(context, resourceId);
+      let refused: ResearchToolError | null = null;
+      const accessible = permitted.flatMap((resourceId) => {
+        try { return [authorizeResource(context, resourceId)]; }
+        catch (error) {
+          if (!(error instanceof ResearchToolError) || !["not_found_or_forbidden", "tool_not_allowed"].includes(error.code)) throw error;
+          refused ??= error;
+          return [];
+        }
+      });
+      if (!accessible.length) throw refused ?? new ResearchToolError("not_found_or_forbidden");
+      const documents = accessible.map((auth) => {
         const extractions = services.database
           .prepare<[string, string], ExtractionRow>(
             "SELECT extractor, state, page_count, error_code FROM document_text_extractions WHERE file_id = ? AND source_id = ?",
@@ -384,6 +425,7 @@ export function createCoverageAndOcrTools(services: CoverageAndOcrToolServices, 
           availableCloudEngines,
           privateOcrQuota,
           documents,
+          ...notChecked(parsed.resourceIds, documents),
         }),
         receiptIds: [],
         operationReceiptId: null,
@@ -391,15 +433,15 @@ export function createCoverageAndOcrTools(services: CoverageAndOcrToolServices, 
     },
     async revalidate(context, input, result, phase) {
       if (!result.ok) return;
-      const parsed = input as { resourceIds: string[] };
-      checkTargets(context,parsed.resourceIds);
+      const reported=reportedTargets(result.value,(input as { resourceIds: string[] }).resourceIds);
+      permittedTargets(context,reported,true);
       if (device) {
-        if (phase!=="fresh") await readDeviceCoverage(context,parsed.resourceIds,result.value);
+        if (phase!=="fresh") await readDeviceCoverage(context,reported,result.value);
         return;
       }
-      for (const [index,resourceId] of parsed.resourceIds.entries()) {
+      for (const [index,resourceId] of reported.entries()) {
         const current=authorizeResource(context,resourceId);
-        verifyCoverageEdition(result.value,parsed.resourceIds.length,index,current);
+        verifyCoverageEdition(result.value,reported.length,index,current);
       }
     },
   };
@@ -608,7 +650,7 @@ export function createCoverageAndOcrTools(services: CoverageAndOcrToolServices, 
     if (!device) {
       for (const id of requested) authorizeResource(context,id);
     } else {
-      checkTargets(context,requested);
+      permittedTargets(context,requested,true);
     }
     const books = report?.books.filter(book => !resourceIds || resourceIds.includes(book.resourceId)) ?? [];
     // A desktop report is a gap snapshot, never an authority. Recheck the exact
@@ -617,7 +659,7 @@ export function createCoverageAndOcrTools(services: CoverageAndOcrToolServices, 
       const missing=requested.filter(id=>!books.some(book=>book.resourceId===id));
       if (missing.length) {
         const more=await device.report(context.authenticatedAccountId,report.instanceId,missing);
-        checkTargets(context,requested);
+        permittedTargets(context,requested,true);
         books.push(...more);
       }
     }
@@ -626,7 +668,7 @@ export function createCoverageAndOcrTools(services: CoverageAndOcrToolServices, 
     if (device) {
       const others = requested.filter(id=>!books.some(book=>book.resourceId===id));
       if (others.length) await readDeviceCoverage(context,others,undefined,true);
-      checkTargets(context,requested);
+      permittedTargets(context,requested,true);
     }
     if (!report) return undefined;
     const sources = books.flatMap(book => {
@@ -686,7 +728,7 @@ export function createCoverageAndOcrTools(services: CoverageAndOcrToolServices, 
           resourceIds: {
             type: "array",
             minItems: 0,
-            maxItems: MAX_COVERAGE_BATCH,
+            maxItems: MAX_DEVICE_BATCH,
             uniqueItems: true,
             items: ID_SCHEMA,
           },
@@ -710,7 +752,7 @@ export function createCoverageAndOcrTools(services: CoverageAndOcrToolServices, 
           localDevices: { type: "array" },
           cloudEngines: { type: "array" },
           policy: { type: "object" },
-          checkedResourceCount: { type: "integer", minimum: 0, maximum: MAX_COVERAGE_BATCH },
+          checkedResourceCount: { type: "integer", minimum: 0, maximum: MAX_DEVICE_BATCH },
           desktopDevice: { type: "object" },
         },
       },
@@ -722,7 +764,7 @@ export function createCoverageAndOcrTools(services: CoverageAndOcrToolServices, 
       providerObject(input, [], ["resourceIds"]);
       const rawIds = input.resourceIds;
       if (rawIds !== undefined) {
-        if (!Array.isArray(rawIds) || rawIds.length > MAX_COVERAGE_BATCH) throw new ResearchToolError("invalid_input");
+        if (!Array.isArray(rawIds) || rawIds.length > MAX_DEVICE_BATCH) throw new ResearchToolError("invalid_input");
         const ids = rawIds.map(asId);
         if (new Set(ids).size !== ids.length) throw new ResearchToolError("invalid_input");
         return toJson({ resourceIds: ids });

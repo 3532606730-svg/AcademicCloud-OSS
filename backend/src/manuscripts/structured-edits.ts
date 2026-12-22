@@ -13,7 +13,9 @@ const index = z.int().min(1).max(5000);
 const position = z.int().min(0).max(5000).describe("Original block to insert after. 0 means the beginning.");
 const measure = z.int().min(0).max(31680);
 const font = z.string().min(1).max(64).refine(name => fontFace(name) === name);
-const text = z.string().max(4000).regex(/^[^\r]*$/u);
+/** One edit may carry a long passage, and one request a revision of a whole chapter. The document has its own bounds. */
+const MAX_EDIT_TEXT = 40_000, MAX_EDITS = 256;
+const text = z.string().max(MAX_EDIT_TEXT).regex(/^[^\r]*$/u);
 const level = z.union([z.literal(1), z.literal(2), z.literal(3)]);
 const paragraphSpacing = z.strictObject({ before: measure, after: measure });
 const academicStyles = z.partialRecord(z.enum(academicStyleRoles), z.strictObject({
@@ -202,15 +204,15 @@ const layoutEdits=[...standardEdit.options, noteSizeEdit, sectionEdit, tocInsert
 const priorEdits=[...layoutEdits, researchInsert, researchEdit] as const;
 const sharedEdits=[...layoutEdits,sharedResearchInsert,sharedResearchEdit] as const;
 export const v51SharedEdits=z.array(z.xor(sharedEdits)).min(1).max(64);
-export const sharedEditRequests=z.array(z.xor([...sharedEdits,selectionEdit])).min(1).max(64);
-export const sharedManuscriptEdits=z.array(z.xor([...sharedEdits,...boundCaptionEdits,boundSelectionEdit,noteTextEdit])).min(1).max(64)
+export const sharedEditRequests=z.array(z.xor([...sharedEdits,selectionEdit])).min(1).max(MAX_EDITS);
+export const sharedManuscriptEdits=z.array(z.xor([...sharedEdits,...boundCaptionEdits,boundSelectionEdit,noteTextEdit])).min(1).max(MAX_EDITS)
   .refine(unambiguousNotes)
   .refine(edits=>edits.length===1 || !edits.some(e=>"target" in e && e.target==="selection"));
 export const priorManuscriptEdits = z.array(z.xor(priorEdits)).min(1).max(64);
 const privateEdits=[...priorEdits,...reviewEdits] as const;
-export const notePrivateRequests=z.array(z.xor([...privateEdits,...captionEdits,selectionEdit,noteTextEdit])).min(1).max(64);
-export const noteSharedRequests=z.array(z.xor([...sharedEdits,...captionEdits,selectionEdit,noteTextEdit])).min(1).max(64);
-export const manuscriptEdits = z.array(z.xor([...privateEdits,...boundCaptionEdits,boundSelectionEdit,noteTextEdit])).min(1).max(64)
+export const notePrivateRequests=z.array(z.xor([...privateEdits,...captionEdits,selectionEdit,noteTextEdit])).min(1).max(MAX_EDITS);
+export const noteSharedRequests=z.array(z.xor([...sharedEdits,...captionEdits,selectionEdit,noteTextEdit])).min(1).max(MAX_EDITS);
+export const manuscriptEdits = z.array(z.xor([...privateEdits,...boundCaptionEdits,boundSelectionEdit,noteTextEdit])).min(1).max(MAX_EDITS)
   .refine(unambiguousNotes)
   .refine(edits=>edits.length===1 || !edits.some(e=>isReviewEdit(e) || ("target" in e && e.target==="selection")));
 export type ManuscriptEdit = z.infer<typeof manuscriptEdits>[number];

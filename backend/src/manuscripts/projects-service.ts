@@ -18,7 +18,7 @@ import type {
   ResearchProjectSummary,
   SourceFreshnessStatus,
 } from "../contracts/manuscripts.js";
-import { resolveHoldingInfo, type ProjectSourceLookupRow } from "./bibliography.js";
+import { resolveHoldingInfo, UNAVAILABLE_SOURCE_TITLE, type ProjectSourceLookupRow } from "./bibliography.js";
 import {
   ManuscriptError,
   normalizeEvidenceKind,
@@ -138,7 +138,7 @@ export class ResearchProjectsService {
   } {
     if (!this.readerSources.scopedHolding) return resolveHoldingInfo(this.metadata, actor, libraryId, fileId, sourceId);
     const resource = libraryId && fileId && this.readerSources.scopedHolding(actor.id, libraryId, fileId, metadataOnly);
-    if (!resource) return {status:"unavailable", detail:null, displayTitle:"(Unavailable source)", authors:[], year:null,
+    if (!resource) return {status:"unavailable", detail:null, displayTitle:UNAVAILABLE_SOURCE_TITLE, authors:[], year:null,
       currentSourceId:null, legacyVersionId:null};
     const proof = metadataOnly && this.readerSources.agentCollectionSource?.(actor.id,resource.resourceId,resource.sourceId);
     return {status:sourceId && resource.sourceId !== sourceId ? "source_changed" : "current", detail:null,
@@ -531,7 +531,7 @@ export class ResearchProjectsService {
     inputs: readonly { evidence: Omit<CreateEvidenceInput, "readerCapture">; textBasis: ComparisonTextBasis }[],
     verifiedPages?: readonly import("../research-agent/contracts.js").SourceReadReceipt[],
   ): EvidenceCardView[] {
-    if (inputs.length < 2 || inputs.length > 4) throw new ManuscriptError("invalid_input");
+    if (inputs.length < 2 || inputs.length > 16) throw new ManuscriptError("invalid_input");
     return this.db.transaction(() => {
       const project = this.getProject(actor, projectId);
       if (project.archivedAt || project.status === "archived") throw new ManuscriptError("conflict");

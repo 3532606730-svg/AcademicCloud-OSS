@@ -166,9 +166,11 @@ html .research-page--workbench .research-document-tabs {
   min-height: 40px;
   max-height: 40px;
   align-items: stretch;
-  scrollbar-width: thin;
   overflow-y: hidden;
 }
+/* The bar is 40px high. The standard scrollbar-width would bring back the native scrollbar with its arrows. */
+html :is(.workbench-top-tabs, .research-document-tabs)::-webkit-scrollbar { height: 4px; }
+html :is(.workbench-top-tabs, .research-document-tabs)::-webkit-scrollbar-thumb { border-width: 0 2px; }
 html .workbench-top-tabs button,
 html .research-page--workbench .research-document-tabs button {
   min-width: 0;

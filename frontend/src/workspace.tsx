@@ -8,7 +8,7 @@ import { useModalDialog } from "./use-modal-dialog.ts";
 import { useHistoryDialog } from "./view-context.ts";
 import { useCollectionSyncRevision } from "./workbench-collections.tsx";
 import { withViewTransition } from "./motion.ts";
-import { useResearchDocumentTabs, type ResearchDocumentTab, type ResearchDocumentTabs } from "./research-tabs.ts";
+import { MAX_DOCUMENT_TABS, useResearchDocumentTabs, type ResearchDocumentTab, type ResearchDocumentTabs } from "./research-tabs.ts";
 import { WorkbenchTopTabs } from "./workbench-top-tabs.tsx";
 import { ResearchTitle } from "./research-title.tsx";
 import { AppNavigation } from "./app-navigation.tsx";
@@ -430,8 +430,8 @@ function WorkspaceContents({ api, sharedProjects, quotationSource, localOcr, v1A
   };
   const selectDocument = (entry: WorkspaceResource, page?: number) => {
     if (!canLeave()) return;
-    if (!tabsRef.current.some((item) => item.resource.resourceId === entry.resourceId) && tabsRef.current.length >= 12) {
-      setNotice(language === "zh-CN" ? "已打开 12 份资料，请先关闭一个标签。" : "Close a document tab before opening another (12 maximum)."); return;
+    if (!tabsRef.current.some((item) => item.resource.resourceId === entry.resourceId) && tabsRef.current.length >= MAX_DOCUMENT_TABS) {
+      setNotice(language === "zh-CN" ? `已打开 ${MAX_DOCUMENT_TABS} 份资料，请先关闭一个标签。` : `Close a document tab before opening another (${MAX_DOCUMENT_TABS} maximum).`); return;
     }
     if (resourceId === entry.resourceId && resource?.resource.sourceId === entry.sourceId) {
       if (page !== undefined) void readerNavigation.current?.(page);
@@ -466,7 +466,10 @@ function WorkspaceContents({ api, sharedProjects, quotationSource, localOcr, v1A
       if (navigationRequest?.returnToManuscript &&
           id===initialResourceId && entry.sourceId===expectedSourceId) { onClose(); return; }
       if (next) { requestedPage.current = next.page || undefined; setSelectedSourceId(next.resource.sourceId); setResourceId(next.resource.resourceId); onRouteChange?.(next.resource); }
-      else { setResourceId(undefined); setSelectedSourceId(undefined); onRouteChange?.(null, { section: tab, ...(collectionId ? { collectionId } : {}) }); }
+      else {
+        setResourceId(undefined); setSelectedSourceId(undefined); onRouteChange?.(null, { section: tab, ...(collectionId ? { collectionId } : {}) });
+        if (splitWriting) onClose();
+      }
     };
     if (asPage && id === resourceId) withViewTransition(apply, "view");
     else apply();

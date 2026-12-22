@@ -18,7 +18,7 @@ import {
 
 import { articleHeader, bibliographicPage, classifySuggestionPage, proceedingsDate } from "./extractor.js";
 import { isUsableBibliographicEvidence, usableEmbeddedMetadata } from "./evidence-usability.js";
-import type { PdfTextInspection } from "./suggestion.js";
+import type { PageClass, PdfTextInspection, PdfTextPage } from "./suggestion.js";
 
 export const INTELLIGENT_RULESET_VERSION = INTELLIGENT_BIBLIOGRAPHY_PIPELINE_VERSION;
 export const INTELLIGENT_PROMPT_VERSION = INTELLIGENT_BIBLIOGRAPHY_PROMPT_VERSION;
@@ -105,9 +105,14 @@ export const NUEXTRACT_MAX_COMPLETION_TOKENS = 8_192;
 export const NUEXTRACT_REASONING_MODE = "off" as const;
 export const NUEXTRACT_TEMPERATURE = 0.2 as const;
 const NUEXTRACT_CLASS_MAX_COMPLETION_TOKENS = 2_048;
+const PAGE_REVIEW_CHARACTERS = 400;
+const OPENING_PAGES = 4;
+const PAGE_REVIEW_CLASSES: readonly PageClass[] = ["cover", "half_title", "title_page", "copyright_page", "cip_page",
+  "colophon", "series_page", "contents_preface", "ordinary_body", "unknown"];
 // llama.cpp's grammar compiler rejects the deeply nested JSON Schema form used
-// by the hosted API. Keep the transport-level constraint to generic JSON and
-// retain the exact schema/authority validation in deriveIntelligentBibliography.
+// by the hosted API. Send the shape of the native template instead (see
+// responseSchema) and retain the exact schema/authority validation in
+// deriveIntelligentBibliography.
 export const LLAMA_RESPONSE_FORMAT = Object.freeze({ type: "json_object" as const });
 const NUEXTRACT_SYSTEM_INSTRUCTION = [
   "You extract bibliographic facts from bounded front/back matter.",
@@ -156,7 +161,11 @@ export class BibliographicIntelligenceError extends Error {
 
 export interface BibliographicReasoner {
   infer(prompt: string, signal?: AbortSignal): Promise<unknown>;
+  /** Names the type of each inspected page, so that wording rules need not guess where the title page is. */
+  classifyPages?(prompt: string, signal?: AbortSignal): Promise<unknown>;
   classifyMaterial?(prompt: string, signal?: AbortSignal): Promise<unknown>;
+  /** Starts the model without giving it work. */
+  prepare?(signal?: AbortSignal): Promise<void>;
   close?(): Promise<void> | void;
 }
 
@@ -330,13 +339,16 @@ export const NUEXTRACT_CLASS_TEMPLATE = Object.freeze({
   evidenceCandidateIds: ["verbatim-string"],
 });
 
+type NuExtractTask = "bibliography" | "pages" | "class";
+type PdfTextPageProposal = { pageClass: PageClass };
+
 export interface NuExtractChatCompletionRequest {
   model: string;
   temperature: number;
   seed: number;
   max_tokens: number;
   messages: Array<{ role: "user"; content: string }>;
-  response_format: typeof LLAMA_RESPONSE_FORMAT;
+  response_format: typeof LLAMA_RESPONSE_FORMAT & { schema: object };
   chat_template_kwargs: {
     template: string;
     instructions: string;
@@ -344,7 +356,40 @@ export interface NuExtractChatCompletionRequest {
   };
 }
 
-function nuExtractNativeInput(prompt: string, task: "bibliography" | "class"): { content: string; instructions: string } {
+function nuExtractTemplate(task: NuExtractTask): object {
+  if (task === "pages") return { pages: [{ page: "integer", pageClass: PAGE_REVIEW_CLASSES }] };
+  return task === "class" ? NUEXTRACT_CLASS_TEMPLATE : NUEXTRACT_BIBLIOGRAPHY_TEMPLATE;
+}
+
+// Field lengths of parseIntelligentCanonicalBibliography where they differ from 255.
+const RESPONSE_LENGTHS: Readonly<Record<string, number>> = {
+  canonicalTitle: 512, subtitle: 512, alternativeTitles: 512, editionStatement: 512, facsimileStatement: 512, holdingInformation: 512,
+  value: 128, editionNumber: 128, printing: 128, volume: 128, language: 128,
+  dateStatement: 64, publicationDate: 64, dynasty: 64, reignTitle: 64, reignYear: 64, roleLabel: 64, scheme: 32,
+};
+
+// Without a schema, json_object constrains nothing. One stray brace, unlisted
+// value or overlong string then costs the whole answer, and a small model can
+// repeat one character until the token limit. Generate only what the contract admits.
+function responseSchema(template: unknown, key = "", inList = false): object {
+  if (Array.isArray(template)) {
+    return template.length > 1 ? { enum: inList ? template : [...template, null] }
+      : { type: "array", items: responseSchema(template[0], key, true), maxItems: key === "contributors" ? 64 : key === "evidenceCandidateIds" ? 4 : 32 };
+  }
+  if (typeof template === "object" && template !== null) {
+    return {
+      type: "object",
+      properties: Object.fromEntries(Object.entries(template)
+        .map(([name, value]) => [name, responseSchema(value, name, inList && name !== "roleLabel")])),
+      required: Object.keys(template),
+      additionalProperties: false,
+    };
+  }
+  const value = template === "integer" ? { type: "integer" } : { type: "string", minLength: 1, maxLength: RESPONSE_LENGTHS[key] ?? 255 };
+  return inList ? value : { anyOf: [value, { type: "null" }] };
+}
+
+function nuExtractNativeInput(prompt: string, task: NuExtractTask): { content: string; instructions: string } {
   let parsed: Record<string, unknown> | undefined;
   try {
     const candidate = JSON.parse(prompt) as unknown;
@@ -358,36 +403,45 @@ function nuExtractNativeInput(prompt: string, task: "bibliography" | "class"): {
   if (!parsed) {
     return {
       content: prompt,
-      instructions: task === "bibliography" ? NUEXTRACT_SYSTEM_INSTRUCTION : NUEXTRACT_CLASS_SYSTEM_INSTRUCTION,
+      instructions: task === "class" ? NUEXTRACT_CLASS_SYSTEM_INSTRUCTION : NUEXTRACT_SYSTEM_INSTRUCTION,
+    };
+  }
+  if (task === "pages") {
+    const pages = parsed.pages as Array<{ pageIndex: number; text: string }>;
+    return {
+      content: pages.map(page => `<<< PDF page ${page.pageIndex} >>>\n${page.text}`).join("\n\n"),
+      instructions: String(parsed.task),
     };
   }
   if (task === "class") {
     return {
-      content: JSON.stringify({ evidenceCandidates: parsed.evidenceCandidates ?? [] }),
+      content: JSON.stringify({ ...(parsed.record ? { record: parsed.record } : {}), evidenceCandidates: parsed.evidenceCandidates ?? [] }),
       instructions: [
         NUEXTRACT_CLASS_SYSTEM_INSTRUCTION,
         typeof parsed.task === "string" ? parsed.task : "",
         `materialClassDefinitions=${JSON.stringify(parsed.materialClassDefinitions ?? {})}`,
         `requiredSignals=${JSON.stringify(parsed.requiredSignals ?? {})}`,
         typeof parsed.confidenceRule === "string" ? parsed.confidenceRule : "",
-        "materialClass and evidenceCandidateIds are required. Copy only supplied candidateId values. Use unknown with [] when positive class evidence is absent or conflicting.",
+        "materialClass and evidenceCandidateIds are required. Copy only supplied candidateId values. Cite the one to four strongest, at least one of them from an ordinary_body or contents_preface page. Use unknown with [] when positive class evidence is absent or conflicting.",
       ].filter(Boolean).join(" "),
     };
   }
   // Preserve line breaks for the native extractor. Narrative pages belong to
   // the separate classification step and cannot establish bibliographic facts.
   const sources = nuExtractEvidenceSources(prompt);
+  const untitled = Array.isArray(parsed.pages) && !(parsed.pages as PdfTextPageProposal[]).some(page => sourceTypeFor(page.pageClass) === "title_page")
+    && sources.some(source => source.titlePage);
   const repair = parsed.repair as Record<string, unknown> | undefined;
   return {
     content: sources.map(source => source.metadataKey ? `${source.metadataKey}: ${source.text}`
       : source.reviewDate ? source.text + "\n\n" + source.reviewDate : source.text).join("\n\n") || "{}",
     instructions: [
-      "Extract bibliographic facts for the document itself. canonicalTitle is the full main title, including any wrapped lines, copied verbatim from the title page. Preserve the original language. Omit unsupported facts. Do not use cited works, running headers, affiliations or repository stamps as publication information.",
+      `Extract bibliographic facts for the document itself. canonicalTitle is the full main title, including any wrapped lines, copied verbatim from ${untitled ? "where the work names itself as its text opens: its heading, the title inside its preface heading, or a running title. This document has no title page" : "the title page"}. Preserve the original language. Omit unsupported facts. Do not use cited works, running headers, affiliations or repository stamps as publication information.`,
       sources.some(source => source.reviewDate)
         ? "Copy the full literal proceedings date following the abstract heading as dateStatement only. Do not infer publisher or publicationDate." : "",
       sources.some(source => source.reviewByline?.length)
         ? "Copy names from the article byline in order as author proposals for review. Leave roleLabel null unless literal role wording is printed. Exclude affiliations and contacts. Omit inferred dates and languages."
-        : "Copy contributor names only with explicit role wording. Omit inferred languages, dates and roles. Use only literal document evidence.",
+        : "Copy the people named with the title, in order and without affiliation marks. roleLabel is only their printed role wording, such as by, edited by, 著 or 譯. Leave roleLabel null when no such wording is printed, and never repeat the name there. Exclude printers, agents and publishing staff from contributors. Omit inferred languages, dates and roles. Use only literal document evidence.",
       repair ? `Retain only previously proposed facts supported by the document. Omit unsupported facts. The following constraints are not evidence. previousCanonical=${JSON.stringify(repair.previousCanonical)} requiredFieldKeys=${JSON.stringify(repair.requiredFieldKeys)}` : "",
     ].filter(Boolean).join(" "),
   };
@@ -395,19 +449,20 @@ function nuExtractNativeInput(prompt: string, task: "bibliography" | "class"): {
 
 export function buildNuExtractChatCompletionRequest(
   prompt: string,
-  task: "bibliography" | "class",
+  task: NuExtractTask,
   maxTokens: number,
 ): NuExtractChatCompletionRequest {
   const native = nuExtractNativeInput(prompt, task);
+  const template = nuExtractTemplate(task);
   return {
     model: NUEXTRACT_REASONING_MODEL.name,
     temperature: NUEXTRACT_TEMPERATURE,
     seed: 0,
     max_tokens: maxTokens,
     messages: [{ role: "user", content: native.content }],
-    response_format: LLAMA_RESPONSE_FORMAT,
+    response_format: { ...LLAMA_RESPONSE_FORMAT, schema: responseSchema(template) },
     chat_template_kwargs: {
-      template: JSON.stringify(task === "bibliography" ? NUEXTRACT_BIBLIOGRAPHY_TEMPLATE : NUEXTRACT_CLASS_TEMPLATE),
+      template: JSON.stringify(template),
       instructions: native.instructions,
       enable_thinking: false,
     },
@@ -475,6 +530,8 @@ function assignNativeCanonicalFact(canonical: Record<string, unknown>, fieldName
 }
 
 interface NuExtractEvidenceSource {
+  /** The page review named this page as the one that carries the title. */
+  titlePage?: boolean;
   reviewDate?: string;
   reviewByline?: readonly string[];
   pageIndex: number | null;
@@ -488,6 +545,33 @@ function normalizedNativeEvidence(value: string): string {
   return value.normalize("NFKC").replace(/\s+/gu, " ").trim();
 }
 
+// PDF text runs split printed words ("scien ti fi c") and spaced titles separate
+// every character. Spacing is layout. The characters and their order are the
+// evidence, so return the literal slice that prints them. Numbers stay exact.
+function printedSpan(text: string, value: string): string | undefined {
+  if (text.includes(value)) return value;
+  const characters = [...value.replace(/\s+/gu, "")];
+  if (characters.length < 2 || characters.every(character => /\d/u.test(character))) return;
+  return new RegExp(characters.map(character => character.replace(/[\\^$.*+?()[\]{}|]/u, "\\$&")).join("\\s*"), "u").exec(text)?.[0];
+}
+
+// Old title pages print other matter between the lines of the title. Return the
+// slice that holds every word of it in order, close together. A reader decides.
+function interleavedSpan(text: string, value: string): string | undefined {
+  const words = value.split(/\s+/u).filter(Boolean);
+  if (words.length < 3) return;
+  let best: string | undefined;
+  for (let start = text.indexOf(words[0]!); start >= 0; start = text.indexOf(words[0]!, start + 1)) {
+    let end = start;
+    for (const word of words) {
+      const index = text.indexOf(word, end);
+      end = index < 0 ? Number.POSITIVE_INFINITY : index + word.length;
+    }
+    if (end - start <= Math.min(3 * value.length, best?.length ?? Number.POSITIVE_INFINITY)) best = text.slice(start, end);
+  }
+  return best;
+}
+
 function nuExtractEvidenceSources(prompt: string): NuExtractEvidenceSource[] {
   let parsed: Record<string, unknown>;
   try {
@@ -499,7 +583,7 @@ function nuExtractEvidenceSources(prompt: string): NuExtractEvidenceSource[] {
   const sources: NuExtractEvidenceSource[] = parsed.pages.flatMap((value) => {
     const page = nativeExactRecord(
       value,
-      ["pageIndex", "pageClass", "evidenceOrigin", "fieldEvidenceEligible", "text", "reviewByline", "reviewDate"],
+      ["pageIndex", "pageClass", "titlePage", "evidenceOrigin", "fieldEvidenceEligible", "text", "reviewByline", "reviewDate"],
       "field_evidence_invalid",
     );
     if (!Number.isSafeInteger(page.pageIndex)
@@ -522,6 +606,7 @@ function nuExtractEvidenceSources(prompt: string): NuExtractEvidenceSource[] {
       ...(header && page.evidenceOrigin==="native_text" && Array.isArray(page.reviewByline)
         ? {reviewByline:page.reviewByline.filter((name): name is string => typeof name==="string" && input.text.includes(name))} : {}),
       ...(header ? { articleTitle: header.title } : {}),
+      ...(page.titlePage === true ? { titlePage: true } : {}),
     }];
   });
   if (parsed.embeddedMetadata !== undefined) {
@@ -561,9 +646,14 @@ function exactNativeEvidence(
     if (source.articleTitle && fieldName === "canonicalTitle" && normalizedNativeEvidence(source.articleTitle) !== expected[0]) continue;
     const normalized = normalizedNativeEvidence(source.text);
     const supports = (text: string): boolean => expected.every((entry) => (
-      text.includes(entry) && evidenceContainsValue(text, entry)
+      printedSpan(text, entry) !== undefined && evidenceContainsValue(text, entry)
     ));
-    if (!supports(normalized)) continue;
+    if (!supports(normalized)) {
+      const span = source.titlePage && (fieldName === "canonicalTitle" || fieldName === "subtitle")
+        ? interleavedSpan(normalized, expected[0]!) : undefined;
+      if (span) return { sourcePageIndex: source.pageIndex, evidenceOrigin: source.evidenceOrigin, evidenceText: span };
+      continue;
+    }
     const lines = source.text.split(/\r?\n/u).map(normalizedNativeEvidence).filter(Boolean);
     const supportingLine = lines.find(line => {
       if (!supports(line)) return false;
@@ -574,8 +664,11 @@ function exactNativeEvidence(
       return true;
     });
     if (!supportingLine && (fieldName === "language" || (source.articleTitle && fieldName !== "canonicalTitle"))) continue;
-    const start = normalized.indexOf(expected[0]!);
-    const evidenceText = supportingLine ?? (expected.length === 1 ? normalized.slice(start, start + expected[0]!.length) : normalized);
+    const spans = expected.map(entry => printedSpan(normalized, entry)!);
+    const evidenceText = supportingLine ?? (expected.length === 1 ? spans[0]!
+      : [...normalized].length <= 2_048 ? normalized
+        : normalized.slice(Math.min(...spans.map(span => normalized.indexOf(span))),
+          Math.max(...spans.map(span => normalized.indexOf(span) + span.length))));
     if ([...evidenceText].length > 2_048) continue;
     return {
       sourcePageIndex: source.pageIndex,
@@ -609,9 +702,10 @@ export function adaptNuExtractBibliographyResponse(value: unknown, prompt: strin
   if (canonicalTitle === null || !add("canonicalTitle", canonicalTitle, [canonicalTitle])) {
     return { status: "no_bibliography", overallConfidence: 0, canonical: null, classSupport: [], fields: [], warnings: [] };
   }
+  const titleSpansOtherText = !evidenceContainsValue(String(fields[0]!.evidenceText), canonicalTitle);
   for (const key of ["subtitle", "dateStatement", "series", "volume", "language"] as const) {
     const text = nativeOptionalText(source[key]);
-    if (text === null || add(key, text, [text])) continue;
+    if (text === null || (key === "series" && text === canonicalTitle) || add(key, text, [text])) continue;
     if (key === "dateStatement" && sources.some(s => s.articleTitle === canonicalTitle && s.reviewDate === text)) {
       canonical.dateStatement = text;
       fields.push(nativeFactEvidence({sourcePageIndex: 1, evidenceOrigin: "native_text", evidenceText: text}, key, ""));
@@ -621,7 +715,14 @@ export function adaptNuExtractBibliographyResponse(value: unknown, prompt: strin
   if (source.alternativeTitles.some((entry) => typeof entry !== "string" || entry.length === 0)) {
     throw new BibliographicIntelligenceError("invalid_result", "canonical_schema_invalid");
   }
-  if (source.alternativeTitles.length > 0) add("alternativeTitles", source.alternativeTitles, source.alternativeTitles as string[]);
+  // One unprinted proposal must not cost those that the same page does print.
+  const addPrinted = <T>(fieldName: string, entries: T[], printed: (entry: T) => string): void => {
+    for (const page of sources) {
+      const kept = entries.filter(entry => exactNativeEvidence([page], [printed(entry)], fieldName));
+      if (kept.length > 0 && add(fieldName, kept, kept.map(printed))) return;
+    }
+  };
+  addPrinted("alternativeTitles", [...new Set(source.alternativeTitles as string[])].filter(title => title !== canonicalTitle), title => title);
   if (!Array.isArray(source.identifiers)) throw new BibliographicIntelligenceError("invalid_result", "canonical_schema_invalid");
   const identifiers = source.identifiers.map((entry) => {
     const identifier = nativeExactRecord(entry, ["scheme", "value"], "canonical_schema_invalid");
@@ -630,24 +731,28 @@ export function adaptNuExtractBibliographyResponse(value: unknown, prompt: strin
       throw new BibliographicIntelligenceError("invalid_result", "canonical_schema_invalid");
     }
     return { scheme: identifier.scheme, value: identifier.value };
-  }).filter(entry => !/^(?:e-?mail|mailto)$/iu.test(entry.scheme.trim()) && !/@/u.test(entry.value));
-  if (identifiers.length > 0) add("identifiers", identifiers, identifiers.map((entry) => entry.value));
+  }).filter(entry => !/^(?:e-?mail|mailto|vol(?:ume)?|issue|number|no|pages?|pp|year|date)\.?$/iu.test(entry.scheme.trim())
+    && /\d/u.test(entry.value) && !/@/u.test(entry.value) && entry.scheme.trim().toLowerCase() !== entry.value.trim().toLowerCase());
+  addPrinted("identifiers", identifiers, entry => entry.value);
   if (!Array.isArray(source.contributors)) throw new BibliographicIntelligenceError("invalid_result", "canonical_schema_invalid");
   const contributors: Array<Record<string, unknown>> = [];
   const proposedAuthors = new Set<string>();
   source.contributors.forEach((entry) => {
     const contributor = nativeExactRecord(entry, ["label", "role", "roleLabel"], "canonical_schema_invalid");
     if (contributor.label === null && contributor.role === null && contributor.roleLabel === null) return;
-    const label = nativeOptionalText(contributor.label);
+    const label = nativeOptionalText(contributor.label)?.replace(/,?\s+et\s+al\b.*$/iu, "") ?? null;
     const role = nativeOptionalText(contributor.role);
-    const roleLabel = nativeOptionalText(contributor.roleLabel);
+    const wording = nativeOptionalText(contributor.roleLabel);
+    // A copied name, a contact mark or "et al." is not role wording.
+    const roleLabel = label === null || wording === null || !/\p{L}/u.test(wording) || /^et\s+al\b/iu.test(wording)
+      || normalizedNativeEvidence(wording).includes(normalizedNativeEvidence(label)) ? null : wording;
     if (label === null || role === null
       || !INTELLIGENT_CONTRIBUTOR_ROLES.includes(role as (typeof INTELLIGENT_CONTRIBUTOR_ROLES)[number])) {
       throw new BibliographicIntelligenceError("invalid_result", "canonical_schema_invalid");
     }
     // Keep unlabelled proposals separate until the native byline is checked.
     if (roleLabel === null && role === "author") proposedAuthors.add(label);
-    if (roleLabel === null || !/\p{L}/u.test(roleLabel)) return;
+    if (roleLabel === null) return;
     const evidence = exactNativeEvidence(sources, [label, roleLabel]);
     if (!evidence) return;
     const scopeKey = `contributor:${contributors.length}`;
@@ -675,11 +780,24 @@ export function adaptNuExtractBibliographyResponse(value: unknown, prompt: strin
       fields.push(nativeFactEvidence(evidence,"contributor.label",scope), nativeFactEvidence(evidence,"contributor.role",scope));
     }
   }
+  // The page review found the title page and the model read the names beside
+  // the title. Keep those printed there as author proposals; a reader decides.
+  const titlePage = byline ? undefined : sources.find(s => s.titlePage && exactNativeEvidence([s], [canonicalTitle], "canonicalTitle"));
+  if (!contributors.length && titlePage) {
+    for (const label of proposedAuthors) {
+      const evidence = exactNativeEvidence([titlePage], [label]);
+      if (!evidence) continue;
+      evidence.evidenceText = printedSpan(evidence.evidenceText, normalizedNativeEvidence(label))!;
+      const scope = `contributor:${contributors.length}`;
+      contributors.push({ label, role:"author", roleLabel:null });
+      fields.push(nativeFactEvidence(evidence,"contributor.label",scope), nativeFactEvidence(evidence,"contributor.role",scope));
+    }
+  }
   canonical.contributors = contributors;
   const publication = inputNested(source.publication, ["publisher", "place", "publicationDate", "editionNumber", "printing"]);
   Object.entries(publication).forEach(([key, raw]) => {
     const text = nativeOptionalText(raw);
-    if (text !== null) add(`publication.${key}`, text, [text]);
+    if (text !== null && !(key === "editionNumber" && text === canonical.volume)) add(`publication.${key}`, text, [text]);
   });
   const carrier = inputNested(source.carrierEdition, ["editionType", "editionStatement", "facsimileStatement"]);
   const carrierStatement = nativeOptionalText(carrier.editionStatement);
@@ -687,10 +805,8 @@ export function adaptNuExtractBibliographyResponse(value: unknown, prompt: strin
   if (carrierStatement !== null) add("carrierEdition.editionStatement", carrierStatement, [carrierStatement]);
   if (carrierFacsimile !== null) add("carrierEdition.facsimileStatement", carrierFacsimile, [carrierFacsimile]);
   const carrierType = nativeOptionalText(carrier.editionType);
-  if (carrierType !== null) {
-    if (!INTELLIGENT_EDITION_TYPES.includes(carrierType as (typeof INTELLIGENT_EDITION_TYPES)[number])) {
-      throw new BibliographicIntelligenceError("invalid_result", "canonical_schema_invalid");
-    }
+  // An unlisted type ("review") is not a fact. It must not discard the title and authors beside it.
+  if (carrierType !== null && INTELLIGENT_EDITION_TYPES.includes(carrierType as (typeof INTELLIGENT_EDITION_TYPES)[number])) {
     const proof = carrierStatement ?? carrierFacsimile;
     if (proof !== null) add("carrierEdition.editionType", carrierType, [proof]);
   }
@@ -707,10 +823,7 @@ export function adaptNuExtractBibliographyResponse(value: unknown, prompt: strin
     add("sourceEdition.absoluteYear", sourceEdition.absoluteYear, [sourceEdition.absoluteYear as number]);
   }
   const sourceEditionType = nativeOptionalText(sourceEdition.editionType);
-  if (sourceEditionType !== null) {
-    if (!INTELLIGENT_EDITION_TYPES.includes(sourceEditionType as (typeof INTELLIGENT_EDITION_TYPES)[number])) {
-      throw new BibliographicIntelligenceError("invalid_result", "canonical_schema_invalid");
-    }
+  if (sourceEditionType !== null && INTELLIGENT_EDITION_TYPES.includes(sourceEditionType as (typeof INTELLIGENT_EDITION_TYPES)[number])) {
     const statement = nativeOptionalText(sourceEdition.editionStatement);
     if (statement !== null) add("sourceEdition.editionType", sourceEditionType, [statement]);
   }
@@ -720,13 +833,23 @@ export function adaptNuExtractBibliographyResponse(value: unknown, prompt: strin
     canonical,
     classSupport: [],
     fields,
-    warnings: ["uncertain_material_class"],
+    warnings: ["uncertain_material_class", ...(titleSpansOtherText ? ["uncertain_title"] : [])],
   };
 }
 
 function inputNested(value: unknown, keys: readonly string[]): Record<string, unknown> {
   if (value === null || value === undefined) return {};
   return nativeExactRecord(value, keys, "canonical_schema_invalid");
+}
+
+export function adaptNuExtractPageClassResponse(value: unknown): Array<{ page: number; pageClass: PageClass }> {
+  const input = nativeExactRecord(value, ["pages"], "result_schema_invalid");
+  if (!Array.isArray(input.pages)) throw new BibliographicIntelligenceError("invalid_result", "result_schema_invalid");
+  return input.pages.flatMap((value) => {
+    const entry = nativeExactRecord(value, ["page", "pageClass"], "result_schema_invalid");
+    return Number.isSafeInteger(entry.page) && PAGE_REVIEW_CLASSES.includes(entry.pageClass as PageClass)
+      ? [{ page: entry.page as number, pageClass: entry.pageClass as PageClass }] : [];
+  });
 }
 
 export function adaptNuExtractClassResponse(value: unknown): Record<string, unknown> {
@@ -896,6 +1019,10 @@ export class LlamaServerBibliographicReasoner implements BibliographicReasoner {
     );
   }
 
+  async classifyPages(prompt: string, signal?: AbortSignal): Promise<unknown> {
+    return this.#complete(prompt, "pages", NUEXTRACT_CLASS_MAX_COMPLETION_TOKENS, signal);
+  }
+
   async classifyMaterial(prompt: string, signal?: AbortSignal): Promise<unknown> {
     return this.#complete(
       prompt,
@@ -907,7 +1034,7 @@ export class LlamaServerBibliographicReasoner implements BibliographicReasoner {
 
   async #complete(
     prompt: string,
-    task: "bibliography" | "class",
+    task: NuExtractTask,
     maxTokens: number,
     signal?: AbortSignal,
   ): Promise<unknown> {
@@ -943,6 +1070,7 @@ export class LlamaServerBibliographicReasoner implements BibliographicReasoner {
         throw new BibliographicIntelligenceError("reasoner_unavailable", "http_non_ok");
       }
       const native = parseLlamaChatCompletionResponse(new Uint8Array(await response.arrayBuffer()));
+      if (task === "pages") return adaptNuExtractPageClassResponse(native);
       return task === "bibliography"
         ? adaptNuExtractBibliographyResponse(native, prompt)
         : adaptNuExtractClassResponse(native);
@@ -950,6 +1078,10 @@ export class LlamaServerBibliographicReasoner implements BibliographicReasoner {
       if (error instanceof BibliographicIntelligenceError) throw error;
       throw new BibliographicIntelligenceError("reasoner_unavailable");
     }
+  }
+
+  async prepare(signal?: AbortSignal): Promise<void> {
+    await this.#ensureServer(signal);
   }
 
   async close(): Promise<void> {
@@ -1031,12 +1163,13 @@ function promptFor(inspection: PdfTextInspection): string {
     text: string;
   }> = [];
   for (const page of inspection.pages) {
-    const pageClass = classifySuggestionPage(page);
+    const pageClass = pageClassOf(page);
     pages.push({
       pageIndex: page.pageIndex,
       pageClass,
       evidenceOrigin: page.evidenceOrigin ?? "native_text",
-      fieldEvidenceEligible: sourceTypeFor(pageClass) !== undefined,
+      fieldEvidenceEligible: sourceTypeOf(page) !== undefined,
+      ...(page.reviewedClass && sourceTypeOf(page) === "title_page" && {titlePage: true}),
       ...(page.reviewDate && {reviewDate: page.reviewDate}),
       ...(page.reviewByline && {reviewByline:page.reviewByline}),
       text: page.text,
@@ -1072,6 +1205,71 @@ function promptFor(inspection: PdfTextInspection): string {
   });
 }
 
+function pageClassOf(page: PdfTextPage): PageClass {
+  return page.reviewedClass ?? classifySuggestionPage(page);
+}
+
+function sourceTypeOf(page: PdfTextPage): (typeof PAGE_SOURCES)[number] | undefined {
+  return sourceTypeFor(pageClassOf(page)) ?? (page.openingPage ? "title_page" : undefined);
+}
+
+// The inspector puts every text run on its own line. Where the first page kept
+// its layout, put runs that share a baseline back on one line. Elsewhere only a
+// blank run marks a gap inside a line.
+function printedText(page: PdfTextPage): string {
+  if (page.evidenceOrigin === "ocr") return page.text;
+  let text = "";
+  let position = 0;
+  page.nativeLayout?.forEach((run, index, runs) => {
+    const previous = runs[index - 1];
+    const gap = page.text.slice(position, run.start);
+    const sameLine = previous && !gap.trim() && Math.abs(run.y - previous.y) < Math.max(run.height, previous.height) / 2;
+    text += (sameLine ? (/[^\S\n]/u.test(gap) ? " " : "") : gap) + page.text.slice(run.start, run.end);
+    position = run.end;
+  });
+  return (text + page.text.slice(position)).replace(/\n[^\S\n]+\n/gu, page.nativeLayout ? "\n" : " ");
+}
+
+function pageReviewPromptFor(pages: readonly PdfTextPage[]): string {
+  const excerpt = Math.min(PAGE_REVIEW_CHARACTERS, Math.floor(NUEXTRACT_REASONING_INPUT_CHARACTERS / pages.length));
+  return JSON.stringify({
+    task: "Name the type of every page of one document. The input shows how its first and last pages begin, each after a marker <<< PDF page N >>>. Return one entry per page and copy N from the marker, never a printed page number. title_page prints the document's own title, usually with its author; the first page of an article counts. copyright_page and colophon state who published this document, where or when. A digitization notice, library stamp, scanning target or illegible page is unknown.",
+    pages: pages.map(page => ({ pageIndex: page.pageIndex, text: page.text.normalize("NFC").slice(0, excerpt) })),
+  });
+}
+
+// Wording rules miss most title pages: journals print no "Abstract" heading, and
+// ornamental title pages break into many short lines. The reasoner reads how each
+// page begins and names its type. The rules remain for an article header that
+// they verified down to its byline and contact, and for a review that failed.
+async function reviewedPages(
+  pages: PdfTextInspection["pages"],
+  reasoner: BibliographicReasoner,
+  signal?: AbortSignal,
+): Promise<PdfTextInspection["pages"]> {
+  if (!reasoner.classifyPages || pages.length === 0 || pages.some(page => articleHeader(page))) return pages;
+  const printed = pages.map(({ nativeLayout: _layout, ...page }, index) => ({ ...page, text: printedText(pages[index]!) }));
+  let named: Map<number, PageClass>;
+  try {
+    signal?.throwIfAborted();
+    const proposal = await reasoner.classifyPages(pageReviewPromptFor(printed), signal) as ReturnType<typeof adaptNuExtractPageClassResponse>;
+    signal?.throwIfAborted();
+    named = new Map([...proposal].reverse().map(entry => [entry.page, entry.pageClass]));
+  } catch (error: unknown) {
+    signal?.throwIfAborted();
+    if (error instanceof BibliographicIntelligenceError && error.code === "invalid_result") return pages;
+    throw error;
+  }
+  if (!printed.some(page => named.has(page.pageIndex))) return pages;
+  const reviewed = printed.map(page => ({ ...page, reviewedClass: named.get(page.pageIndex) ?? "unknown" as const }));
+  if (reviewed.some(page => sourceTypeFor(page.reviewedClass) === "title_page")) return reviewed;
+  // A document without a title page prints its title where it begins. Let the
+  // reasoner read the first legible pages instead of returning nothing.
+  const legible = reviewed.filter(page => page.reviewedClass !== "unknown");
+  const opening = new Set((legible.length ? legible : reviewed).slice(0, OPENING_PAGES));
+  return reviewed.map(page => opening.has(page) ? { ...page, openingPage: true } : page);
+}
+
 function usableReasoningPages(inspection: PdfTextInspection): PdfTextInspection["pages"] {
   return inspection.pages.map(original => {
     const page = bibliographicPage(original);
@@ -1088,20 +1286,22 @@ function usableReasoningPages(inspection: PdfTextInspection): PdfTextInspection[
 }
 
 function reasoningInspectionFor(inspection: PdfTextInspection, usablePages: PdfTextInspection["pages"]): PdfTextInspection {
-  const priorityPages = [
-    ...usablePages.filter((page) => sourceTypeFor(classifySuggestionPage(page)) !== undefined),
-    ...usablePages.filter((page) => sourceTypeFor(classifySuggestionPage(page)) === undefined),
-  ];
+  const sourcePages = usablePages.filter((page) => sourceTypeOf(page) !== undefined);
+  const priorityPages = [...sourcePages, ...usablePages.filter((page) => !sourcePages.includes(page))];
+  // The page review leaves few source pages. Share the budget among them: a
+  // journal prints the article's own identifier below its abstract.
+  const share = Math.max(NUEXTRACT_REASONING_PAGE_CHARACTERS, Math.floor(NUEXTRACT_REASONING_INPUT_CHARACTERS / Math.max(1, sourcePages.length)));
   let remaining = NUEXTRACT_REASONING_INPUT_CHARACTERS;
   const pages: PdfTextInspection["pages"] = [];
   for (const page of priorityPages) {
     if (remaining <= 0) break;
-    const text = page.text.normalize("NFC").slice(0, Math.min(NUEXTRACT_REASONING_PAGE_CHARACTERS, remaining));
+    const allowance = page.reviewedClass && sourcePages.includes(page) ? share : NUEXTRACT_REASONING_PAGE_CHARACTERS;
+    const text = page.text.normalize("NFC").slice(0, Math.min(allowance, remaining));
     remaining -= text.length;
     if (text.length > 0) pages.push({ ...page, text });
   }
   pages.sort((left, right) => left.pageIndex - right.pageIndex);
-  const hasFieldEvidencePage = pages.some((page) => sourceTypeFor(classifySuggestionPage(page)) !== undefined);
+  const hasFieldEvidencePage = pages.some((page) => sourceTypeOf(page) !== undefined);
   return {
     ...inspection,
     pageIndices: pages.map((page) => page.pageIndex),
@@ -1140,11 +1340,12 @@ function normalizedModelWarnings(
     const header = articleHeader(page);
     return header !== undefined && normalizedNativeEvidence(header.title) === normalizedNativeEvidence(canonical.canonicalTitle);
   });
-  if (uncreditedByline) normalized.push("uncertain_contributor");
+  const reviewedAuthor = canonical?.contributors.some(c => c.roleLabel === null) && inspection.pages.some(page => page.reviewedClass);
+  if (uncreditedByline || reviewedAuthor) normalized.push("uncertain_contributor");
   return [...new Set(normalized)].filter((warning) => {
     if (warning === "uncertain_title" && explicitTitle) return false;
     if (warning === "uncertain_material_class" && materialClassSupported) return false;
-    if (warning === "uncertain_contributor" && explicitContributor && !uncreditedByline) return false;
+    if (warning === "uncertain_contributor" && explicitContributor && !uncreditedByline && !reviewedAuthor) return false;
     if (warning === "uncertain_publication" && (explicitPublication || !hasPublicationFact)) return false;
     if (warning === "uncertain_edition" && (explicitEdition || !hasEditionFact)) return false;
     return true;
@@ -1188,7 +1389,7 @@ function sha256(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
-function sourceTypeFor(pageClass: ReturnType<typeof classifySuggestionPage>): (typeof PAGE_SOURCES)[number] | undefined {
+function sourceTypeFor(pageClass: PageClass): (typeof PAGE_SOURCES)[number] | undefined {
   if (pageClass === "cover" || pageClass === "half_title" || pageClass === "title_page") return "title_page";
   if (pageClass === "copyright_page" || pageClass === "cip_page" || pageClass === "colophon" || pageClass === "series_page") return pageClass;
   return undefined;
@@ -1242,15 +1443,15 @@ interface MaterialClassEvidenceCandidate {
 const MATERIAL_CLASS_DEFINITIONS = Object.freeze({
   scholarly_monograph: "modern authorial analytical study",
   edited_volume: "modern collection of analytical contributions",
-  journal_article: "article in a serial scholarly publication",
+  journal_article: "article or paper in a journal; its record has a journal name, volume, issue or DOI",
   book_chapter: "chapter within a larger scholarly book",
   thesis_dissertation: "degree thesis or dissertation",
   conference_paper: "conference contribution",
   review: "critical review of another work",
   reference_work: "modern systematic reference handbook or country study",
   dictionary_lexicon: "dictionary, lexicon, or terminology reference",
-  primary_source_modern_edition: "historical source text in a modern edited, translated, annotated, or facsimile manifestation",
-  traditional_book: "historical work in a traditional physical manifestation",
+  primary_source_modern_edition: "historical source text in a later edited, translated, annotated, or facsimile edition",
+  traditional_book: "historical work in its own traditional or early printing",
   archival_document: "archival document rather than a later analysis",
   inscription_epigraphy: "inscription or epigraphic source",
   rubbing: "rubbing as the intellectual/source object",
@@ -1273,7 +1474,7 @@ const MODERN_SCHOLARLY_MATERIAL_CLASSES = new Set<IntelligentCanonicalBibliograp
 ]);
 
 function classEvidenceCandidatesFor(inspection: PdfTextInspection): MaterialClassEvidenceCandidate[] {
-  const narrative = inspection.pages.filter((page) => NARRATIVE_CLASS_PAGE_CLASSES.has(classifySuggestionPage(page)));
+  const narrative = inspection.pages.filter((page) => NARRATIVE_CLASS_PAGE_CLASSES.has(pageClassOf(page)));
   const orderedPages = [
     ...narrative,
     ...inspection.pages.filter((page) => !narrative.includes(page)),
@@ -1302,7 +1503,7 @@ function classEvidenceCandidatesFor(inspection: PdfTextInspection): MaterialClas
         candidates.push({
           candidateId: `page-${page.pageIndex}-chunk-${chunkIndex}`,
           sourcePageIndex: page.pageIndex,
-          pageClass: classifySuggestionPage(page),
+          pageClass: pageClassOf(page),
           evidenceOrigin,
           text,
         });
@@ -1316,8 +1517,15 @@ function classEvidenceCandidatesFor(inspection: PdfTextInspection): MaterialClas
   return candidates;
 }
 
-function classificationPromptFor(candidates: readonly MaterialClassEvidenceCandidate[]): string {
+function classificationPromptFor(
+  candidates: readonly MaterialClassEvidenceCandidate[],
+  canonical: IntelligentCanonicalBibliography,
+): string {
+  const { canonicalTitle, dateStatement, series, volume, identifiers, contributors, publication, carrierEdition } = canonical;
   return JSON.stringify({
+    // Facts already read from this document. They guide the choice; only the candidates are evidence.
+    record: { canonicalTitle, dateStatement, series, volume, identifiers, publisher: publication.publisher,
+      editionStatement: carrierEdition.editionStatement, contributorRoles: [...new Set(contributors.map(entry => entry.roleLabel ?? entry.role))] },
     task: "Classify the primary intellectual content across all candidates, not its PDF carrier or a modern introduction in isolation. A historical source text in a modern edited, collated, translated, annotated, or facsimile manifestation remains primary_source_modern_edition even when its introduction contains scholarly analysis; scholarly_monograph requires that the resource itself is chiefly a modern analytical argument rather than an edition of a historical source. Select only candidate IDs whose supplied text is positive evidence for the proposed class. Copy candidateId exactly and never create an ID. A title, publisher, date, ISBN, person line, or embedded metadata presence alone is not class evidence. Use unknown if positive evidence is absent or conflicting.",
     materialClassDefinitions: MATERIAL_CLASS_DEFINITIONS,
     requiredSignals: MATERIAL_CLASS_REQUIREMENTS,
@@ -1424,12 +1632,12 @@ function authoritativeEvidence(
     ? citedPage
     : purpose === "field"
       ? inspection.pages
-        .filter((entry) => containsExactExcerpt(entry) && sourceTypeFor(classifySuggestionPage(entry)) !== undefined)
+        .filter((entry) => containsExactExcerpt(entry) && sourceTypeOf(entry) !== undefined)
         .sort((left, right) => left.pageIndex - right.pageIndex)[0]
       : undefined;
   if (!page) throw new BibliographicIntelligenceError("invalid_result");
-  const pageClass = classifySuggestionPage(page);
-  const sourceType = purpose === "class" ? "class_support" : sourceTypeFor(pageClass);
+  const pageClass = pageClassOf(page);
+  const sourceType = purpose === "class" ? "class_support" : sourceTypeOf(page);
   if (!sourceType) throw new BibliographicIntelligenceError("invalid_result");
   return {
     evidenceText,
@@ -1499,15 +1707,16 @@ function evidenceContainsValue(evidenceText: string, value: string | number): bo
   const normalizedEvidence = evidenceText.normalize("NFKC").toLocaleLowerCase().replace(/\s+/gu, " ").trim();
   const normalizedValue = String(value).normalize("NFKC").toLocaleLowerCase().replace(/\s+/gu, " ").trim();
   if (!normalizedValue) return false;
+  const numeric = /^\d+$/u.test(normalizedValue);
   let position = normalizedEvidence.indexOf(normalizedValue);
   while (position >= 0) {
-    if (!/^\d+$/u.test(normalizedValue)) return true;
+    if (!numeric) return true;
     const before = normalizedEvidence[position - 1] ?? "";
     const after = normalizedEvidence[position + normalizedValue.length] ?? "";
     if (!/\d/u.test(before) && !/\d/u.test(after)) return true;
     position = normalizedEvidence.indexOf(normalizedValue, position + 1);
   }
-  return false;
+  return !numeric && printedSpan(normalizedEvidence, normalizedValue) !== undefined;
 }
 
 function evidenceContainsAnyValue(evidenceText: string, values: Array<string | number | null>): boolean {
@@ -1523,7 +1732,10 @@ function positivelySupportsClassSignal(
   canonical: IntelligentCanonicalBibliography,
 ): boolean {
   if (NARRATIVE_CLASS_SIGNALS.has(signal)) {
-    return evidence.pageClass !== null && NARRATIVE_CLASS_PAGE_CLASSES.has(evidence.pageClass);
+    if (evidence.pageClass !== null && NARRATIVE_CLASS_PAGE_CLASSES.has(evidence.pageClass)) return true;
+    // An article opens on its own title page, where the journal prints its volume and identifier.
+    return signal === "serial_article" && evidenceContainsAnyValue(evidence.evidenceText,
+      [canonical.volume, ...canonical.identifiers.map(entry => entry.value)]);
   }
   if (signal === "edition_mediation") {
     const mediationRoleLabels = canonical.contributors
@@ -1616,7 +1828,6 @@ function resolveClassOnlyProposal(
     || (input.confidence as number) < 0
     || (input.confidence as number) > 100
     || !Array.isArray(input.evidenceCandidateIds)
-    || input.evidenceCandidateIds.length > 4
     || input.evidenceCandidateIds.some((value) => typeof value !== "string")) {
     throw new BibliographicIntelligenceError("invalid_result", "canonical_schema_invalid");
   }
@@ -1728,6 +1939,10 @@ function validatesCanonicalFact(
   if (fieldName === "contributor.role") {
     const contributor = canonical.contributors[Number(scopeKey.slice("contributor:".length))];
     if (contributor?.roleLabel === null) {
+      const page = inspection.pages.find(entry => entry.pageIndex === field.sourcePageIndex);
+      if (page?.reviewedClass && sourceTypeOf(page) === "title_page") {
+        return contributor.role === "author" && field.confidence === 0 && evidenceContainsValue(evidenceText, contributor.label);
+      }
       return contributor.role === "author" && field.confidence === 0 && field.evidenceOrigin === "native_text" &&
         field.sourcePageIndex === 1 && evidenceText === normalizedNativeEvidence(contributor.label) &&
         inspection.pages.some(page => page.pageIndex === 1 && page.evidenceOrigin === "native_text" &&
@@ -1736,7 +1951,10 @@ function validatesCanonicalFact(
   }
   const values = canonicalFactValues(canonical, fieldName, scopeKey);
   if (values.length === 0) return false;
-  return values.every((value) => evidenceContainsValue(evidenceText, value));
+  const titlePage = (fieldName === "canonicalTitle" || fieldName === "subtitle") && inspection.pages.some(page => (
+    page.pageIndex === field.sourcePageIndex && page.reviewedClass && sourceTypeOf(page) === "title_page"));
+  return values.every((value) => evidenceContainsValue(evidenceText, value)
+    || (titlePage && interleavedSpan(evidenceText, normalizedNativeEvidence(value)) !== undefined));
 }
 
 function validatedFieldEvidence(
@@ -2152,7 +2370,7 @@ export async function deriveIntelligentBibliography(
   signal?: AbortSignal,
   legacyFallback = false,
 ): Promise<IntelligentBibliographyResult> {
-  const usablePages = usableReasoningPages(inspection);
+  const usablePages = await reviewedPages(usableReasoningPages(inspection), reasoner, signal);
   const reasoningInspection = reasoningInspectionFor(inspection, usablePages);
   const initialPrompt = promptFor(reasoningInspection);
   const model = await reasoner.infer(initialPrompt, signal);
@@ -2176,13 +2394,13 @@ export async function deriveIntelligentBibliography(
       result = deriveIntelligentBibliographyFromModel(model, reasoningInspection, legacyFallback, "prune");
     }
   }
-  if (result.canonical?.materialClass !== "unknown" || !reasoner.classifyMaterial) return result;
+  if (result.canonical === null || result.canonical.materialClass !== "unknown" || !reasoner.classifyMaterial) return result;
   const classification = { ...reasoningInspection, pages: usablePages, pageIndices: usablePages.map(page => page.pageIndex) };
   const candidates = classEvidenceCandidatesFor(classification);
   if (candidates.length === 0) return result;
   try {
     signal?.throwIfAborted();
-    const classProposal = await reasoner.classifyMaterial(classificationPromptFor(candidates), signal);
+    const classProposal = await reasoner.classifyMaterial(classificationPromptFor(candidates, result.canonical), signal);
     signal?.throwIfAborted();
     const selected = new Set(result.provenance.selectedPages);
     for (const candidate of candidates) selected.add(candidate.sourcePageIndex);

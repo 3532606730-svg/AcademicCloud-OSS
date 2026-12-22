@@ -38,7 +38,7 @@ export class DeviceModelBudgets {
       const model = registry.models.find(row => row.id === grant.profileId);
       const provider = model && registry.providers.find(row => row.id === model.providerId);
       const usable = model?.devicePricing && model.remoteModelId === grant.modelId && provider?.baseUrl === grant.baseUrl
-        && grant.inputMicrosPerMillion >= model.devicePricing.inputMicrosPerMillion && grant.outputMicrosPerMillion >= model.devicePricing.outputMicrosPerMillion
+        && (grant.unlimited || (grant.inputMicrosPerMillion >= model.devicePricing.inputMicrosPerMillion && grant.outputMicrosPerMillion >= model.devicePricing.outputMicrosPerMillion))
         && provider.credentialRevision === (grant.credentialRevision ?? (grant.maxCostMicros === 0 ? 0 : 1));
       if (usable) return [grant];
       return includeInactiveLimits && model && provider && !grant.unlimited ? [{...grant,needsReauthorization:true}] : [];
@@ -61,8 +61,9 @@ export class DeviceModelBudgets {
       if (Array.isArray(input) || Object.keys(input).length !== 2 || !Object.hasOwn(input,"action") || !Object.hasOwn(input,"profileId")
         || provider.execution !== "cloud" || provider.credentialStatus !== "configured" || !model.effectiveEnabled
         || !integer(provider.credentialRevision,1,Number.MAX_SAFE_INTEGER)
-        || !integer(pricing?.inputMicrosPerMillion,1,Number.MAX_SAFE_INTEGER)
-        || !integer(pricing?.outputMicrosPerMillion,1,Number.MAX_SAFE_INTEGER)) throw new Error("budget_invalid");
+        // Consent without a limit does not depend on a known price. The dialog says that the provider may charge.
+        || !integer(pricing?.inputMicrosPerMillion,0,Number.MAX_SAFE_INTEGER)
+        || !integer(pricing?.outputMicrosPerMillion,0,Number.MAX_SAFE_INTEGER)) throw new Error("budget_invalid");
       // A changed price or key can hide a limit from the filtered registry view.
       if (hasLimit(await this.current(accountId,origin))) throw new Error("budget_limit_exists");
       if ((await this.current(accountId,origin,registry)).some(g => sameProfile(g) && g.unlimited === true)) return {changed:false};
@@ -80,7 +81,7 @@ export class DeviceModelBudgets {
       if (!pricing || !integer(provider.credentialRevision,0,Number.MAX_SAFE_INTEGER)
         || !integer(pricing.inputMicrosPerMillion,local ? 0 : 1,Number.MAX_SAFE_INTEGER)
         || !integer(pricing.outputMicrosPerMillion,local ? 0 : 1,Number.MAX_SAFE_INTEGER)
-        || !integer(input.maxCalls,1,1000)
+        || !integer(input.maxCalls,1,10_000)
         || !integer(input.maxInputTokens,1,1_000_000_000) || !integer(input.maxOutputTokens,input.maxCalls * 64,100_000_000)
         || (local ? input.maxCostMicros!==0 : !integer(input.maxCostMicros,1,1_000_000_000))
         || (input.hours !== null && !integer(input.hours,1,24))) throw new Error("budget_invalid");

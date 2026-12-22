@@ -4,12 +4,18 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { createHash } from "node:crypto";
-import { buildWindowsDistribution, stageSignTool } from "../scripts/package-windows.mjs";
+import { buildWindowsDistribution, powershell, stageSignTool } from "../scripts/package-windows.mjs";
 import { checkOfficeImage } from "../scripts/stage-windows-office.mjs";
 import { probeOffice } from "./office-pdf.mjs";
 import { stageWindowsNotices } from "../scripts/stage-windows-notices.mjs";
 import { runtimeFile } from "../scripts/stage-local-core.mjs";
 import { fileURLToPath } from "node:url";
+
+test("the installer check uses PowerShell 7 when present and the built-in one otherwise", () => {
+  assert.equal(powershell({SystemRoot: "D:\\Windows"}, () => ({status: 0})), "pwsh.exe");
+  assert.equal(powershell({SystemRoot: "D:\\Windows"}, () => ({status: null})),
+    join("D:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"));
+});
 
 test("PDF rendering assets retain codecs without shipping the optional scripting runtime", () => {
   for (const separator of ["/", "\\"]) {

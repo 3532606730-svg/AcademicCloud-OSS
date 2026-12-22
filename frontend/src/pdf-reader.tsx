@@ -14,7 +14,7 @@ import { WholeBookOcr } from "./local-ocr-book-ui.tsx";
 import type { BookOcrDocument } from "./local-ocr-book-controller.ts";
 import { ReaderIcon, ReaderToolbar, type ReaderOcrView, type ReaderPanel } from "./reader-toolbar.tsx";
 import { PdfThumbnails } from "./pdf-thumbnails.tsx";
-import { readPdfPageTexts, MAX_TEXT_PAGES, MAX_TEXT_CHARS } from "./pdf-text.ts";
+import { readPdfPageTexts, MAX_TEXT_CHARS } from "./pdf-text.ts";
 import { readRecognizedPage, recognizedTextLayer, usableReaderNative, type ReaderSharedText, type RecognizedReaderPage } from "./shared-reader-text.ts";
 import { useAssistantBroker, usePublishAssistantContext } from "./assistant-context.tsx";
 import { desktopHost } from "./desktop-host.ts";
@@ -37,9 +37,11 @@ type SelectionHighlight = Omit<PdfHighlight, "id">;
 type PageGeometry = { page: number; pdfPage: PDFPageProxy; viewport: ReturnType<PDFPageProxy["getViewport"]>; sheet: HTMLDivElement };
 type NativeTextReady = { geometry: PageGeometry; text: string; element: HTMLDivElement };
 const HIGHLIGHT_COLORS = { yellow: "#f5d94a", green: "#7fcfa0", blue: "#8bbfee", pink: "#ee9dbb" };
-const MAX_SEARCH_RESULTS = 100;
-const MAX_OUTLINE_ITEMS = 300;
-const MAX_OUTLINE_DEPTH = 8;
+const MAX_SEARCH_RESULTS = 1000;
+/** Reading the text of a whole book. It can be cancelled at any time. */
+const TEXT_READING_MS = 10 * 60_000;
+const MAX_OUTLINE_ITEMS = 3000;
+const MAX_OUTLINE_DEPTH = 32;
 type OutlineEntry = { title: string; depth: number; destination: unknown };
 function boundedOutline(raw: unknown): { entries: OutlineEntry[]; limited: boolean } {
   const entries: OutlineEntry[] = [];
@@ -809,16 +811,16 @@ export function PdfReader(props: PdfReaderProps) {
   const cancelTextOperation = () => { textOperation.current++; textController.current?.abort(); setTextBusy(false); setToolMessage(zh ? "已取消" : "Cancelled"); };
   const readText = async (mode: "search" | "export") => {
     if (!document || textBusy) return;
-    const start = Number(rangeStart), end = rangeEnd ? Number(rangeEnd) : Math.min(document.numPages, MAX_TEXT_PAGES);
-    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start || end > document.numPages || end-start+1 > MAX_TEXT_PAGES) {
-      setToolMessage(zh ? "请选择有效页码范围，每次最多 500 页" : "Choose a valid range of up to 500 pages"); return;
+    const start = Number(rangeStart), end = rangeEnd ? Number(rangeEnd) : document.numPages;
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start || end > document.numPages) {
+      setToolMessage(zh ? "请选择有效页码范围" : "Choose a valid page range"); return;
     }
     const needle = query.trim().toLocaleLowerCase();
     if (mode === "search" && !needle) { setPanel("search"); return; }
     const operation = ++textOperation.current;
     const controller = new AbortController();
     textController.current = controller;
-    const deadline = Date.now() + 120_000;
+    const deadline = Date.now() + TEXT_READING_MS;
     const isCancelled = () => operation !== textOperation.current || !alive.current;
     setTextBusy(true); setToolMessage(""); if (mode === "search") setResults([]);
     const found: Array<{ page: number; excerpt: string }> = [];
@@ -828,7 +830,7 @@ export function PdfReader(props: PdfReaderProps) {
       for (let physicalPage=start; physicalPage<=end; physicalPage++) {
         if (isCancelled()) return;
         if (Date.now() > deadline) { reachedLimit = true; break; }
-        // One-page batches preserve progressive search and stop before reading another page at100 matches.
+        // One-page batches preserve progressive search and stop before reading another page at the last match shown.
         const result = await readPdfPageTexts(document, { start: physicalPage, end: physicalPage, signal: controller.signal,
           deadline, maxChars: MAX_TEXT_CHARS - totalChars });
         reachedLimit ||= result.reachedLimit;
@@ -841,12 +843,13 @@ export function PdfReader(props: PdfReaderProps) {
         if (mode === "export") chunks.push((zh ? "第 " : "Page ") + physicalPage + (zh ? " 页" : "") + "\n" + text + "\n");
         else {
           const lower = text.toLocaleLowerCase();
+          const before = found.length;
           let index = lower.indexOf(needle);
           while (index >= 0 && found.length < MAX_SEARCH_RESULTS) {
             found.push({ page: physicalPage, excerpt: text.slice(Math.max(0,index-40), Math.min(text.length,index+needle.length+80)) });
             index = lower.indexOf(needle, index + Math.max(1,needle.length));
           }
-          setResults([...found]);
+          if (found.length > before) setResults([...found]);
           if (found.length >= MAX_SEARCH_RESULTS) reachedLimit = true;
         }
         setToolMessage((zh ? "正在读取第 " : "Reading page ") + physicalPage + " / " + end);
@@ -1019,10 +1022,10 @@ export function PdfReader(props: PdfReaderProps) {
           {panel === "search" && <div className="pdf-reader__panel">
             <form className="pdf-reader__search-form" onSubmit={(event) => { event.preventDefault(); void readText("search"); }}>
               <input type="text" aria-label={zh ? "搜索 PDF 原生文字" : "Search native PDF text"} placeholder={zh ? "在文档中搜索" : "Search this document"} value={query} maxLength={200} onChange={(event) => setQuery(event.target.value)} />
-              <div className="pdf-reader__search-range"><label>{zh ? "从" : "From"}<input aria-label={zh ? "文字操作起始页" : "Text operation first page"} type="number" min="1" max={pageCount ?? 1} value={rangeStart} onChange={(event) => setRangeStart(event.target.value)} /></label><label>{zh ? "到" : "To"}<input aria-label={zh ? "文字操作结束页" : "Text operation last page"} type="number" min="1" max={pageCount ?? 1} placeholder={String(Math.min(pageCount ?? 1, MAX_TEXT_PAGES))} value={rangeEnd} onChange={(event) => setRangeEnd(event.target.value)} /></label></div>
+              <div className="pdf-reader__search-range"><label>{zh ? "从" : "From"}<input aria-label={zh ? "文字操作起始页" : "Text operation first page"} type="number" min="1" max={pageCount ?? 1} value={rangeStart} onChange={(event) => setRangeStart(event.target.value)} /></label><label>{zh ? "到" : "To"}<input aria-label={zh ? "文字操作结束页" : "Text operation last page"} type="number" min="1" max={pageCount ?? 1} placeholder={String(pageCount ?? 1)} value={rangeEnd} onChange={(event) => setRangeEnd(event.target.value)} /></label></div>
               <div className="pdf-reader__panel-actions"><button type="submit" disabled={!document || textBusy || !query.trim()}>{zh ? "搜索" : "Search"}</button><button type="button" disabled={!document || textBusy} onClick={() => void readText("export")}>{zh ? "导出文字" : "Export text"}</button>{textBusy && <button type="button" onClick={cancelTextOperation}>{zh ? "取消" : "Cancel"}</button>}</div>
             </form>
-            <p className="pdf-reader__hint">{zh ? "搜索与导出原生文字，每次最多500页。" : "Search or export native text, up to 500 pages at a time."}{(canScanOnDevice || props.localOcr) && <button type="button" className="pdf-reader__inline-action" onClick={() => setPanel(canScanOnDevice ? "device-ocr" : "ocr")}>{zh ? "扫描页使用OCR" : "Use OCR for scanned pages"}</button>}</p>
+            <p className="pdf-reader__hint">{zh ? "搜索与导出原生文字，默认整份文献。" : "Search or export native text. The whole document is read unless you set a page range."}{(canScanOnDevice || props.localOcr) && <button type="button" className="pdf-reader__inline-action" onClick={() => setPanel(canScanOnDevice ? "device-ocr" : "ocr")}>{zh ? "扫描页使用OCR" : "Use OCR for scanned pages"}</button>}</p>
             {!!results.length && <p className="pdf-reader__result-count">{zh ? `${results.length} 处匹配` : `${results.length} matches`}</p>}
             <ol className="pdf-reader__results">{results.map((result, index) => <li key={index}><button type="button" onClick={() => goToPage(result.page)}><strong>{zh ? "第 " + result.page + " 页" : "Page " + result.page}</strong><span>{result.excerpt}</span></button></li>)}</ol>
           </div>}
@@ -1073,7 +1076,7 @@ export function PdfReader(props: PdfReaderProps) {
             {outline.status === "failed" && <p role="status">{zh ? "目录暂不可用，关闭后可重新打开。" : "Outline unavailable. Close and reopen to retry."}</p>}
             {outline.status === "ready" && !outline.entries.length && <p className="pdf-reader__hint">{zh ? "此PDF没有内嵌目录，可使用页码导航。" : "This PDF has no embedded outline. Use page navigation instead."}</p>}
             <ol>{outline.entries.map((entry, index) => <li key={index} style={{ paddingInlineStart: `${entry.depth * 12}px` }}><button type="button" disabled={outlinePending || navigationPending || (!Array.isArray(entry.destination) && typeof entry.destination !== "string")} onClick={() => void navigateOutline(entry)}>{entry.title}</button></li>)}</ol>
-            {outline.limited && <p className="pdf-reader__hint">{zh ? "仅显示前300项、最多8层目录。" : "Showing up to 300 entries and 8 outline levels."}</p>}
+            {outline.limited && <p className="pdf-reader__hint">{zh ? "目录很长，仅显示前 3000 项、最多 32 层。" : "Showing up to 3000 entries and 32 outline levels."}</p>}
           </nav>}
           {props.localOcr && <div className="pdf-reader__ocr">
             <div className="pdf-reader__ocr-page"><CurrentPageOcr enginesVisible={panel === "ocr" && ocrView === "page"} connection={props.localOcr} physicalPage={page} painted={!busy && !error && paintedOcrPage?.isCurrent() ? paintedOcrPage : null} focusReading={props.focusReading ?? false} refreshVersion={ocrRefresh} blocked={bookOcrBusy || deviceBookBusy} onBusyChange={setPageOcrBusy} onSaved={() => setOcrRefresh((value) => value + 1)} /></div>

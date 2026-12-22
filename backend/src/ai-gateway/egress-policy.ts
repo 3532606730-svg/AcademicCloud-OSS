@@ -1,6 +1,6 @@
 import { lookup, Resolver } from "node:dns/promises";
 import { BlockList, isIP } from "node:net";
-import { isOfficialDeepSeekFlash, type AiDialect, type ApprovedAiTarget } from "./contracts.js";
+import { isOfficialDeepSeekFlash, isOpenAiPlatform, type AiDialect, type ApprovedAiTarget } from "./contracts.js";
 import { AI_DISCOVERY_MODEL_LIMIT, AiConnectionError, type AiConnectionScope, type AiEgressPort,
   type AiNativeModelsScope, type ApprovedAiNativeModelsTarget } from "./connection-ports.js";
 import type { AiNativeProbeScope, AiProbeChallenge, AiProbeEgressPort, ApprovedAiNativeProbeTarget } from "./probe-ports.js";
@@ -49,6 +49,12 @@ for (const [address, prefix] of [["2001::", 23], ["2001:db8::", 32], ["2002::", 
   blockedV6.addSubnet(address, prefix, "ipv6");
 }
 
+/** Local proxies in tunnel mode (Clash, sing-box and others) answer DNS with 198.18.0.0/15 and forward by hostname. On the researcher's own
+ * computer this is the way to the service. TLS still has to prove the hostname. A written-out address and a server never use this range. */
+const tunnelV4 = new BlockList();
+tunnelV4.addSubnet("198.18.0.0", 15, "ipv4");
+export const isDeviceAiAddress = (item: AiResolvedAddress): boolean => isPublicAiAddress(item)
+  || item.family === 4 && isIP(item.address) === 4 && tunnelV4.check(item.address, "ipv4");
 export function isPublicAiAddress(item: AiResolvedAddress): boolean {
   if (typeof item.address !== "string" || item.address.includes("%") || isIP(item.address) !== item.family) return false;
   return item.family === 4 ? !blockedV4.check(item.address, "ipv4")
@@ -129,9 +135,13 @@ const windowsAiResolver: AiAddressResolver = {
   },
 };
 
+/** The desktop runs on Windows, the hosted Core on Linux. */
+export const systemAiResolver = (): AiAddressResolver => process.platform === "win32" ? windowsAiResolver : new NodeAiAddressResolver();
+export const permittedAiAddress = process.platform === "win32" ? isDeviceAiAddress : isPublicAiAddress;
+
 export class PublicAiEgress implements AiEgressPort, AiProbeEgressPort, AiAgentEgressPort {
   constructor(
-    private readonly resolver: AiAddressResolver = process.platform === "win32" ? windowsAiResolver : new NodeAiAddressResolver(),
+    private readonly resolver: AiAddressResolver = systemAiResolver(),
     private readonly now: () => number = Date.now,
   ) {}
 
@@ -148,7 +158,7 @@ export class PublicAiEgress implements AiEgressPort, AiProbeEgressPort, AiAgentE
     if (scope.dialect !== "openai" && scope.dialect !== "anthropic") throw new AiConnectionError("egress_denied");
     if (attemptId !== undefined && !/^[A-Za-z0-9_-]{1,128}$/u.test(attemptId)) throw new AiConnectionError("egress_denied");
     const documentedDeepSeekChat = scope.dialect === "openai" && isOfficialDeepSeekFlash(scope.dialect, scope.baseUrl, challenge.modelId);
-    const target = await this.approveOperation(scope, signal, createAiProbeWire(challenge, scope.dialect, documentedDeepSeekChat));
+    const target = await this.approveOperation(scope, signal, createAiProbeWire(challenge, scope.dialect, documentedDeepSeekChat, isOpenAiPlatform(scope.baseUrl)));
     if (attemptId !== undefined) issuedTargets.set(target, Object.freeze({ ...issuedTargets.get(target)!, probeAttemptId: attemptId }));
     return target;
   }
@@ -218,7 +228,7 @@ export class PublicAiEgress implements AiEgressPort, AiProbeEgressPort, AiAgentE
         cancelled,
       ]);
       if (signal.aborted || controller.signal.aborted) throw new AiConnectionError(timedOut ? "connection_timeout" : "connection_cancelled");
-      if (!Array.isArray(addresses) || !addresses.length || addresses.length > 64 || !addresses.every(isPublicAiAddress)) throw new AiConnectionError("egress_denied");
+      if (!Array.isArray(addresses) || !addresses.length || addresses.length > 64 || !addresses.every(literalFamily ? isPublicAiAddress : permittedAiAddress)) throw new AiConnectionError("egress_denied");
       const selected = addresses[0]!;
       // Bounded on purpose: a resolver answer may carry dozens of addresses, and a step must not spend its deadline dialling them.
       const candidates = Object.freeze(addresses.slice(0, 4).map((entry) => Object.freeze({ address: entry.address, family: entry.family })));

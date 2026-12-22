@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { foldHistoricalVariants } from "@academiccloud/compute-contracts/han-fold";
 import type { SqliteDatabase } from "../persistence/sqlite/database.js";
-import { boundSourceTitle, DEVICE_TRANSCRIPTION_SOURCES, READABLE_PROJECT_EVIDENCE, READABLE_TRANSCRIPTION_SOURCES, readableBinding } from "../workspace/document-source-access.js";
+import { boundSourceTitle, DEVICE_PROJECT_EVIDENCE, DEVICE_TRANSCRIPTION_SOURCES, READABLE_PROJECT_EVIDENCE, READABLE_TRANSCRIPTION_SOURCES, readableBinding } from "../workspace/document-source-access.js";
 
 import { parseTeiP5Xml } from "./tei-edition.js";
 export { parseTeiP5Xml };
@@ -138,10 +138,12 @@ export class ClassicalTeiService {
   private readonly transcriptionSources: string;
   private readonly transcriptionBinding: string;
   private readonly translationBinding: string;
+  private readonly evidenceBinding: string;
   constructor(private readonly database: SqliteDatabase, private readonly deviceOnly = false) {
     this.translationBinding = readableBinding("t","t.account_id",deviceOnly ? "device_transcription" : "document");
     this.transcriptionSources = deviceOnly ? DEVICE_TRANSCRIPTION_SOURCES : READABLE_TRANSCRIPTION_SOURCES;
     this.transcriptionBinding = readableBinding("t","t.account_id",deviceOnly ? "device_transcription" : "transcription");
+    this.evidenceBinding = deviceOnly ? DEVICE_PROJECT_EVIDENCE : READABLE_PROJECT_EVIDENCE;
   }
 
   private assertProject(accountId: string, projectId: string | null | undefined): string | null {
@@ -344,7 +346,7 @@ export class ClassicalTeiService {
       ["translation", `SELECT id, NULL AS title, source_text AS primary_text, translated_text AS parallel_text, physical_page, updated_at
         FROM document_translations t WHERE ${this.translationBinding}`],
       ["evidence_card", `SELECT id, locator AS title, original_text AS primary_text, translation_text AS parallel_text, physical_page, updated_at
-        FROM research_project_evidence e WHERE ${READABLE_PROJECT_EVIDENCE}`],
+        FROM research_project_evidence e WHERE ${this.evidenceBinding}`],
     ];
     const matches: CorpusMatch[] = [];
     for (const [kind, sql] of queries) {

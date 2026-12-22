@@ -10,7 +10,7 @@ import { ManuscriptError } from "../manuscripts/validation.js";
 import type { ManuscriptBlockNode, ManuscriptFootnoteRun, ManuscriptInlineNode } from "../contracts/manuscripts.js";
 import type { Persistence } from "../persistence/contracts.js";
 import type { CoreExecutionContext, Json, ToolDefinition, ToolResult } from "./contracts.js";
-import { providerId, providerJson, providerObject } from "./provider-model.js";
+import { providerId, providerInteger, providerJson, providerObject } from "./provider-model.js";
 import type { ResearchAgentStore } from "./store.js";
 import { ResearchToolError, type RegisteredResearchTool } from "./tool-registry.js";
 
@@ -99,6 +99,9 @@ function summarizeBlockForAgent(block: ManuscriptBlockNode, fnCounter: AgentNote
   }
 }
 
+type CitationAuditInput = { manuscriptId: string; firstFootnote?: number };
+const MAX_FOOTNOTE_INDEX = 1_000_000;
+
 function makeDefinition(
   name: string,
   description: string,
@@ -156,6 +159,12 @@ function matchesBeforeAdditions(db: import("../persistence/sqlite/database.js").
     totalSources:project.totalSources-(live.sources.length-sources.length),
     totalEvidence:project.totalEvidence-(live.evidence.length-evidence.length)}};
   return providerJson(comparable,262_144)===providerJson(previous,262_144);
+}
+
+/** The counters of a draft move on with every edit, also with this run's own. They say nothing about the sources. */
+function withoutDraftCounters(value: Json): Json {
+  const {manuscripts, ...workspace} = value as {manuscripts?: {manuscriptId: string; title: string}[]};
+  return {...workspace, manuscripts: manuscripts?.map(({manuscriptId, title}) => ({manuscriptId, title})) ?? []};
 }
 
 export function createResearchManuscriptTools(
@@ -231,7 +240,9 @@ export function createResearchManuscriptTools(
     },
   };
 
-  const projectWorkspace = (includeEvidence: boolean): RegisteredResearchTool => ({
+  // An overview names the records of a project that is not open. Card texts and the notes on originals stay with the open project.
+  // Without an answer from the Library a holding is "not_checked", which is not the same as unavailable.
+  const projectWorkspace = (includeEvidence: boolean, checked = true): RegisteredResearchTool => ({
     definition: makeDefinition(
       READ_RESEARCH_PROJECT_WORKSPACE_TOOL,
       "Read one of your private Research Projects: its linked Library holdings (with fileId/libraryId/sourceStatus), fileless bibliography entries with their saved DOI and ISBN, structured Evidence Cards (quotes, translations, page numbers), and Manuscript list.",
@@ -316,18 +327,23 @@ export function createResearchManuscriptTools(
             sources: sources.map((s) => ({
               projectSourceId: s.id,
               kind: s.kind,
-              displayTitle: s.displayTitle,
-              authors: [...s.authors],
-              year: s.year,
+              ...((checked || s.sourceStatus !== "unavailable") && {
+                displayTitle: s.displayTitle,
+                authors: [...s.authors],
+                year: s.year,
+              }),
               ...(s.bibliography?.doi && { doi: s.bibliography.doi }),
               ...(s.bibliography?.isbn && { isbn: s.bibliography.isbn }),
-              sourceStatus: s.sourceStatus,
+              sourceStatus: !checked && s.sourceStatus === "unavailable" ? "not_checked" : s.sourceStatus,
               libraryId: s.libraryId,
               fileId: s.fileId,
               sourceId: s.sourceId,
-              note: s.note,
+              note: includeEvidence || s.kind !== "library_holding" ? s.note : "",
             })),
             evidence: evidenceOut,
+            ...(!includeEvidence && project.evidenceCount > 0 && {
+              evidenceOmitted: "This project is not open, so its evidence cards were left out. The researcher can open it.",
+            }),
             manuscripts: msList.map((m) => ({
               manuscriptId: m.id,
               title: m.title,
@@ -362,6 +378,7 @@ export function createResearchManuscriptTools(
   });
   const readProjectWorkspaceTool = projectWorkspace(true);
   const projectOverview = projectWorkspace(false);
+  const uncheckedOverview = projectWorkspace(false, false);
 
   const readManuscriptContentTool: RegisteredResearchTool = {
     definition: makeDefinition(
@@ -417,13 +434,14 @@ export function createResearchManuscriptTools(
           throw new ResearchToolError("tool_not_allowed");
         }
         const bibliography = manuscripts.getBibliography?.bind(manuscripts, actor, manuscriptId);
-        const value = readDraftWindow(ms, input as { manuscriptId: string }, summarizeBlockForAgent, bibliography);
+        // A device asks the Library only for the citation audit. Here a holding is "not_checked", which is not the same as unavailable.
+        const value = readDraftWindow(ms, input as { manuscriptId: string }, summarizeBlockForAgent, bibliography, !device);
         return { ok: true, value, receiptIds: [], operationReceiptId: null };
       } catch (error) {
         mapManuscriptError(error);
       }
     },
-    revalidate(context: CoreExecutionContext, input: Json, result: ToolResult<Json>) {
+    revalidate(context: CoreExecutionContext, input: Json, result: ToolResult<Json>, phase?: "fresh" | "replay" | "review") {
       const { scopedProjectId } = assertManuscriptScopeAllowed(store, context);
       const actor = resolveLiveActor(persistence, context);
       const manuscriptId = (input as { manuscriptId: string }).manuscriptId;
@@ -432,7 +450,7 @@ export function createResearchManuscriptTools(
         if (scopedProjectId !== null && ms.projectId !== scopedProjectId) {
           throw new ResearchToolError("tool_not_allowed");
         }
-        if (result.ok) {
+        if (result.ok && phase !== "review") {
           const saved = (result.value as { manuscript: { manuscriptId: string; revision: number } }).manuscript;
           if (saved.manuscriptId !== ms.id || saved.revision !== ms.revision) throw new ResearchToolError("source_changed");
         }
@@ -442,7 +460,7 @@ export function createResearchManuscriptTools(
     },
   };
 
-  const computeCitationAudit = (context: CoreExecutionContext, manuscriptId: string): Json => {
+  const computeCitationAudit = (context: CoreExecutionContext, { manuscriptId, firstFootnote = 1 }: CitationAuditInput): Json => {
     const { scopedProjectId } = assertManuscriptScopeAllowed(store, context);
     const actor = resolveLiveActor(persistence, context);
     try {
@@ -458,7 +476,7 @@ export function createResearchManuscriptTools(
       type Position={row:number;column:number;status:string;manual:boolean};
       const researchPositions = new Map<string,Position>();
       const references = new Map<string,(Position & {blockIndex:number})[]>();
-      const MAX_REPORT_ITEMS = 200;
+      const MAX_REPORT_ITEMS = 200, MAX_REPORT_BYTES = 180_000;
       let referenceCount=0;
       const foundFootnotes: Array<{
         index: number;
@@ -496,6 +514,9 @@ export function createResearchManuscriptTools(
       let subsequentCitations = 0;
       const citations: Json[] = [];
       const issues: Json[] = [];
+      let issueCount = 0;
+      let reportBytes = 0;
+      let nextFootnote: number | null = null;
 
       for (const entry of foundFootnotes) {
         const fn = entry.footnote;
@@ -601,40 +622,40 @@ export function createResearchManuscriptTools(
           }
         }
 
-        if (fnIssues.length === 0) {
-          cleanCount++;
-        } else {
-          for (const item of fnIssues) {
-            if (issues.length < MAX_REPORT_ITEMS) {
-              issues.push({
-                footnoteIndex: entry.index,
-                footnoteId: fn.id,
-                blockIndex: entry.blockIndex,
-                ...(position && {cell:position}),
-                code: item.code,
-                detail: item.detail,
-              });
-            }
-          }
+        if (fnIssues.length === 0) cleanCount++;
+        issueCount += fnIssues.length;
+        // The summary covers every footnote. The lists hold whole footnotes from firstFootnote until the report is full.
+        if (entry.index < firstFootnote || nextFootnote !== null) continue;
+        if (citations.length === MAX_REPORT_ITEMS || reportBytes > MAX_REPORT_BYTES) {
+          nextFootnote = entry.index;
+          continue;
         }
-
-        if (citations.length < MAX_REPORT_ITEMS) {
-          citations.push({
-            index: entry.index,
-            footnoteId: fn.id,
-            blockIndex: entry.blockIndex,
-            ...(position && {cell:position}),
-            ...(references.has(fn.id) && {referencingCells:references.get(fn.id)!}),
-            citationOrder,
-            firstOccurrenceIndex,
-            physicalPage: link?.physicalPage ?? null,
-            locator: link?.locator ?? null,
-            projectSourceId: link?.projectSourceId ?? null,
-            evidenceCardId: link?.evidenceCardId ?? null,
-            textPreview: fn.text.slice(0, 240),
-            issueCodes: fnIssues.map((i) => i.code),
-          });
-        }
+        const found: Json[] = fnIssues.map((item) => ({
+          footnoteIndex: entry.index,
+          footnoteId: fn.id,
+          blockIndex: entry.blockIndex,
+          ...(position && {cell:position}),
+          code: item.code,
+          detail: item.detail,
+        }));
+        const citation: Json = {
+          index: entry.index,
+          footnoteId: fn.id,
+          blockIndex: entry.blockIndex,
+          ...(position && {cell:position}),
+          ...(references.has(fn.id) && {referencingCells:references.get(fn.id)!}),
+          citationOrder,
+          firstOccurrenceIndex,
+          physicalPage: link?.physicalPage ?? null,
+          locator: link?.locator ?? null,
+          projectSourceId: link?.projectSourceId ?? null,
+          evidenceCardId: link?.evidenceCardId ?? null,
+          textPreview: fn.text.slice(0, 240),
+          issueCodes: fnIssues.map((i) => i.code),
+        };
+        issues.push(...found);
+        citations.push(citation);
+        reportBytes += Buffer.byteLength(JSON.stringify([citation, ...found]));
       }
 
       return {
@@ -649,13 +670,14 @@ export function createResearchManuscriptTools(
           linkedCount,
           unlinkedCount,
           cleanCount,
-          issueCount: issues.length,
+          issueCount,
           firstCitations,
           subsequentCitations,
         },
         citations,
         issues,
-        truncated: foundFootnotes.length > MAX_REPORT_ITEMS || referenceCount>MAX_REPORT_ITEMS,
+        nextFootnote,
+        truncated: nextFootnote !== null || referenceCount>MAX_REPORT_ITEMS,
       } as unknown as Json;
     } catch (error) {
       mapManuscriptError(error);
@@ -667,13 +689,14 @@ export function createResearchManuscriptTools(
       AUDIT_MANUSCRIPT_CITATIONS_TOOL,
       "Deterministically audit all footnotes and citation links across a private manuscript: verifies project source and evidence card integrity, "
         + "detects replaced or revoked Library PDFs (source_version_drifted / source_unavailable), missing page locators, unlinked footnotes, "
-        + "first vs subsequent citation sequence (初引/复引), and consecutive duplicate citations.",
+        + "first vs subsequent citation sequence (初引/复引), and consecutive duplicate citations. The summary counts all footnotes; one report lists up to 200. Pass nextFootnote as firstFootnote for the following ones.",
       {
         type: "object",
         additionalProperties: false,
         required: ["manuscriptId"],
         properties: {
           manuscriptId: { type: "string", minLength: 1, maxLength: 128 },
+          firstFootnote: { type: "integer", minimum: 1, maximum: MAX_FOOTNOTE_INDEX },
         },
       },
       {
@@ -690,28 +713,28 @@ export function createResearchManuscriptTools(
           summary: { type: "object" },
           citations: { type: "array" },
           issues: { type: "array" },
+          nextFootnote: { type: ["integer", "null"] },
           truncated: { type: "boolean" },
         },
       },
     ),
     parse(input: Json) {
-      providerObject(input, ["manuscriptId"]);
+      providerObject(input, ["manuscriptId"], ["firstFootnote"]);
       providerId(input.manuscriptId);
+      if (input.firstFootnote !== undefined) providerInteger(input.firstFootnote, 1, MAX_FOOTNOTE_INDEX);
       return input;
     },
     execute(context: CoreExecutionContext, input: Json) {
-      const manuscriptId = (input as { manuscriptId: string }).manuscriptId;
       return {
         ok: true,
-        value: computeCitationAudit(context, manuscriptId),
+        value: computeCitationAudit(context, input as unknown as CitationAuditInput),
         receiptIds: [],
         operationReceiptId: null,
       };
     },
     revalidate(context: CoreExecutionContext, input: Json, result: ToolResult<Json>) {
       if (!result.ok) return;
-      const manuscriptId = (input as { manuscriptId: string }).manuscriptId;
-      const current = computeCitationAudit(context, manuscriptId);
+      const current = computeCitationAudit(context, input as unknown as CitationAuditInput);
       if (providerJson(current, 262_144) !== providerJson(result.value, 262_144)) {
         throw new ResearchToolError("source_changed");
       }
@@ -721,9 +744,9 @@ export function createResearchManuscriptTools(
   function withProjectAccess(tool: RegisteredResearchTool, audit: boolean): RegisteredResearchTool {
     if (!device) return tool;
     const access = device;
-    const execute = async (context: CoreExecutionContext,input: Json): Promise<ToolResult<Json>> => {
+    const target = (context: CoreExecutionContext,input: Json) => {
       const manuscriptId = audit ? (input as {manuscriptId:string}).manuscriptId : null;
-      const check = () => store.inRunTransaction(context,run=>{
+      return store.inRunTransaction(context,run=>{
         const model = access.selectedModel(run);
         const {scope,workspace,registryVersion} = run.envelope;
         if (!model || !writingScope(scope,workspace,registryVersion)) throw new ResearchToolError("tool_not_allowed");
@@ -732,30 +755,37 @@ export function createResearchManuscriptTools(
           const projectId = manuscriptId ? manuscripts!.getManuscript(actor,manuscriptId).projectId : (input as {projectId:string}).projectId;
           if (scope.kind==="project" && scope.projectId !== projectId) throw new ResearchToolError("tool_not_allowed");
           projects!.getProject(actor,projectId);
-          return {projectId,model,selected:model==="device" || workspace.navigation.researchProjectId===projectId};
+          // Every model may read a whole draft. The audit adds the state of its references, never the text of an evidence card.
+          return {projectId,manuscriptId,model,selected:audit || model==="device" || workspace.navigation.researchProjectId===projectId};
         } catch (error) { mapManuscriptError(error); }
       });
-      const target = check();
-      if (!target.selected) {
-        if (audit) throw new ResearchToolError("tool_not_allowed");
-        // A discovered project can identify linked records, but cannot authorize any evidence text.
-        return projectOverview.execute(context,input);
-      }
-      return access.read(context.authenticatedAccountId,target.projectId,manuscriptId,()=>{
-        const live = check();
-        if (!live.selected || target.projectId !== live.projectId || target.model !== live.model)
+    };
+    const execute = async (context: CoreExecutionContext,input: Json): Promise<ToolResult<Json>> => {
+      const {projectId,manuscriptId,model,selected} = target(context,input);
+      const read = (reader: RegisteredResearchTool) => access.read(context.authenticatedAccountId,projectId,manuscriptId,()=>{
+        const live = target(context,input);
+        if (live.selected !== selected || live.projectId !== projectId || live.model !== model)
           throw new ResearchToolError("tool_not_allowed");
-        return tool.execute(context,input);
+        return reader.execute(context,input);
+      });
+      if (selected) return read(tool);
+      // A discovered project can identify linked records, but cannot authorize any evidence text.
+      return read(projectOverview).catch(() => {
+        target(context,input);
+        return uncheckedOverview.execute(context,input);
       });
     };
     return {...tool,execute,async revalidate(context,input,previous,phase) {
       if (!previous.ok || phase==="fresh") return;
+      // An overview holds names only, and an audit only the researcher's own footnotes.
+      if (!target(context,input).selected || (audit && phase==="review")) return;
       const current = await execute(context,input);
       if (!current.ok) throw new ResearchToolError("source_changed");
-      if (providerJson(current.value,262_144) === providerJson(previous.value,262_144)) return;
+      const [before,now] = audit ? [previous.value,current.value] : [withoutDraftCounters(previous.value),withoutDraftCounters(current.value)];
+      if (providerJson(now,262_144) === providerJson(before,262_144)) return;
       const db = access.database;
       if (!audit && db && store.inRunTransaction(context,run=>matchesBeforeAdditions(db,context,
-          run.completedOperationReceiptIds,previous.value,current.value))) return;
+          run.completedOperationReceiptIds,before,now))) return;
       throw new ResearchToolError("source_changed");
     }};
   }

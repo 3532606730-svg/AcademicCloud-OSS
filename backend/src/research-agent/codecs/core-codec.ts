@@ -13,7 +13,7 @@ import { AI_AGENT_LIMITS } from '../../ai-gateway/agent-wire.js';
 import { researchInvalidArguments, type Json, type ProviderEvent, type ProviderStep } from '../contracts.js';
 import { CHAT_REASONING_SIGNATURE, MAX_THINKING_SIGNATURE, parseProviderStep, providerDigest, providerId, providerInteger, providerJson, providerObject, PROVIDER_STEP_LIMITS,
   invalidResponse, ResearchProviderError, type ResearchProviderCodec } from '../provider-model.js';
-import { matchUsage, nativeObject, tokenCount } from './native-response.js';
+import { nativeObject, tokenCount } from './native-response.js';
 
 import { RESEARCH_SDK_CODEC_VERSION } from '../provider-model.js';
 export { RESEARCH_SDK_CODEC_VERSION };
@@ -44,31 +44,44 @@ export interface ResearchInputTokenPolicy {
 interface Pending {
   body:string;stream:boolean;response:ReturnType<typeof deferred<Response>>;abort:AbortController;
   job:Promise<LanguageModelV4GenerateResult | Awaited<ReturnType<LanguageModelV4['doStream']>>>;
-  digest:string;decoded:boolean;
+  digest:string;decoded:boolean;bound:number;replyModel?:string;
   cancelResponse?:()=>void;
 }
 
-function chatUsage(value: unknown) {
+type Usage = { input: number; output: number };
+/** Null when the service did not report it. Some services count reasoning only in the total, so the larger number is charged. */
+function chatUsage(value: unknown): Usage | null {
+  if (value == null) return null;
   const usage = nativeObject(value);
-  const input = tokenCount(usage.prompt_tokens);
-  const output = tokenCount(usage.completion_tokens);
-  if (usage.total_tokens != null && tokenCount(usage.total_tokens) !== input + output) invalidResponse('usage_invalid');
-  return { input, output };
+  if (usage.prompt_tokens == null || usage.completion_tokens == null) return null;
+  const input = tokenCount(usage.prompt_tokens), output = tokenCount(usage.completion_tokens);
+  return { input, output: Math.max(output, usage.total_tokens == null ? 0 : tokenCount(usage.total_tokens) - input) };
 }
-
-function anthropicUsage(usage: Record<string, unknown>) {
-  if (usage.iterations != null && (!Array.isArray(usage.iterations) || usage.iterations.length)) fail('capability_unavailable');
+function anthropicUsage(usage: Record<string, unknown>): Usage | null {
+  if (usage.input_tokens == null || usage.output_tokens == null) return null;
   const input = tokenCount(usage.input_tokens) + tokenCount(usage.cache_creation_input_tokens ?? 0) + tokenCount(usage.cache_read_input_tokens ?? 0);
   return { input, output: tokenCount(usage.output_tokens) };
 }
+/** Without a usage report the step is charged the most it can have used: the bound of the request, and one token per byte of the reply. */
+function settledUsage(usage: Usage | null, bound: number, replyBytes: number) {
+  return { inputTokens: usage?.input ?? bound, outputTokens: usage?.output ?? Math.max(1, replyBytes) };
+}
+/** Read from the service's own word. A whole reply needs none. A dropped or failed one is never taken for a finished answer. */
+function chatFinish(value: unknown): 'stop' | 'tool_calls' | 'length' {
+  const word = typeof value === 'string' ? value.toLowerCase() : '';
+  if (word === 'tool_calls' || word === 'function_call') return 'tool_calls';
+  if (word === 'length' || word === 'max_tokens' || word === 'model_context_window_exceeded') return 'length';
+  if (/error|abort|cancel|filter|sensitive|safety|refus|block/u.test(word)) invalidResponse('finish');
+  return 'stop';
+}
 
-/** A provider-signed thinking block: the SDK keeps the signature in Anthropic provider metadata. Without it the block cannot be replayed,
- * so the step fails closed rather than storing reasoning that a later step could not send back (AR2 thinking, ADR-056/067). */
-function thinkingSignature(metadata: unknown): string {
+type Thinking = Extract<ProviderEvent, { kind: 'reasoning' }>;
+/** A provider-signed thinking block: the SDK keeps the signature in Anthropic provider metadata. Other services may send thinking without
+ * one. That cannot be sent back as a thinking block, so it is left out and the reply is used (AR2 thinking, ADR-056/067). */
+function thinkingSignature(metadata: unknown): string | null {
   const anthropic = metadata && typeof metadata === 'object' ? (metadata as Record<string, unknown>).anthropic : undefined;
   const signature = anthropic && typeof anthropic === 'object' ? (anthropic as Record<string, unknown>).signature : undefined;
-  if (typeof signature !== 'string' || !signature.trim() || signature.length > MAX_THINKING_SIGNATURE) fail('invalid_provider_output');
-  return signature;
+  return typeof signature === 'string' && signature.trim() && signature.length <= MAX_THINKING_SIGNATURE ? signature : null;
 }
 /** reasoning_content of a chat-format reply ('message') or stream chunk ('delta'): DeepSeek, Kimi, GLM and Qwen return it beside content. */
 function chatReasoning(choices: unknown, key: 'message' | 'delta'): string {
@@ -78,9 +91,7 @@ function chatReasoning(choices: unknown, key: 'message' | 'delta'): string {
   const part = (choice as Record<string, unknown>)[key];
   if (!part || typeof part !== 'object') return '';
   const text = (part as Record<string, unknown>).reasoning_content;
-  if (text === undefined || text === null) return '';
-  if (typeof text !== 'string') fail('invalid_provider_output');
-  return text;
+  return typeof text === 'string' ? text : '';
 }
 
 /**
@@ -103,9 +114,10 @@ function withChatReasoning(body: string, step: ProviderStep): string {
   return JSON.stringify(parsed);
 }
 
-function streamMetadata(dialect: AiDialect, modelId: string) {  let modelSeen = false;
+function streamMetadata(dialect: AiDialect, bound: number) {
+  let replyModel: string | undefined;
   let stopReason: string | undefined;
-  let chatTerminal: ReturnType<typeof chatUsage> | undefined;
+  let chatTerminal: Usage | undefined;
   let anthropicStart: Record<string, unknown> | undefined;
   let anthropicDelta: Record<string, unknown> | undefined;
   let anthropicStopped = false;
@@ -113,15 +125,15 @@ function streamMetadata(dialect: AiDialect, modelId: string) {  let modelSeen = 
   function observe(value: unknown) {
     const frame = nativeObject(value);
     if (dialect === 'openai') {
-      if (Object.hasOwn(frame, 'model')) {
-        if (frame.model !== modelId) invalidResponse('model_identity');
-        modelSeen = true;
-      }
+      if (typeof frame.model === 'string' && frame.model) replyModel ??= frame.model;
       if (!Array.isArray(frame.choices) || frame.choices.length > 1) fail('invalid_provider_output');
       const choice = frame.choices.length ? nativeObject(frame.choices[0]) : undefined;
-      if (choice && stopReason) invalidResponse('stream_order');
-      if (typeof choice?.finish_reason === 'string') stopReason = choice.finish_reason;
-      if (frame.usage != null && stopReason) { if (chatTerminal) invalidResponse('stream_order'); chatTerminal = chatUsage(frame.usage); }
+      // A gateway may repeat an empty choice beside the final usage. New content after the end is a broken stream.
+      const delta = choice?.delta && typeof choice.delta === 'object' ? choice.delta as Record<string, unknown> : undefined;
+      if (stopReason && (delta?.content || delta?.tool_calls)) invalidResponse('stream_order');
+      if (typeof choice?.finish_reason === 'string' && choice.finish_reason) stopReason = choice.finish_reason;
+      // Moonshot reports the usage inside the last choice.
+      if (stopReason) chatTerminal = chatUsage(frame.usage ?? choice?.usage) ?? chatTerminal;
       return;
     }
 
@@ -130,17 +142,14 @@ function streamMetadata(dialect: AiDialect, modelId: string) {  let modelSeen = 
     if (frame.type === 'message_start') {
       const message = nativeObject(frame.message);
       if (anthropicStart) invalidResponse('stream_order');
-      if (message.model !== modelId) invalidResponse('model_identity');
-      anthropicStart = nativeObject(message.usage);
-      tokenCount(anthropicStart.input_tokens);
-      modelSeen = true;
+      if (typeof message.model === 'string' && message.model) replyModel = message.model;
+      anthropicStart = nativeObject(message.usage ?? {});
     } else if (frame.type === 'message_delta') {
       if (!anthropicStart) fail('invalid_provider_output');
       const delta = nativeObject(frame.delta);
       if (typeof delta.stop_reason === 'string') {
         stopReason = delta.stop_reason;
-        anthropicDelta = nativeObject(frame.usage);
-        tokenCount(anthropicDelta.output_tokens);
+        anthropicDelta = nativeObject(frame.usage ?? {});
       }
     } else if (frame.type === 'message_stop') {
       if (!stopReason) fail('invalid_provider_output');
@@ -148,19 +157,22 @@ function streamMetadata(dialect: AiDialect, modelId: string) {  let modelSeen = 
     }
   }
 
-  function finish(part: Extract<LanguageModelV4StreamPart, { type: 'finish' }>) {
-    if (!modelSeen) invalidResponse('model_identity');
-    if (!stopReason || part.finishReason.raw !== stopReason) invalidResponse('finish');
-    if (dialect === 'openai') {
-      if (!chatTerminal) invalidResponse('usage_missing');
-      return matchUsage(part.usage, chatTerminal.input, chatTerminal.output);
-    }
+  function finish(part: Extract<LanguageModelV4StreamPart, { type: 'finish' }>, replyBytes: number) {
+    // Without the service's own end of the reply the connection was cut.
+    if (!stopReason) invalidResponse('finish');
+    if (dialect === 'openai') return { reason: chatFinish(stopReason), ...settledUsage(chatTerminal ?? null, bound, replyBytes) };
     if (!anthropicStart || !anthropicDelta || !anthropicStopped) fail('invalid_provider_output');
-    const { input, output } = anthropicUsage({ ...anthropicStart, ...anthropicDelta });
-    return matchUsage(part.usage, input, output);
+    return { reason: anthropicFinish(part.finishReason.unified), ...settledUsage(anthropicUsage({ ...anthropicStart, ...anthropicDelta }), bound, replyBytes) };
   }
 
-  return { observe, finish };
+  return { observe, finish, replyModel: () => replyModel };
+}
+
+function anthropicFinish(value: string): 'stop' | 'tool_calls' | 'length' {
+  if (value === 'stop') return 'stop';
+  if (value === 'tool-calls') return 'tool_calls';
+  if (value === 'length') return 'length';
+  return invalidResponse('finish');
 }
 
 // Local grammar compilers may expand maxLength into one rule per character. The registry
@@ -189,7 +201,7 @@ export function createResearchSdkCodec(options:{dialect:AiDialect;modelId:string
   providerId(options.policy.revision);providerInteger(options.maxPending??8,1,32);
   if(options.policy.modelId!==options.modelId||options.policy.dialect!==options.dialect)fail('capability_unavailable');
   const dialect=options.dialect,modelId=options.modelId,stream=options.stream,policy=options.policy;
-  const states=new Map<string,Pending>(),maximumPending=options.maxPending??8;
+  const states=new Map<string,Pending>(),replies=new Map<string,string>(),maximumPending=options.maxPending??8;
   let preparing=0;
   function model(fetch:typeof globalThis.fetch):LanguageModelV4{
     return dialect==='openai'?createOpenAI({apiKey:PLACEHOLDER,baseURL:BASE+'/v1',fetch}).chat(modelId)
@@ -200,11 +212,7 @@ export function createResearchSdkCodec(options:{dialect:AiDialect;modelId:string
     if(body.model!==modelId)fail('invalid_input');
     if(body.stream===undefined)body.stream=false;
     if(body.stream!==stream)fail('invalid_input');
-    if(dialect==='openai'){
-      for(const [key,expected] of [['store',false],['n',1],['parallel_tool_calls',false]] as const){
-        if(body[key]!==undefined&&body[key]!==expected)fail('capability_unavailable');body[key]=expected;
-      }
-    }else if(Array.isArray(body.system)){
+    if(dialect==='anthropic'&&Array.isArray(body.system)){
       if(body.system.length!==1)fail('capability_unavailable');
       providerObject(body.system[0],['type','text']);if(body.system[0].type!=='text'||typeof body.system[0].text!=='string')fail('capability_unavailable');
       body.system=body.system[0].text;
@@ -250,12 +258,10 @@ export function createResearchSdkCodec(options:{dialect:AiDialect;modelId:string
       maxOutputTokens:step.maxOutputTokens,abortSignal:signal,includeRawChunks:true,
       ...(dialect==='anthropic'?{providerOptions:{anthropic:{toolStreaming:false}}}:{})};
   }
-  function reason(value:string):'stop'|'tool_calls'|'length'{
-    if(value==='stop')return 'stop';if(value==='tool-calls')return 'tool_calls';if(value==='length')return 'length';invalidResponse('finish');
-  }
   function tool(part:{toolCallId:string;toolName:string;input:string;providerExecuted?:boolean}):ProviderEvent{
     if(part.providerExecuted)fail('capability_unavailable');
-    try { providerId(part.toolCallId); providerId(part.toolName); } catch { invalidResponse('tool_shape'); }
+    // The provider service renames a call whose id is missing, repeated or in another form.
+    try { providerId(part.toolName); } catch { invalidResponse('tool_shape'); }
     // Arguments that are not a bounded JSON object become the invalid-arguments marker: the registry refuses that one call and the
     // model can correct it, instead of the whole reply being rejected.
     let input:Json;try{input=JSON.parse(providerJson(JSON.parse(part.input))) as Json;}catch{input=researchInvalidArguments();}
@@ -283,7 +289,7 @@ export function createResearchSdkCodec(options:{dialect:AiDialect;modelId:string
       try{
         const body=dialect==='openai'?withChatReasoning(await captured.promise,step):await captured.promise,bound=policy.upperBound(step,body);providerInteger(bound,1,1000000);
         requestId=randomUUID();const digest=providerDigest({body,stream,policy:policy.revision,bound});
-        states.set(requestId,{body,stream,response,abort,job,digest,decoded:false});
+        states.set(requestId,{body,stream,response,abort,job,digest,decoded:false,bound});
         return {nativeBody:body,stream,inputTokenUpperBound:bound,tokenBoundRevision:policy.revision,codecRequestId:requestId};
       }catch(error){abort.abort();response.reject(error);if(requestId)states.delete(requestId);throw error;}
       }finally{preparing--;}
@@ -304,7 +310,7 @@ export function createResearchSdkCodec(options:{dialect:AiDialect;modelId:string
         onEvent({data}){
           if (!observe || signal.aborted || state.abort.signal.aborted) return;
           const frame=nativeObject(JSON.parse(data));
-          if(frame.model!==modelId || frame.error || !Array.isArray(frame.choices) || frame.choices.length!==1) {
+          if(frame.error || !Array.isArray(frame.choices) || frame.choices.length!==1) {
             observe=null;
             return;
           }
@@ -347,29 +353,34 @@ export function createResearchSdkCodec(options:{dialect:AiDialect;modelId:string
         if(!state.stream){
           const value=result as LanguageModelV4GenerateResult;
           const raw=nativeObject(value.response?.body);
-          if(raw.model!==modelId)invalidResponse('model_identity');
-          const native=dialect==='openai'?chatUsage(raw.usage):anthropicUsage(nativeObject(raw.usage));
-          let reasoning:Extract<ProviderEvent,{kind:'reasoning'}>|null=null;
+          if(typeof raw.model==='string'&&raw.model)state.replyModel=raw.model;
+          const native=dialect==='openai'?chatUsage(raw.usage):anthropicUsage(nativeObject(raw.usage??{}));
           if(dialect==='openai'){
             const chat=chatReasoning(raw.choices,'message');
-            if(chat)reasoning={kind:'reasoning',text:chat,signature:CHAT_REASONING_SIGNATURE};
+            if(chat)events.push({kind:'reasoning',text:chat,signature:CHAT_REASONING_SIGNATURE});
           }
           for(const part of value.content){
             if(part.type==='text')events.push({kind:'text_delta',text:part.text});
             else if(part.type==='tool-call')events.push(tool(part));
-            // One signed thinking block per reply: a second block cannot be merged without inventing a signature, so it fails closed.
+            // Every signed block goes back as it came, each with its own signature.
             else if(part.type==='reasoning'){
-              if(dialect!=='anthropic'||reasoning)fail('capability_unavailable');
-              reasoning={kind:'reasoning',text:part.text,signature:thinkingSignature(part.providerMetadata)};
+              if(dialect!=='anthropic')fail('capability_unavailable');
+              const signature=thinkingSignature(part.providerMetadata);
+              if(signature)events.push({kind:'reasoning',text:part.text,signature});
             }
-            else fail('capability_unavailable');
+            else if(part.type!=='source')fail('capability_unavailable');
           }
-          if(reasoning)events.unshift(reasoning);
-          events.push({kind:'finish',reason:reason(value.finishReason.unified),...matchUsage(value.usage,native.input,native.output),continuationId:null});
+          const choice=Array.isArray(raw.choices)?raw.choices[0] as Record<string,unknown>|undefined:undefined;
+          events.push({kind:'finish',reason:dialect==='openai'?chatFinish(choice?.finish_reason):anthropicFinish(value.finishReason.unified),
+            ...settledUsage(native,state.bound,Buffer.byteLength(JSON.stringify(events))),continuationId:null});
         }else{
           const value=result as Awaited<ReturnType<LanguageModelV4['doStream']>>;
-          const metadata=streamMetadata(dialect,modelId);
-          let reasoningText='',reasoningSignature:string|null=null,reasoningOpen=false,chatReasoningText='';
+          const metadata=streamMetadata(dialect,state.bound);
+          let block:{text:string;signature:string|null}|null=null,reasoningChars=0,chatReasoningText='',replyBytes=0;
+          const closeBlock=():Thinking[]=>{
+            const closed=block;block=null;
+            return closed?.signature?[{kind:'reasoning',text:closed.text,signature:closed.signature}]:[];
+          };
           // Signal arrival only. Never send unverified reasoning text or signatures to the draft.
           const observeReasoning=(delta:string)=>{
             if(onReasoningStarted && delta.trim()){onReasoningStarted();onReasoningStarted=undefined;}
@@ -388,32 +399,41 @@ export function createResearchSdkCodec(options:{dialect:AiDialect;modelId:string
               }
             }
             // ADR-072: streamed text goes on as it arrives, so the run's draft grows while the model writes; the provider service still
-            // holds every result back until the step settles. Tool calls and the finish stay buffered for the end-of-stream checks below.
-            else if(part.type==='text-delta'){if(signal.aborted||state.abort.signal.aborted)fail('cancelled');yield {kind:'text_delta',text:part.delta};}
-            else if(part.type==='tool-call')events.push(tool(part));
+            // holds every result back until the step settles. Signed thinking and its calls keep their place between the text.
+            else if(part.type==='text-delta'){
+              if(signal.aborted||state.abort.signal.aborted)fail('cancelled');
+              replyBytes+=Buffer.byteLength(part.delta);yield {kind:'text_delta',text:part.delta};
+            }
+            else if(part.type==='tool-call'){
+              const call=tool(part);replyBytes+=Buffer.byteLength(JSON.stringify(call));
+              if(dialect==='anthropic')yield call;else events.push(call);
+            }
             else if(part.type==='reasoning-start'){
               // Signed thinking is never an answer draft: it is buffered and replayed, not yielded as text.
-              if(dialect!=='anthropic'||reasoningOpen)fail('capability_unavailable');reasoningOpen=true;
+              if(dialect!=='anthropic')fail('capability_unavailable');
+              yield* closeBlock();block={text:'',signature:null};
             }
             else if(part.type==='reasoning-delta'){
               if(dialect!=='anthropic')fail('capability_unavailable');
-              if(part.providerMetadata!==undefined)reasoningSignature=thinkingSignature(part.providerMetadata);
-              reasoningText+=part.delta;
-              if(reasoningText.length>PROVIDER_STEP_LIMITS.reasoningChars)fail('invalid_provider_output');
+              block??={text:'',signature:null};
+              block.signature=thinkingSignature(part.providerMetadata)??block.signature;
+              block.text+=part.delta;reasoningChars+=part.delta.length;replyBytes+=Buffer.byteLength(part.delta);
+              if(reasoningChars>PROVIDER_STEP_LIMITS.reasoningChars)fail('invalid_provider_output');
               observeReasoning(part.delta);
             }
-            else if(part.type==='reasoning-end'){if(dialect!=='anthropic'||!reasoningOpen)fail('capability_unavailable');reasoningOpen=false;}
+            else if(part.type==='reasoning-end'){if(dialect!=='anthropic')fail('capability_unavailable');yield* closeBlock();}
             else if(part.type==='finish'){
               terminal=true;
               // The signature may arrive on the last delta, after which the block is complete.
               // Claude 5 returns signed thinking with no text by default; the signed block must still go back unchanged on the next step.
-              if(reasoningSignature)events.unshift({kind:'reasoning',text:reasoningText,signature:reasoningSignature});
-              else if(chatReasoningText)events.unshift({kind:'reasoning',text:chatReasoningText,signature:CHAT_REASONING_SIGNATURE});
-              events.push({kind:'finish',reason:reason(part.finishReason.unified),...metadata.finish(part),continuationId:null});
+              yield* closeBlock();
+              if(chatReasoningText)events.unshift({kind:'reasoning',text:chatReasoningText,signature:CHAT_REASONING_SIGNATURE});
+              events.push({kind:'finish',...metadata.finish(part,replyBytes+Buffer.byteLength(chatReasoningText)),continuationId:null});
+              const replyModel=metadata.replyModel();if(replyModel)state.replyModel=replyModel;
             }
             else if(part.type==='error')invalidResponse('sdk_event');
             else if(part.type==='custom'&&dialect==='anthropic'&&part.kind==='anthropic.message_start'){/* parsed native message identity, no tool/effect */}
-            else if(!['stream-start','response-metadata','text-start','text-end','tool-input-start','tool-input-delta','tool-input-end','raw'].includes(part.type))fail('capability_unavailable');
+            else if(!['stream-start','response-metadata','text-start','text-end','tool-input-start','tool-input-delta','tool-input-end','raw','source'].includes(part.type))fail('capability_unavailable');
           }
           if(!terminal)invalidResponse('finish');
         }
@@ -421,6 +441,7 @@ export function createResearchSdkCodec(options:{dialect:AiDialect;modelId:string
           if(signal.aborted||state.abort.signal.aborted)fail('cancelled');
           yield event;
         }
+        if(state.replyModel)replies.set(prepared.codecRequestId,state.replyModel);
       }catch(error){
         if(signal.aborted||state.abort.signal.aborted)fail('cancelled');
         const dropped=transportFailure(error);
@@ -433,8 +454,11 @@ export function createResearchSdkCodec(options:{dialect:AiDialect;modelId:string
         state.abort.abort();states.delete(prepared.codecRequestId);
       }
     },
+    replyModel(prepared){
+      return (prepared.codecRequestId && replies.get(prepared.codecRequestId)) || null;
+    },
     release(prepared){
-      if(!prepared?.codecRequestId)return;const state=states.get(prepared.codecRequestId);if(!state)return;
+      if(!prepared?.codecRequestId)return;replies.delete(prepared.codecRequestId);const state=states.get(prepared.codecRequestId);if(!state)return;
       state.abort.abort();state.cancelResponse?.();state.response.reject(new ResearchProviderError('cancelled'));states.delete(prepared.codecRequestId);
     },
   };

@@ -23,6 +23,11 @@ async function fileSha256(path) {
   for await (const chunk of createReadStream(path)) hash.update(chunk);
   return hash.digest("hex");
 }
+/** PowerShell 7 when it is installed, otherwise the Windows PowerShell every Windows has. */
+export function powershell(env = process.env, run = spawnSync) {
+  const probe = run("pwsh.exe", ["-NoProfile", "-NonInteractive", "-Command", "exit 0"], { env, stdio: "ignore", windowsHide: true });
+  return probe.status === 0 ? "pwsh.exe" : join(env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+}
 // NuGet and Squirrel use MAX_PATH. Allocate short scratch paths on the selected output drive.
 async function withScratch(out, work) {
   const scratch = await mkdtemp(join(out, "ac-"));
@@ -94,7 +99,7 @@ export async function buildSquirrelInstaller(run, scratch, appDirectory, env) {
   const child = spawnSync(process.execPath, [join(desktop, "scripts", "squirrel-installer.mjs"), appDirectory, outputDirectory, vendor],
     { env, stdio: "inherit", windowsHide: true });
   if (child.status !== 0) throw child.error ?? new Error(`Squirrel installer exited with status ${child.status}.`);
-  const verify = spawnSync("pwsh.exe", ["-NoProfile", "-NonInteractive", "-File", join(desktop, "scripts", "verify-squirrel-extraction.ps1"),
+  const verify = spawnSync(powershell(env), ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", join(desktop, "scripts", "verify-squirrel-extraction.ps1"),
     "-InstallerDirectory", outputDirectory, "-Vendor", vendor, "-Scratch", scratch], { env, stdio: "inherit", windowsHide: true });
   if (verify.status !== 0) throw verify.error ?? new Error("Squirrel extraction did not match the full package.");
   return { installer: join(outputDirectory, "AcademicCloud-Setup.exe"), signingRequested: Boolean(env.AC_WINDOWS_SIGN_PARAMS?.trim()) };

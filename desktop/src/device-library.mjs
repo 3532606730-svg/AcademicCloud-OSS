@@ -412,7 +412,7 @@ export class DeviceLibrary {
   }
 
   async #matchingOriginals(authority, resourceIds, signal, queries, holdings) {
-    if (resourceIds === undefined && queries === undefined) return null;
+    if (resourceIds === undefined && queries === undefined && !holdings) return null;
     if (resourceIds !== undefined && (!Array.isArray(resourceIds) || resourceIds.length > 10000 || !resourceIds.every(validId))) return null;
     let matchesTitle;
     if (queries !== undefined) {
@@ -445,7 +445,7 @@ export class DeviceLibrary {
       if (holdings?.libraryId != null && entry.source.libraryId !== holdings.libraryId) continue;
       candidates.push(entry);
     }
-    if (matchesTitle) {
+    if (matchesTitle || holdings) {
       const tagged = holdings ? candidates.filter(e=>e.citationId) : [];
       // Never serve a hint as an authorized record. The final check below reads the current pair.
       const fields = tagged.length ? await this.offline.catalogueFields(tagged,signal,this.#searchHints(authority)) : new Map();
@@ -453,7 +453,7 @@ export class DeviceLibrary {
       for (const entry of candidates) {
         const catalogue = fields.get(entry.key);
         const candidate = catalogue ? {...entry,catalogue} : entry;
-        if (!searchFields(candidate).some(matchesTitle)) continue;
+        if (matchesTitle && !searchFields(candidate).some(matchesTitle)) continue;
         candidates[count++] = candidate;
         if (!holdings && count === 12) break;
       }
@@ -493,7 +493,7 @@ export class DeviceLibrary {
     return verified.filter(entry=>{
       if (!entry.catalogue) return true;
       entry.catalogue = currentFields.get(entry.key);
-      return searchFields(entry).some(matchesTitle);
+      return !matchesTitle || searchFields(entry).some(matchesTitle);
     });
   }
 
@@ -589,12 +589,14 @@ export class DeviceLibrary {
     if (kind === "indexed_passages") return this.nativePassages(authority,input,signal);
     if (kind === "holdings_search" && (authority.state === "offline" || (authority.state === "online" && input?.libraryId === null))) {
       const {libraryId,query,limit,cursor,filters,sort,mode,resourceIds} = input ?? {};
-      if ((libraryId !== null && !validId(libraryId)) || typeof query !== "string" || !query.trim() || query.length > 100 ||
+      // An explicit order without query asks for every holding, here the cached ones in no particular order.
+      const all = query === "" && typeof sort === "string" && sort !== "relevance";
+      if ((libraryId !== null && !validId(libraryId)) || typeof query !== "string" || (!query.trim() && !all) || query.length > 100 ||
           !Number.isSafeInteger(limit) || limit < 1 || limit > 100 || (cursor != null && !validId(cursor)) ||
-          (sort !== undefined && sort !== "relevance") || (mode !== undefined && !["exact","hybrid"].includes(mode)) ||
+          (sort !== undefined && sort !== "relevance" && !all) || (mode !== undefined && !["exact","hybrid"].includes(mode)) ||
           (filters !== undefined && (!filters || typeof filters !== "object" || Array.isArray(filters) || Object.keys(filters).length)) ||
           (resourceIds !== undefined && (!Array.isArray(resourceIds) || !resourceIds.length))) return null;
-      const matches = await this.#matchingOriginals(authority,resourceIds,signal,[query],{libraryId,limit,cursor,mode});
+      const matches = await this.#matchingOriginals(authority,resourceIds,signal,all ? undefined : [query],{libraryId,limit,cursor,mode});
       // A cache miss cannot establish that the shared catalogue has no results.
       if (!matches?.length || !(authority.expiresAt > Date.now()) || matches.some(entry => entry.expiresAt <= Date.now())) return null;
       const results = matches.slice(0,limit).map(({sourceVersion:source,title,source:{libraryId:originLibrary},catalogue}) => ({
@@ -698,7 +700,8 @@ export class DeviceLibrary {
   }
 
   async readerWorkspacePage(authority, request, runtime, current) {
-    const collection = request.path.startsWith("/api/workspace/collections/");
+    // Reading status and collection entries name a file. They need its metadata, never its pages.
+    const collection = request.path.startsWith("/api/workspace/collections/") || request.path.split("?")[0] === "/api/workspace/reading";
     const offlineRecent = authority.state === "offline" && request.path.split("?")[0] === "/api/workspace/recent";
     const remaining = offlineRecent ? new Set([...(await this.grants(authority)).values()].map(entry => entry.source.sourceId)) : null;
     const grants = new Map();
@@ -822,22 +825,26 @@ export class DeviceLibrary {
         library_holding:(result.body.countsByKind?.library_holding ?? 0)+titles.length}});
   }
 
-  async locateTranslationHits(authority,result,grants) {
-    const linked = hit => (hit.kind==="translation" || hit.kind==="transcription") && hit.locator.fileId;
+  // Private records open the exact original they belong to, from this device where a copy is kept.
+  async locateRecordHits(authority,result,grants) {
+    const linked = hit => ["translation","transcription","page_note","evidence_card"].includes(hit.kind) && hit.locator.fileId;
     if (result.statusCode!==200 || !result.body.hits.some(linked)) return result;
     const ledger = await this.grants(authority);
     const proofs = new Map(grants.map(grant => [grant.resource.resourceId,grant]));
     const hits = [];
     for (const hit of result.body.hits) {
-      const {fileId,sourceId,libraryId} = hit.locator;
       if (!linked(hit)) { hits.push(hit); continue; }
+      const {fileId,sourceId} = hit.locator;
       const proof = proofs.get(fileId);
+      // A page note does not record its Library.
+      const libraryId = hit.kind==="page_note" ? proof?.resource.libraryId : hit.locator.libraryId;
       if (!proof || proof.holdingOnly || proof.accountId!==authority.accountId || !(proof.expiresAt>Date.now()) || proof.resource.sourceId!==sourceId || proof.resource.libraryId!==libraryId) return unavailable();
       const key = originalCacheKey(this.originals.origin,authority.accountId,proof.resource,proof.checksum);
       const entry = ledger.get(key);
-      const located = hit.kind==="translation" ? {...hit,title:proof.resource.title || hit.title} : hit;
+      const located = {...hit,locator:{...hit.locator,libraryId},
+        ...(hit.kind==="translation" && {title:proof.resource.title || hit.title})};
       if (entry && this.offline.hasLease(entry,authority.binding) && await this.originals.deviceOriginalPresent(entry)) {
-        hits.push({...located,locator:{...hit.locator,deviceKey:key}});
+        hits.push({...located,locator:{...located.locator,deviceKey:key}});
       } else if (authority.state === "online" && proof.online) {
         hits.push(located);
       } else return unavailable();

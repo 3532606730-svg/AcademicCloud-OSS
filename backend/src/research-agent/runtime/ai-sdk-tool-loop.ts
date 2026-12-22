@@ -14,6 +14,7 @@ import { PROVIDER_STEP_LIMITS, checkedRegistry, MAX_STEP_OUTPUT_TOKENS, MAX_THIN
 import type { ResearchProviderService } from '../provider-service.js';
 import { advertisedResearchTools, InvestigationInterrupted, ResearchReadPaused, ResearchToolError, type ResearchToolRegistry } from '../tool-registry.js';
 import type { ResearchAgentStore } from '../store.js';
+import { refusalForModel } from '../tool-refusal.js';
 import type { ResearchAgentOperations, ResearchOperationReceipt } from '../operations.js';
 import { researchTurnHistory } from '../run-executor.js';
 import { isStrictEvidenceScope } from '../contracts.js';
@@ -36,7 +37,7 @@ export interface CoreToolLoopPorts {
   tools: Pick<ResearchToolRegistry, 'registry' | 'execute' | 'resolveToolResult'>;
   store: ResearchAgentStore;
   /** Read-only genuine grants and rejections; confirmation remains in authenticated human UI. */
-  operations?: Pick<ResearchAgentOperations, 'approvedForResume'> & Partial<Pick<ResearchAgentOperations, 'revokedForResume' | 'approvalsForResume'>>;
+  operations?: Pick<ResearchAgentOperations, 'approvedForResume'> & Partial<Pick<ResearchAgentOperations, 'revokedForResume' | 'approvalsForResume' | 'withdrawUnapplied'>>;
   /** Optional read-only diagnostic lookup from the Core step ledger to distinguish transient upstream errors from permanent failures. */
   latestStepError?: (accountId: string, runId: string) => { providerErrorCode: string | null } | null;
   systemInstructionId: string;
@@ -176,6 +177,19 @@ export function createCoreToolLoopSession(ports: CoreToolLoopPorts, claimed: Cor
       throw pause;
     }
   };
+  const refusedCode = (error: unknown) => error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code as AgentErrorCode : undefined;
+  /** Core refused a change before writing it. Close that change and tell the model, so that the others and the answer continue. */
+  const withdraw = (approvalId: string, code: AgentErrorCode | undefined): 'closed' | 'waiting' | undefined => {
+    const closed = code && ports.operations?.withdrawUnapplied?.(context, approvalId, code);
+    if (!closed) return closed === null ? 'waiting' : undefined;
+    const { advice } = refusalForModel({ code: code!, retry: 'never', messageKey: '' }, {}, {}) as { advice: string };
+    const pendingCommits = checkpoint!.pendingCommits?.filter(entry => entry.approvalId !== approvalId);
+    persist({ ...checkpoint!, ...(pendingCommits && { pendingCommits }), approvalContextIds: [...checkpoint!.approvalContextIds, approvalId],
+      history: [...checkpoint!.history, { role: 'user', parts: [{ kind: 'text', text: 'Core did not write one prepared change. ' + advice
+        + ' Nothing was saved from it. If it is still needed, read the current version and prepare it again for confirmation. Do not describe it as saved or as rejected by the researcher. '
+        + providerJson({ action: closed.action, reason: code! }) }] }] });
+    return 'closed';
+  };
   const execute = async (call: Call): Promise<ToolResult<Json>> => {
     pauseAtBoundary();
     try {
@@ -201,7 +215,7 @@ export function createCoreToolLoopSession(ports: CoreToolLoopPorts, claimed: Cor
     // A tool error goes back to the model, which can correct the call or choose another tool. Only cancellation, lost leases,
     // unknown outcomes, budget limits, or a provably stuck failure loop end it.
     progress.observe(call.name, stored.input, stored.result, isRead(call.name));
-    if (failure && ['cancelled','timeout','lease_lost','budget_exhausted','outcome_unknown'].includes(failure))
+    if (failure && (['cancelled','lease_lost','budget_exhausted','outcome_unknown'].includes(failure) || failure === 'timeout' && !isRead(call.name)))
       fatal = new ResearchProviderError(failure);
     return stored.result;
     } catch(error) {
@@ -215,6 +229,7 @@ export function createCoreToolLoopSession(ports: CoreToolLoopPorts, claimed: Cor
   const generateModel = async (options: LanguageModelV4CallOptions): Promise<LanguageModelV4GenerateResult> => {
     current(); if (fatal) throw fatal;
     pauseAtBoundary();
+    progress.beginStep();
     const prompt = fromSdk(options.prompt), index = checkpoint!.nextModelStep;
     const messages = checkpoint!.phase === 'model_pending' ? prompt : fitMessageCount(prompt, PROVIDER_STEP_LIMITS.messages - 1);
     if (index > envelope.budget.maxModelSteps) fail('budget_exhausted');
@@ -350,13 +365,29 @@ export function createCoreToolLoopSession(ports: CoreToolLoopPorts, claimed: Cor
         if (!(envelope.scope.kind === 'none' && !envelope.webEnabled ? (capabilities.directChat ?? capabilities.nativeTools) : capabilities.nativeTools)) fail('capability_unavailable');
         current();
         const pending = current().pendingApprovalIds;
+        let closed = false;
         const freshApprovals: NonNullable<ReturnType<NonNullable<CoreToolLoopPorts['operations']>['approvedForResume']>>[] = [];
         if (pending.length) {
           if (!ports.operations) fail('capability_unavailable');
-          let grants;
+          const readGrants = async (ids: string[]) => ports.operations!.approvalsForResume ? await ports.operations!.approvalsForResume(context,ids)
+            : ids.map(id => ports.operations!.approvedForResume(context, id));
+          let grants: Awaited<ReturnType<typeof readGrants>>;
           try {
-            grants = ports.operations.approvalsForResume ? await ports.operations.approvalsForResume(context,pending)
-              : pending.map(id => ports.operations!.approvedForResume(context, id));
+            try { grants = await readGrants(pending); }
+            catch (error) {
+              if (!ports.operations.withdrawUnapplied || refusedCode(error) === 'capability_unavailable') throw error;
+              // Find the changes that no longer fit. The others keep their decisions.
+              grants = [];
+              for (const id of pending) {
+                try { grants.push(...await readGrants([id])); }
+                catch (refusal) {
+                  const code = refusedCode(refusal), outcome = code === 'capability_unavailable' ? undefined : withdraw(id, code);
+                  if (!outcome) throw refusal;
+                  if (outcome === 'waiting') grants.push(null);
+                  else closed = true;
+                }
+              }
+            }
           } catch (error) {
             // This is a read-only grant check. Keep the checkpoint for an explicit retry
             // before dispatch. A revoked grant or uncertain write must follow its own path.
@@ -380,7 +411,7 @@ export function createCoreToolLoopSession(ports: CoreToolLoopPorts, claimed: Cor
           if (prior && providerDigest(prior) !== providerDigest(entry)) fail('approval_mismatch');
           if (!prior) commits.push(entry);
         }
-        if (freshApprovals.length || freshRevoked.length || commits.length) {
+        if (closed || freshApprovals.length || freshRevoked.length || commits.length) {
           const decisionMessages: History = [];
           if (commits.length) {
             // The private checkpoint survives interruption between the operation transaction and
@@ -393,7 +424,10 @@ export function createCoreToolLoopSession(ports: CoreToolLoopPorts, claimed: Cor
               await ports.tools.execute({ ...context, toolCallId: callId }, name, entry);
               pauseAtBoundary();
               const { result } = await ports.tools.resolveToolResult(context, { callId, name });
-              if (!result.ok) fail(result.error.code);
+              if (!result.ok) {
+                if (withdraw(entry.approvalId, result.error.code) !== 'closed') fail(result.error.code);
+                continue;
+              }
               if (!result.operationReceiptId || !current().completedOperationReceiptIds.includes(result.operationReceiptId)) fail('outcome_unknown');
               const receipt = result.value as unknown as Pick<ResearchOperationReceipt, 'operation' | 'outcome' | 'proposalId'>;
               if (receipt.proposalId !== entry.proposalId) fail('approval_mismatch');
@@ -414,13 +448,14 @@ export function createCoreToolLoopSession(ports: CoreToolLoopPorts, claimed: Cor
           if (freshRevoked.length) decisionMessages.push({ role: 'user', parts: [{ kind: 'text', text: 'Core recorded human rejections (do not apply or re-propose these unless asked): ' + providerJson(freshRevoked) }] });
           const { pendingCommits: _done, ...ready } = checkpoint!;
           persist({ ...ready, phase: 'ready',
-            approvalContextIds: [...checkpoint!.approvalContextIds, ...commits.map(entry => entry.approvalId), ...freshRevoked.map(item => item.id)],
+            approvalContextIds: [...new Set([...checkpoint!.approvalContextIds, ...commits.map(entry => entry.approvalId), ...freshRevoked.map(item => item.id)])],
             history: [...checkpoint!.history, ...decisionMessages] });
         }
         // Only restored, reauthorized tool results count, never SDK placeholders.
         if (checkpoint!.nextModelStep > 1) {
           const history = checkpoint!.history;
           for (const message of history.slice(history.findLastIndex(m => m.role === 'user') + 1)) {
+            if (message.role === 'assistant') progress.beginStep();
             for (const part of message.parts) if (part.kind === 'tool_result') {
               const stored = await ports.tools.resolveToolResult(context, {callId:part.callId, name:part.name});
               current();

@@ -104,7 +104,7 @@ export function AiRegistrySettingsSession({ api, registry, onClose, onConnected,
     const enabled = current.models.filter(item => item.effectiveEnabled && !item.archivedAt);
     const first = enabled[0];
     if (!alive.current || !canInitializeDefault(current, routing) ||
-      enabled.length !== 1 || !first?.devicePricing?.source || first.id !== grant.profileId ||
+      enabled.length !== 1 || !first?.devicePricing || first.devicePricing.source === null || first.id !== grant.profileId ||
       first.remoteModelId !== grant.modelId) return;
     const updated = await registry.setDefault({modelId:first.id, revision:current.defaultModel.revision});
     if (alive.current) {
@@ -312,7 +312,7 @@ export function AiRegistrySettingsSession({ api, registry, onClose, onConnected,
       if (deviceBudget && !pricing) {
         accessHint = text("连接已保存。此模型尚不支持工作站调用，请选择其他模型。",
           "Connection saved. This model is unavailable in the workstation. Choose another model.");
-      } else if (deviceBudget && pricing?.source) {
+      } else if (deviceBudget && pricing && pricing.source !== null) {
         try {
           const existing = await deviceBudget({ action: "status" });
           if (!alive.current) return;

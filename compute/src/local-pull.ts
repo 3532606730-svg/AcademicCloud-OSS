@@ -1,4 +1,4 @@
-import { loadLlamaReasonerConfig, type BibliographicReasoner } from "./bibliographic-intelligence.js";
+import { BibliographicIntelligenceError, loadLlamaReasonerConfig, type BibliographicReasoner } from "./bibliographic-intelligence.js";
 import { access, constants, stat } from "node:fs/promises";
 import type { BoundedPdfTextSource } from "./suggestion.js";
 import { fork, type ChildProcess } from "node:child_process";
@@ -15,7 +15,7 @@ import {
   type WorkerSourceAuthorization,
 } from "./worker.js";
 import { boundedNetworkSignal, cancelledBy } from "./network.js";
-import { loadNativeResourceGuard, type NativeResourceGuard } from "./native-resource.js";
+import { loadNativeResourceGuard, NativeResourceError, type NativeResourceGuard } from "./native-resource.js";
 import { runTextExtractionIteration } from "./text-extraction-worker.js";
 import { runTextOcrIteration } from "./text-ocr-worker.js";
 
@@ -571,6 +571,8 @@ export async function runLocalPullIteration(
     networkTimeouts?: Partial<LocalPullNetworkTimeouts>;
     runtimePool?: DemandDrivenComputeRuntimePool;
     nativeResourceGuard?: NativeResourceGuard;
+    /** After a failed start, prove that the engine starts again before claiming a job for it. */
+    onEngineReady?: () => void;
   } = {},
 ): Promise<ComputeWorkerOutcome | null> {
   if (config.mode === "PAUSED") return null;
@@ -621,9 +623,14 @@ async function runUnlockedLocalPullIteration(
     leaseKeeperMode?: "process" | "inline";
     networkTimeouts?: Partial<LocalPullNetworkTimeouts>;
     runtimePool?: DemandDrivenComputeRuntimePool;
+    onEngineReady?: () => void;
   },
 ): Promise<ComputeWorkerOutcome | null> {
   if (config.mode === "PAUSED") return null;
+  if (options.onEngineReady) {
+    await options.runtimePool?.use(async runtime => { await runtime.reasoner?.prepare?.(options.signal); });
+    options.onEngineReady();
+  }
   const fetchImplementation = options.fetchImplementation ?? fetch;
   const networkTimeouts: LocalPullNetworkTimeouts = {
     pullMilliseconds: config.waitMilliseconds + PULL_TRANSPORT_MARGIN_MILLISECONDS,
@@ -734,6 +741,21 @@ async function catalogueFilesReady(): Promise<boolean> {
   }
 }
 
+/** How long the catalogue waits after its engine failed to start. Another program may only be borrowing the graphics memory. */
+const ENGINE_RETRY_MILLISECONDS = [60_000, 5 * 60_000, 15 * 60_000, 30 * 60_000];
+const REPEATED_FAILURE_REPORT_MILLISECONDS = 10 * 60_000;
+
+/** A controlled word for the log. The error itself can carry private addresses. */
+function failureDetail(error: unknown): string {
+  if (error instanceof NativeResourceError) return `native_resource_${error.code}`;
+  if (error instanceof BibliographicIntelligenceError) return error.diagnostic ?? error.code;
+  if (!(error instanceof Error)) return "unknown";
+  const status = / failed with status (\d{3})$/u.exec(error.message)?.[1];
+  if (status) return `http_${status}`;
+  if (error.name === "TimeoutError" || error.name === "AbortError") return "timeout";
+  return error instanceof TypeError ? "network" : "unexpected";
+}
+
 export async function runLocalPullWorker(
   config: LocalPullWorkerConfig,
   options: {
@@ -744,8 +766,11 @@ export async function runLocalPullWorker(
       jobId?: string;
       attemptId?: string;
       state?: string;
+      detail?: string;
       failureDiagnostic?: ComputeWorkerOutcome["failureDiagnostic"];
     }) => void;
+    /** Test-only: production waits as long as ENGINE_RETRY_MILLISECONDS says. */
+    testEngineRetryMilliseconds?: readonly number[];
     runtimeFactory?: () => ComputeWorkerRuntime;
     networkTimeouts?: Partial<LocalPullNetworkTimeouts>;
     nativeResourceGuard?: NativeResourceGuard;
@@ -760,8 +785,16 @@ export async function runLocalPullWorker(
   // The production worker owns its pinned runtime. An injected runtime
   // manages its own dependencies. Never start a model just to check readiness.
   const checkFiles = !options.runtimeFactory;
-  let suspended = false;
   let missingFiles = false;
+  let engineFailures = 0, engineRetryAt = 0;
+  const engineRetry = options.testEngineRetryMilliseconds ?? ENGINE_RETRY_MILLISECONDS;
+  // The queue stays untouched while the engine cannot start, and the service recovers without anyone restarting it.
+  const engineFailed = (): void => {
+    engineRetryAt = Date.now() + engineRetry[Math.min(engineFailures, engineRetry.length - 1)]!;
+    engineFailures += 1;
+    options.onEvent?.({ event: "compute.catalogue.engine_unavailable" });
+  };
+  let failures = 0, reported = { detail: "", at: 0 };
   try {
     while (!options.signal?.aborted) {
       if (config.mode === "PAUSED") {
@@ -774,6 +807,7 @@ export async function runLocalPullWorker(
         continue;
       }
       try {
+        const suspended = engineFailures > 0 && Date.now() < engineRetryAt;
         if (checkFiles && !suspended) {
           const missing = process.env.NODE_ENV !== "production" || !(await catalogueFilesReady());
           if (missing !== missingFiles) {
@@ -792,8 +826,15 @@ export async function runLocalPullWorker(
           ...(options.signal === undefined ? {} : { signal: options.signal }),
           ...(options.networkTimeouts === undefined ? {} : { networkTimeouts: options.networkTimeouts }),
           ...(nativeResourceGuard === undefined ? {} : { nativeResourceGuard }),
+          ...(engineFailures > 0 && !skipCatalogue && { onEngineReady: () => {
+            engineFailures = 0;
+            options.onEvent?.({ event: "compute.catalogue.engine_restored" });
+          } }),
           runtimePool,
         });
+        if (reported.at) options.onEvent?.({ event: "compute.local_pull.recovered" });
+        failures = 0;
+        reported = { detail: "", at: 0 };
         if (outcome) {
           options.onEvent?.({
             event: "compute.local_pull.completed",
@@ -810,13 +851,11 @@ export async function runLocalPullWorker(
               ...(outcome.failureDiagnostic.rangeBytes === undefined ? {} : { rangeBytes: outcome.failureDiagnostic.rangeBytes }),
             } }),
           });
-          // A failed native startup can drain the entire queue. Require a
-          // worker restart after repair, without stopping independent text jobs.
-          if (outcome.failureDiagnostic?.detail === "server_start_failed") {
-            suspended = true;
-            options.onEvent?.({ event: "compute.catalogue.restart_required" });
-          }
-          if (suspended || (outcome.result.state === "failed" && outcome.result.errorCode === "compute_internal_error")) {
+          // A failed native startup can drain the entire queue. Claim nothing
+          // more until the engine starts, without stopping independent text jobs.
+          const startFailed = outcome.failureDiagnostic?.detail === "server_start_failed";
+          if (startFailed) engineFailed();
+          if (startFailed || (outcome.result.state === "failed" && outcome.result.errorCode === "compute_internal_error")) {
             await runtimePool.invalidate();
           }
         } else if (nativeResourceGuard || skipCatalogue) {
@@ -824,9 +863,18 @@ export async function runLocalPullWorker(
         }
       } catch (error: unknown) {
         if (options.signal?.aborted) return;
-        options.onEvent?.({ event: error instanceof Error ? "compute.local_pull.iteration_failed" : "compute.local_pull.unknown_failure" });
+        const detail = failureDetail(error);
+        if (detail === "server_start_failed") {
+          engineFailed();
+          await runtimePool.invalidate().catch(() => undefined);
+        }
+        // One line for each kind of trouble, repeated now and then while it lasts.
+        if (detail !== reported.detail || Date.now() - reported.at >= REPEATED_FAILURE_REPORT_MILLISECONDS) {
+          reported = { detail, at: Date.now() };
+          options.onEvent?.({ event: "compute.local_pull.iteration_failed", detail });
+        }
         try {
-          await delay(2_000, options.signal);
+          await delay(Math.min(60_000, 2_000 * 2 ** Math.min(failures++, 5)), options.signal);
         } catch (delayError: unknown) {
           if (options.signal?.aborted) return;
           throw delayError;

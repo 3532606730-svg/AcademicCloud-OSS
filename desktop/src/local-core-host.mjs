@@ -722,9 +722,12 @@ export class DesktopLocalCoreHost {
         if (authority.state !== "online") return library.transcriptionGrants(authority, (ids,sources) =>
           ranked(payload.path === "/api/search/global" ? sources : ids));
         const ids = await ranked("online");
-        const grants = await projectGrants(library, authority, ids.map(resourceId => ({resourceId})), current);
-        if (!grants) throw new Error("source_unavailable");
-        return grants;
+        // Originals kept on this device are checked together. Only the others need a request each.
+        const kept = ids.length ? await library.transcriptionGrants(authority, stored => stored.filter(id => ids.includes(id))).catch(() => []) : [];
+        const known = new Set(kept.map(grant => grant.resource.resourceId));
+        const others = await projectGrants(library, authority, ids.filter(id => !known.has(id)).map(resourceId => ({resourceId})), current);
+        if (!others) throw new Error("source_unavailable");
+        return [...kept, ...others];
       };
       const listTranslations = payload?.method === "GET" && /^\/api\/reader\/translations(?:\?|$)/u.test(payload.path)
         && !new URL(payload.path,this.origin).searchParams.has("fileId");
@@ -806,14 +809,15 @@ export class DesktopLocalCoreHost {
       if (method === "core.request" && (payload?.path?.startsWith("/api/workspace/") || scholarlyReader)) {
         const address = new URL(payload.path, this.origin);
         const collectionPath = address.pathname === "/api/workspace/collections" || address.pathname.startsWith("/api/workspace/collections/");
-        if (payload.method === "GET" && (address.pathname === "/api/workspace/recent" || address.pathname === "/api/workspace/notes" && !address.searchParams.has("resourceId")
+        const readingPath = /^\/api\/workspace\/resources\/([A-Za-z0-9_-]{1,128})\/reading$/u.exec(address.pathname);
+        if (payload.method === "GET" && (address.pathname === "/api/workspace/recent" || address.pathname === "/api/workspace/reading" || address.pathname === "/api/workspace/notes" && !address.searchParams.has("resourceId")
           || collectionPath && address.pathname.endsWith("/items"))) {
           const value = await library?.readerWorkspacePage(authority,payload,runtime,current)
             .catch(() => ({statusCode:503,body:{error:"source_unavailable"}}));
           return await current() && value ? {ok:true,value} : denied();
         }
-        if (collectionPath) {
-          const member = payload.method === "PUT" && /^\/api\/workspace\/collections\/[A-Za-z0-9_-]{1,128}\/items\/([A-Za-z0-9_-]{1,128})$/u.exec(address.pathname);
+        if (collectionPath || readingPath) {
+          const member = readingPath ?? (payload.method === "PUT" && /^\/api\/workspace\/collections\/[A-Za-z0-9_-]{1,128}\/items\/([A-Za-z0-9_-]{1,128})$/u.exec(address.pathname));
           let grant;
           if (member) {
             grant = await library?.collectionHolding(authority,member[1]);
@@ -834,9 +838,9 @@ export class DesktopLocalCoreHost {
         if (!await current()) return denied();
         if (metadataOnly && grant?.metadata) {
           const proof = {holdingOnly:true,accountId:authority.accountId,resource:grant.metadata.resource,expiresAt:authority.expiresAt};
-          const collectionIds = await runtime.call("collection-ids",{resourceId:target.resourceId,grant:proof});
-          if (!Array.isArray(collectionIds) || !await current()) return denied();
-          return {ok:true,value:{statusCode:200,body:{...grant.metadata,collectionIds}}};
+          const records = await runtime.call("personal-records",{resourceId:target.resourceId,grant:proof});
+          if (!Array.isArray(records?.collectionIds) || !await current()) return denied();
+          return {ok:true,value:{statusCode:200,body:{...grant.metadata,...records}}};
         }
         const value = grant || scholarlyReader ? await runtime.call("reader-request", { request: payload, grant:grant ?? [] })
           : {statusCode:404,body:{error:"not_found"}};
@@ -882,7 +886,7 @@ export class DesktopLocalCoreHost {
           signal.throwIfAborted();
           value = await library.search(authority,payload.body,value,signal);
           signal.throwIfAborted();
-          value = await library.locateTranslationHits(authority,value,grants);
+          value = await library.locateRecordHits(authority,value,grants);
           if (limitedSources && value.statusCode === 200) value.body.limitedSources = true;
         } catch { value={statusCode:503,body:{error:"local_search_unavailable"}}; }
       } else {
@@ -911,7 +915,8 @@ export class DesktopLocalCoreHost {
         const draft = /^\/api\/(?:projects\/[A-Za-z0-9_-]{1,128}\/manuscripts|manuscripts\/[A-Za-z0-9_-]{1,128})$/u.test(route);
         const importing = payload?.method === "POST" && /^\/api\/projects\/[A-Za-z0-9_-]{1,128}\/manuscripts\/import-docx$/u.test(route);
         const cloudOcrPage = payload?.method === "POST" && route === "/api/reader/local-ocr/requests";
-        if (!payload || typeof payload !== "object" || Buffer.byteLength(JSON.stringify(payload)) > (importing ? 24 : draft ? 9 : route === "/api/ai-gateway/ocr-review" ? 6 : cloudOcrPage ? 4 : 1) * 1024 * 1024 + 8192) {
+        const bibliography = payload?.method === "POST" && route === "/api/research/bibliography/import";
+        if (!payload || typeof payload !== "object" || Buffer.byteLength(JSON.stringify(payload)) > (importing ? 24 : draft ? 9 : bibliography ? 8 : route === "/api/ai-gateway/ocr-review" ? 6 : cloudOcrPage ? 4 : 1) * 1024 * 1024 + 8192) {
           return Promise.resolve({ ok: false, code: "invalid_request" });
         }
       } catch { return Promise.resolve({ ok: false, code: "invalid_request" }); }

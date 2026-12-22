@@ -130,8 +130,8 @@ export async function registerResearchSourcesHttp(app: FastifyInstance, service:
     { preHandler: app.authenticate, preValidation: requireJson, bodyLimit,
       schema: { querystring: empty, body: { type: "object", additionalProperties: false, required: ["url"], properties: {
         url: { type: "string", minLength: 10, maxLength: 2048 },
-        startCharacter: { type: "integer", minimum: 0, maximum: 200_000 },
-        maxCharacters: { type: "integer", minimum: 10, maximum: 16_000 },
+        startCharacter: { type: "integer", minimum: 0, maximum: 10_000_000 },
+        maxCharacters: { type: "integer", minimum: 1, maximum: 1_000_000 },
         expectedTextSha256: { type: "string", pattern: "^[a-f0-9]{64}$" },
       } } } },
     (request, reply) => search(request, reply, (accountId, signal) => service.readPublicWebpage(accountId, request.body, signal)),

@@ -6,7 +6,7 @@ export type DeviceMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 const routes: Record<DeviceMethod, string[]> = {
   GET: [
     "/workspace/resources/:id", "/workspace/resources/:id/progress", "/workspace/highlights", "/workspace/highlights/:id",
-    "/workspace/notes", "/workspace/notes/:id", "/workspace/recent",
+    "/workspace/notes", "/workspace/notes/:id", "/workspace/recent", "/workspace/reading",
     "/workspace/collections", "/workspace/collections/:id/items",
     "/projects", "/projects/:id", "/projects/:id/sources", "/projects/:id/evidence", "/projects/:id/evidence/:id/quotation",
     "/manuscripts", "/manuscripts/:id", "/manuscripts/:id/revisions", "/manuscripts/:id/revisions/diff", "/manuscripts/:id/exports",
@@ -59,7 +59,7 @@ const routes: Record<DeviceMethod, string[]> = {
     "/ai-gateway/profiles/:id/execution-approval/revoke", "/ai-gateway/profiles/:id/probe-consents", "/ai-gateway/profiles/:id/probes",
     "/ai-gateway/presets", "/ai-gateway/presets/:id/archive", "/ai-gateway/presets/:id/restore",
   ],
-  PUT: ["/workspace/resources/:id/progress", "/workspace/collections/:id/items/:id", "/ai-gateway/providers/:id", "/ai-gateway/providers/:id/credential", "/ai-gateway/models/:id", "/ai-gateway/default-model",
+  PUT: ["/workspace/resources/:id/progress", "/workspace/resources/:id/reading", "/workspace/collections/:id/items/:id", "/ai-gateway/providers/:id", "/ai-gateway/providers/:id/credential", "/ai-gateway/models/:id", "/ai-gateway/default-model",
     "/ai-gateway/ask-preferences", "/ai-gateway/roles/:id", "/ai-gateway/profiles/:id/execution-approval", "/ai-gateway/presets/:id",
     "/research-sources/definitions/:id", "/research-sources/accounts/:id", "/research-sources/accounts/:id/credential"],
   PATCH: ["/workspace/notes/:id", "/workspace/highlights/:id", "/workspace/collections/:id", "/projects/:id", "/evidence/:id", "/manuscripts/:id", "/manuscripts/:id/comments/:id", "/manuscripts/:id/track-changes/:id",
@@ -82,7 +82,7 @@ export function permitsDeviceRoute(method: string, pathname: string): boolean {
 const mixedDomains = new Set(["reader", "research", "workspace", "libraries"]);
 const localDomains = new Set(Object.values(routes).flat().map(route => route.split("/")[1]!).filter(domain => !mixedDomains.has(domain)));
 localDomains.add("device-library");
-const privateWorkspace = /^\/api\/workspace\/(?:resources\/[A-Za-z0-9_-]{1,128}\/progress|(?:notes|highlights)(?:\/[A-Za-z0-9_-]{1,128})?)$/u;
+const privateWorkspace = /^\/api\/workspace\/(?:reading|resources\/[A-Za-z0-9_-]{1,128}\/(?:progress|reading)|(?:notes|highlights)(?:\/[A-Za-z0-9_-]{1,128})?)$/u;
 const libraryText = /^\/api\/libraries\/[A-Za-z0-9_-]{1,128}\/text-search$/u;
 const libraryCitation = /^\/api\/libraries\/[A-Za-z0-9_-]{1,128}\/holdings\/[A-Za-z0-9_-]{1,128}\/citation$/u;
 

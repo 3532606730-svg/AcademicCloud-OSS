@@ -4,7 +4,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { SqliteDatabase } from "../persistence/sqlite/database.js";
 import { SqliteWorkspaceRepository } from "../persistence/sqlite/workspace-repository.js";
-import type { EvidenceSourceVersion, WorkspaceResource } from "../workspace/model.js";
+import type { EvidenceSourceVersion, ReadingState, WorkspaceResource } from "../workspace/model.js";
 import type { DevicePageAuthority } from "./agent-pages.js";
 import { parseDesktopOcrReport } from "../research-agent/desktop-ocr.js";
 import type { DeviceEvidence } from "./agent-pages.js";
@@ -12,7 +12,7 @@ import type { SourceVersion } from "../research-agent/contracts.js";
 import type { DeviceTranscriptionTarget } from "../research-agent/device-transcription-tools.js";
 import { ResearchToolError } from "../research-agent/tool-registry.js";
 import type { DeviceRequest } from "./workstation.js";
-import { devicePrivateRecordSearchTargets } from "../retrieval/global-hybrid-search.js";
+import { DEVICE_RECORD_KINDS, devicePrivateRecordMatches, devicePrivateRecordSearchTargets } from "../retrieval/global-hybrid-search.js";
 import { collectFootnotesFromDocument } from "../manuscripts/bibliography.js";
 
 export interface ReaderGrant {
@@ -106,20 +106,22 @@ export class DeviceReaderRepository extends SqliteWorkspaceRepository {
     const list = translationList || (url.pathname === root && request.method === "GET");
     if (!list && !(url.pathname === "/api/scholarly/corpus/search" && request.method === "POST")) return [];
     if (!list) {
-      const filter = new URLSearchParams();
-      if (request.body?.projectId != null) {
-        if (!identifier(request.body.projectId)) return [];
-        filter.set("projectId",request.body.projectId);
-      }
-      return [...new Set([root, "/api/reader/translations"].flatMap(path =>
-        this.transcriptionTargets({method:"GET",path:path+"?"+filter}, cached)))];
+      const project = request.body?.projectId ?? null;
+      if (project !== null && !identifier(project)) return [];
+      return [...new Set((["classical_transcriptions","document_translations","research_project_evidence"] as const)
+        .flatMap(table => this.recordFiles(table,cached,null,project)))];
     }
     const project = url.searchParams.get("projectId");
     if (project !== null && !identifier(project)) return [];
     const fileId = url.searchParams.get("fileId");
+    return this.recordFiles(translationList ? "document_translations" : "classical_transcriptions",cached,fileId,project);
+  }
+
+  private recordFiles(table: "document_translations" | "classical_transcriptions" | "research_project_evidence",
+    cached: string[], fileId: string | null, project: string | null) {
     return this.db.prepare<[string,string|null,string|null,string,string|null,string|null],{file_id:string}>(`
       SELECT c.value AS file_id FROM json_each(?) c WHERE (? IS NULL OR c.value=?) AND EXISTS (
-        SELECT 1 FROM ${translationList ? "document_translations" : "classical_transcriptions"} t
+        SELECT 1 FROM ${table} t
         WHERE t.account_id=? AND t.file_id=c.value AND t.archived_at IS NULL AND t.source_id IS NOT NULL
         AND (? IS NULL OR t.project_id=?) AND (t.project_id IS NULL OR EXISTS (
           SELECT 1 FROM research_projects p WHERE p.id=t.project_id AND p.account_id=t.account_id
@@ -277,6 +279,34 @@ export class DeviceReaderRepository extends SqliteWorkspaceRepository {
       if (grants.some(g=>g.expiresAt<=Date.now())) throw new ResearchToolError("source_changed");
       return value;
     } finally { grants.length=0; }
+  }
+
+  /** Run an assistant's workspace search with the originals that matching page notes, evidence cards and translations quote.
+   * A match only names candidates. The host proves every exact edition for this one call. Saved transcriptions keep their own tools. */
+  async withAgentSearch<T>(accountId: string, input: Record<string, unknown>, host: DeviceEvidence | undefined, work: () => T): Promise<{value: T; unchecked: number}> {
+    if (accountId !== this.accountId || !host) throw new ResearchToolError("not_found_or_forbidden");
+    const matches = devicePrivateRecordMatches(this.db, accountId, "online", input, DEVICE_RECORD_KINDS.filter(kind => kind !== "transcription"));
+    const files = [...new Set(matches.map(match => match.resourceId))], wanted = files.slice(0, 128);
+    const grants = new Map<string, ReaderGrant>();
+    const prove = async (kind: "transcription_grants" | "project_grants", request: unknown) => {
+      const reply = await host(accountId, kind, request).catch(() => null);
+      if (!Array.isArray(reply)) return false;
+      for (const grant of reply as ReaderGrant[]) {
+        const {resourceId, sourceId} = grant?.resource ?? {};
+        if (!("holdingOnly" in grant) && matches.some(match => match.resourceId === resourceId && match.sourceId === sourceId) &&
+          !grants.has(resourceId!) && this.validGrant({resourceId: resourceId!, sourceId: sourceId!}, grant)) grants.set(resourceId!, grant);
+      }
+      return true;
+    };
+    // Originals kept on this device are checked together. Only the others need a request each.
+    let complete = !wanted.length || await prove("transcription_grants", wanted);
+    const others = matches.filter(match => wanted.includes(match.resourceId) && !grants.has(match.resourceId));
+    for (let offset = 0; offset < others.length; offset += 150)
+      complete = await prove("project_grants", others.slice(offset, offset + 150)) && complete;
+    const proven = [...grants.values()];
+    const value = this.scope.run(proven, work);
+    if (proven.some(grant => grant.expiresAt <= Date.now())) throw new ResearchToolError("source_changed");
+    return {value, unchecked: files.length - wanted.length + (complete ? 0 : wanted.length - grants.size)};
   }
 
   async withAgentPrivateOcr<T>(accountId: string, source: SourceVersion, libraryId: string,
@@ -655,7 +685,7 @@ export class DeviceReaderRepository extends SqliteWorkspaceRepository {
     return report.books;
   }
   async readAgentCoverage(account: string, ids: string[], host: DeviceEvidence | undefined, replay: boolean, signal: AbortSignal): ReturnType<import("../research-agent/coverage-and-ocr-tools.js").DeviceCoverageRead> {
-    if (account !== this.accountId || !host || !ids.length || ids.length > 20 || !ids.every(identifier) || new Set(ids).size !== ids.length)
+    if (account !== this.accountId || !host || !ids.length || ids.length > 50 || !ids.every(identifier) || new Set(ids).size !== ids.length)
       throw new ResearchToolError("not_found_or_forbidden");
     const entries = [];
     for (let start=0; start<ids.length; start+=4) {
@@ -723,15 +753,17 @@ export class DeviceReaderRepository extends SqliteWorkspaceRepository {
     const byCollection=new Map(counts.map(row=>[row.id,row.n]));
     return items.map(item=>({...item,itemCount:byCollection.get(item.id)??0}));
   }
-  collectionIds(resourceId: string, proof: HoldingProof) {
-    return this.validHolding(proof, resourceId) ? this.listResourceCollections(this.accountId, resourceId) : null;
+  /** Reading status and collections belong to the researcher and stay on this device. */
+  personalRecords(resourceId: string, proof: HoldingProof) {
+    return this.validHolding(proof, resourceId)
+      ? { reading: this.getReading(this.accountId, resourceId), collectionIds: this.listResourceCollections(this.accountId, resourceId) } : null;
   }
   runCollection<T>(request: DeviceRequest, proofs: HoldingProof[], execute: () => T): T | null {
     const path = request.path.split("?")[0]!;
-    const membership = /^\/api\/workspace\/collections\/[^/]+\/items\/([^/]+)$/u.exec(path);
+    const membership = /^\/api\/workspace\/(?:collections\/[^/]+\/items\/([^/]+)|resources\/([^/]+)\/reading)$/u.exec(path);
     if (membership) {
       const proof = proofs[0];
-      if (request.method !== "PUT" || proofs.length !== 1 || !proof || !this.registerCollectionReference(membership[1]!, proof)) return null;
+      if (request.method !== "PUT" || proofs.length !== 1 || !proof || !this.registerCollectionReference((membership[1] ?? membership[2])!, proof)) return null;
     } else if (proofs.some(proof => !this.validHolding(proof, proof?.resource?.resourceId))) return null;
     return this.collectionHoldings.run(proofs, execute);
   }
@@ -745,14 +777,22 @@ export class DeviceReaderRepository extends SqliteWorkspaceRepository {
         AND (? IS NULL OR file_id < ?) ORDER BY file_id DESC LIMIT ?`
     ).all(accountId, collectionId, JSON.stringify(visible), beforeId, beforeId, limit);
   }
+  override listReading(accountId: string, beforeId: string | null, limit: number, activeOnly = false): ReadingState[] {
+    const holdings = this.collectionHoldings.getStore();
+    if (!holdings) return super.listReading(accountId, beforeId, limit, activeOnly);
+    return super.listReading(accountId, beforeId, limit, activeOnly,
+      holdings.filter(proof => this.validHolding(proof, proof.resource.resourceId)).map(proof => proof.resource.resourceId));
+  }
   collectionPageTargets(request: DeviceRequest, after?: string) {
     const url = new URL(request.path, "https://workstation.invalid");
+    const reading = url.pathname === "/api/workspace/reading";
     const collection = /^\/api\/workspace\/collections\/([^/]+)\/items$/u.exec(url.pathname)?.[1];
     const query = url.searchParams, limit = Number(query.get("limit") ?? 50), beforeId = query.get("beforeId");
-    if (request.method !== "GET" || !collection || (after !== undefined && !identifier(after))
+    if (request.method !== "GET" || (!collection && !reading) || (after !== undefined && !identifier(after))
       || [...query.keys()].some(k => !["limit","beforeId"].includes(k) || query.getAll(k).length !== 1)
       || !Number.isInteger(limit) || limit < 1 || limit > 100 || (beforeId !== null && !identifier(beforeId))) return null;
-    const rows = super.listCollectionItems(this.accountId, collection, after ?? beforeId, 65);
+    const rows = collection ? super.listCollectionItems(this.accountId, collection, after ?? beforeId, 65)
+      : super.listReading(this.accountId, after ?? beforeId, 65, true);
     const items = rows.slice(0,64).map(row => ({resourceId:row.resourceId}));
     return { items, after: rows.length > 64 ? items.at(-1)!.resourceId : null, limit };
   }

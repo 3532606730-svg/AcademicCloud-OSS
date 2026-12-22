@@ -13,6 +13,9 @@ import { ChangeHistoryError, type ChangeHistoryService, type ChangeEntityType } 
 import type { AcademicSubscriptionsService, SubscriptionKind, SubscriptionTriageStatus } from "../subscriptions/subscriptions-service.js";
 import type { TaskCenterService, UnifiedTaskKind } from "../tasks/task-center-service.js";
 
+/** An export of a whole reference library arrives in one request and is written in batches. */
+const BIBLIOGRAPHY_IMPORT_BYTES = 8 * 1024 * 1024;
+
 export interface V1WorkstationHttpDeps {
   readonly projectMemory: ProjectMemoryService;
   readonly globalSearch: GlobalHybridSearchService;
@@ -67,9 +70,9 @@ export async function registerV1WorkstationHttp(app: FastifyInstance, deps: V1Wo
   // 2. Zotero / BibTeX / RIS / CSL-JSON / DOI / ISBN / URL Importer
   app.post("/api/research/bibliography/import", {
     preHandler: app.authenticate,
-    bodyLimit: 1024 * 1024,
+    bodyLimit: BIBLIOGRAPHY_IMPORT_BYTES,
     schema: {body:{type:"object",additionalProperties:false,properties:{
-      offset:{type:"integer",minimum:0,maximum:1024*1024},rawText:{type:"string",maxLength:1024*1024},identifier:{type:"string",maxLength:2048},projectId:{type:"string",maxLength:128},
+      offset:{type:"integer",minimum:0,maximum:BIBLIOGRAPHY_IMPORT_BYTES},rawText:{type:"string",maxLength:BIBLIOGRAPHY_IMPORT_BYTES},identifier:{type:"string",maxLength:2048},projectId:{type:"string",maxLength:128},
       collectionImage: { type: "object", additionalProperties: false, required: ["key", "nativeId", "number", "count", "label", "imageUrl"],
         properties: { key: { type: "string", maxLength: 80 }, nativeId: { type: "string", maxLength: 128 },
           number: { type: "integer", minimum: 1 }, count: { type: "integer", minimum: 1 },

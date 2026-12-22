@@ -1,16 +1,20 @@
 # AcademicCloud
 
-[中文](README.md) · Windows 0.5.2 private beta · Open-source release in preparation
+[中文](README.md) · 0.5.3 beta · Source code under AGPL-3.0-only
 
 **Let AI search the library you’ve built over the years. Follow a citation back to the page.**
 
-![The library shows six recently opened reading guides above a catalog of titles, authors and historical periods](docs/screenshots/library.png)
+![The assistant lists three editions of Euclid’s Elements in Chinese with PDF page numbers and the wording of each](docs/screenshots/assistant.png)
 
-*Windows 0.5.2 private beta, Chinese interface. The demo library holds 26 original bibliographic guides. Each progress bar refers to a two-page guide.*
+*Windows 0.5.3 beta, Chinese interface. The demo library holds 24 public documents and the question named no file. DeepSeek Flash found three editions of the Chinese Elements and quoted the same sentence from each. The Waseda manuscript uses a different verb from the other two. The text of these three pages had been recognized and corrected beforehand.*
 
 I built AcademicCloud because choosing papers to upload to an AI assistant assumes I can remember which ones matter. Sometimes the paper that would change my argument is the one I’ve forgotten I read.
 
 AcademicCloud is a research workstation for individuals and teams. Start with a question. The assistant searches the collections you select and have permission to use. When it cites a page, you can open the source, check the context and save the passage with your notes. Carry the reference into a draft for a colleague to review.
+
+![The library shows six recently opened reading guides above a catalog of titles, authors and historical periods](docs/screenshots/library.png)
+
+*The library in Windows 0.5.2, with 26 original bibliographic guides. Each progress bar refers to a two-page guide.*
 
 ```mermaid
 flowchart TD
@@ -39,6 +43,12 @@ Try widening the scope of this example to all the collections you can access on 
 
 ## Write up a finding and invite review
 
+**The assistant proposes a footnote. You decide.** Two quotations in this draft had no notes. The assistant found the pages and proposed one footnote for each, showing the passage, the text of the note and the PDF page. The draft stays as it is until you confirm.
+
+![The draft on the left. On the right, a proposed footnote with its passage, source and confirmation button](docs/screenshots/footnote-proposal.png)
+
+*Windows 0.5.3 beta, DeepSeek Flash.*
+
 **From a footnote back to the scan in 14 seconds**
 
 ![An evidence card becomes a footnote. Following the note opens the scanned source page.](docs/media/writing.gif)
@@ -56,6 +66,12 @@ A shipment of tea leaves Hankou, arrives in Shanghai and sails on to London. Thr
 ![The shared draft highlights deleted and proposed text beside a pending suggestion and review controls](docs/screenshots/review.png)
 
 ## Quick start
+
+Only the source code is published for now. There is no ready-made Windows installer yet. The research and writing features live in the desktop client, so [build it for Windows](docs/windows-build.md) and connect it to a site you host or already have access to. To look at the Drive alone, run the local trial.
+
+~~~sh
+git clone https://github.com/3532606730-svg/AcademicCloud-OSS.git
+~~~
 
 **Choose the path that fits your setup.** The [deployment and client guide](docs/agent-setup.md) includes commands, expected results and recovery steps for people and coding agents. Give an agent the target and approved scope. Enter passwords, storage credentials and model keys yourself through protected input or configuration files.
 
@@ -77,7 +93,7 @@ Manual reading and writing require no paid model. For questions, choose a local 
 | External sources | Online searches send queries to the selected providers. Federated search is unavailable when the scope is strictly limited to the current page or selection. |
 | Models and OCR | Cloud models receive authorized task content. Cloud OCR may receive an entire PDF. With a local model, site synchronization and external searches can still use the network. |
 
-**How the tools are counted** — In the 0.5.2 beta, the `research-tools-v66` registry contains **102 distinct tools** by name. Of these, 69 read data, 30 propose changes and 3 write data. The assistant discovers tools according to scope and settings. Core checks permissions again at execution. You review proposals for actions that require approval. A given task uses a subset of the registry.
+**How the tools are counted** — In the 0.5.3 beta, the `research-tools-v66` registry contains **102 distinct tools** by name. Of these, 69 read data, 30 propose changes and 3 write data. The assistant discovers tools according to scope and settings. Core checks permissions again at execution. You review proposals for actions that require approval. A given task uses a subset of the registry.
 
 The catalog has **131 source configurations** by unique key. It lists 109 as free, 3 with optional keys and 19 requiring institutional access or a key. A single platform can have several entries. Local bibliographic snapshots are omitted by default. Source configurations do not guarantee availability. Finding a record, opening a link and reading full text are separate capabilities.
 
@@ -87,9 +103,9 @@ The catalog has **131 source configurations** by unique key. It lists 109 as fre
 
 ## Beta observations and limits
 
-These were separate Windows 0.5.2 tests with different materials and tasks.
+These were separate Windows 0.5.2 tests with different materials and tasks. See the [change notes](docs/changes-0.5.3.md) for what 0.5.3 does differently.
 
-- **Parallel reading.** In a local Qwen3.5-4B test, two branches made overlapping requests and each returned a report with page references for its paper. A group supports up to three branches. Concurrency depends on the model and interface. One pause-and-restart test produced no branch reports. Both came back on a repeat run.
+- **Parallel reading.** In a local Qwen3.5-4B test, two branches made overlapping requests and each returned a report with page references for its paper. A group in 0.5.2 had up to three branches. Since 0.5.3 one question can be split into eight, with three running at a time on a local model. Concurrency depends on the model and interface. One pause-and-restart test produced no branch reports. Both came back on a repeat run.
 - **Offline follow-up.** In a separate test, two public papers were cached. After a restart offline, the researcher asked a follow-up question and opened page two from a citation.
 - **Manuscript export.** An edited English manuscript contained 55,458 words. After DOCX export and reopening in Word, all 735 footnotes and 1 endnote matched in text, order and placement in the body. Paper size and layout software can affect pagination.
 
@@ -99,14 +115,14 @@ Search may miss scans without text, and OCR can misread a passage. A page refere
 
 See the [contributor guide](CONTRIBUTING.md) for a code map, test coverage, pre-submission checks and the roadmap.
 
-The project has selected **AGPL-3.0-only** for its own code. Third-party components, models and documents have their own licenses. Redistribution checks are ongoing.
+The project’s own code is licensed under **AGPL-3.0-only**. Third-party components, models and documents have their own licenses. An installer would include LibreOffice and other third-party programs. Their redistribution terms are still being checked, so no installer is published here yet.
 
 I want research groups to decide where their materials live and researchers across disciplines to help shape the tools. A useful example includes one question, a source you can share publicly and the page you expected to find. Developers can also contribute interface documentation, licensing details and reproducible failure cases. Please keep private notes, unpublished drafts and credentials out of reports.
 
 
 ## Build and licensing
 
-This candidate uses a synthetic example in place of the members’ directory. [Local catalogs](backend/src/research-sources/data/README.md) require separate installation. From the root with Node.js 24 and npm 11.19.1, run npm ci --strict-allow-scripts, npm run build and npm test. The included tests cover deployment contracts and optional catalogs only.
+The bundled directory contains a single synthetic entry. [Local catalogs](backend/src/research-sources/data/README.md) require separate installation. From the root with Node.js 24 and npm 11.19.1, run npm ci --strict-allow-scripts, npm run build and npm test. The included tests cover deployment contracts and optional catalogs only.
 
 [Windows](docs/windows-build.md) · [Deployment](deployment/README.md) · [Data](backend/src/research-sources/data/README.md) · [AGPL-3.0-only](LICENSE) · [Third-party notices](legal/THIRD-PARTY-NOTICES.md) · [Source supplements](docs/source-supplements.md)
 

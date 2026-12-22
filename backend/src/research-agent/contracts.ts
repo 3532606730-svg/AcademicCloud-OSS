@@ -364,7 +364,7 @@ export interface AgentRunState {
   pendingApprovalIds: Id[];
   checkpointId: Id | null;
 }
-export const MAX_INVESTIGATION_QUESTIONS = 3;
+export const MAX_INVESTIGATION_QUESTIONS = 8;
 export type InvestigationSummary = { total: number; reported: number; mode?: "parallel" | "serial" };
 export function isInvestigationSummary(value: unknown): value is InvestigationSummary {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;

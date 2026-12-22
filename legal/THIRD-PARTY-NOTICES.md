@@ -1,6 +1,6 @@
 # AcademicCloud · 第三方软件声明与来源
 
-本清单对应 0.5.2 的 npm 运行依赖和合并候选。AcademicCloud 自有代码采用 [GNU AGPL 第 3 版](licenses/AGPL-3.0-only.txt)（AGPL-3.0-only）。第三方作品保留各自的版权、许可及附带说明。本清单不覆盖完整安装程序、宿主系统、外部模型、用户内容或所有原生组件。
+本清单对应 0.5.3 的 npm 运行依赖和合并候选，第三方版本与 0.5.2 相同。AcademicCloud 自有代码采用 [GNU AGPL 第 3 版](licenses/AGPL-3.0-only.txt)（AGPL-3.0-only）。第三方作品保留各自的版权、许可及附带说明。本清单不覆盖完整安装程序、宿主系统、外部模型、用户内容或所有原生组件。
 
 ## 查找和取得原件
 

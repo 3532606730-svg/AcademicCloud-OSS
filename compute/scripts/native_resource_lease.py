@@ -2,6 +2,19 @@
 """Own a lock until explicit native-cleanup acknowledgement. Never log paths."""
 import fcntl, os, signal, stat, sys
 
+ENGINES=(b'llama-server',b'paddle_ocr_sidecar.py')
+
+def engine_running():
+    """Whether an engine of this user is still at work, although the holder of its lock is gone."""
+    for name in os.listdir('/proc'):
+        if not name.isdigit(): continue
+        try:
+            if os.stat('/proc/'+name).st_uid!=os.getuid(): continue
+            with open('/proc/'+name+'/cmdline','rb') as source: arguments=source.read(65536).split(b'\0')
+        except OSError: continue # It ended while we looked.
+        if any(os.path.basename(argument) in ENGINES for argument in arguments[:8]): return True
+    return False
+
 def main():
     if len(sys.argv) != 2: return 20
     path=sys.argv[1]
@@ -12,11 +25,10 @@ def main():
         try: fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
             print('{"status":"busy"}',flush=True);os.close(fd);return 10
-        # A lost holder leaves a durable busy marker even after its OS lock is
-        # released. Never start another engine until cleanup has been verified.
-        previous=os.read(fd,32)
-        if previous not in (b'',b'closed\n'):
-            print('{"status":"failed"}',flush=True);os.close(fd);return 20
+        # A holder that was lost never confirmed its cleanup. Wait while its
+        # engine still runs, then take the lock over: nobody else will reset it.
+        if os.read(fd,32) not in (b'',b'closed\n') and engine_running():
+            print('{"status":"busy"}',flush=True);os.close(fd);return 10
         def state(value):
             os.lseek(fd,0,os.SEEK_SET);os.ftruncate(fd,0);os.write(fd,value);os.fsync(fd)
         state(b'owned\n')

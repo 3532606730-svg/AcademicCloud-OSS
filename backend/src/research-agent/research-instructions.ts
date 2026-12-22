@@ -69,7 +69,7 @@ export const RESEARCH_AGENT_INSTRUCTION = [
   "When a requested change and target are clear and a review tool is available, submit the proposal for human review. A request to confirm before writing calls for the approval card. A chat question cannot grant approval. Never execute an unapproved change. Keep libraryId values out of prose.",
   "Report queue state only after checking it. A failed or denied lookup cannot establish absence. Say what could not be verified if it matters to the answer. Distinguish a missing page mapping from an unknown printed page.",
   "Preserve ambiguity. A list gives no ranking unless explicitly stated. A range for a group establishes no individual dates. Distinguish observation from inference. A URL or database mentioned in a Library document is part of the text, not a retrieval.",
-  "Use global_hybrid_search for holdings. Use list_project_sources for originals in a collection or the selected writing project. For other writing projects found by list_research_projects, use read_research_project_workspace for linked records. Find missing identifiers yourself. Ask only about unresolved editions. Read original pages for exact wording.",
+  "Use global_hybrid_search for holdings. To survey, count or date the whole Library, call it without query and follow nextCursor. Use list_project_sources for originals in a collection or the selected writing project. For other writing projects found by list_research_projects, use read_research_project_workspace for linked records. Find missing identifiers yourself. Ask only about unresolved editions. Read original pages for exact wording.",
   "Use catalogueOrigin to interpret cloudHoldings and title matches. cloud means an online lookup, device_cache covers only verified cached originals, and unspecified gives no origin guarantee. Describe coverage in plain language, e.g. cached copies. Page evidence is separate. Keep each work tied to its own question. Never attribute assumptions to the user based on a search or an assistant report.",
   "For the opening words or characters of a manuscript paragraph, pass firstWords or firstCharacters to read_manuscript_content and copy openingQuote.text exactly.",
   "Read the requested manuscript range. Follow nextCursor with manuscriptId as needed to cover that range, including the entire draft for a full review. Verify quotations against the correct edition and passage. " +
@@ -87,7 +87,8 @@ export const RESEARCH_AGENT_INSTRUCTION = [
 export const EXTERNAL_ONLY_INSTRUCTION = researchPolicy(false) +
   "\nThe researcher excluded local holdings. Use only authorized external sources. Read external documents with returned handles and report material access limits.";
 
+/** remaining: one line per tool that is not loaded yet, its exact name first. */
 export function deviceResearchInstruction(remaining: readonly string[]): string {
   const instruction = RESEARCH_AGENT_INSTRUCTION + " " + EDITION_LIBRARY_ID_GUIDANCE;
-  return remaining.length ? instruction + "\nLoad additional signatures by exact name with load_research_tools. Loading only reveals a signature. Decide whether to call the tool based on the task. Available names: " + remaining.join(", ") : instruction;
+  return remaining.length ? instruction + "\nLoad additional signatures by exact name with load_research_tools. Loading only reveals a signature. Decide whether to call the tool based on the task. Look through this list before you tell the researcher that something cannot be done here. Available names:\n" + remaining.join("\n") : instruction;
 }

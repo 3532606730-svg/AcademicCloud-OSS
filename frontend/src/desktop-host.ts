@@ -283,8 +283,9 @@ export type DesktopModelAllowance = {profileId:string; modelId:string} & (
 );
 export type DesktopBudgetInput = {action:"status"} | {action:"revoke"|"authorize";profileId:string} |
   {action:"approve";profileId:string;maxCalls:number;maxInputTokens:number;maxOutputTokens:number;maxCostMicros:number;hours:number|null};
+/** The amount of money is the limit that people choose. Requests and tokens only stop a runaway loop. */
 export const defaultDeviceAllowance = {
-  maxCalls: 30, maxInputTokens: 6_000_000, maxOutputTokens: 245_760, maxCostMicros: 2_000_000, hours: null,
+  maxCalls: 10_000, maxInputTokens: 1_000_000_000, maxOutputTokens: 100_000_000, maxCostMicros: 2_000_000, hours: null,
 } as const;
 export interface DeviceCoreBridge extends DeviceSyncBridge {
   accountAction?(input: {path: string; body?: string}): Promise<{status: number; body: unknown}>;

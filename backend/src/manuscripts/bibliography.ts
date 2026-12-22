@@ -24,6 +24,9 @@ export interface ResolvedHoldingInfo {
   readonly legacyVersionId: string | null;
 }
 
+/** Stands in for the title of a holding nobody could name. */
+export const UNAVAILABLE_SOURCE_TITLE = "(Unavailable source)";
+
 export function resolveHoldingInfo(
   metadata: Pick<CanonicalMetadataService, "getHoldingSource">,
   actor: AuthenticatedAccount,
@@ -35,7 +38,7 @@ export function resolveHoldingInfo(
     return {
       status: "unavailable",
       detail: null,
-      displayTitle: "(Unavailable source)",
+      displayTitle: UNAVAILABLE_SOURCE_TITLE,
       authors: [],
       year: null,
       currentSourceId: null,

@@ -541,7 +541,8 @@ export function prepareSearch(
   const query = normalizeSearchQuery(rawQuery, mode);
   const queryCompact = mode === "exact" ? query : normalizeForMatch(query);
   const filters = normalizeSearchFilters(rawFilters);
-  if (!queryCompact && !hasFilters(filters)) throw new SearchInputError("empty_query");
+  // Without query or filters an explicit order lists the whole Library. Relevance needs something to compare with.
+  if (!queryCompact && !hasFilters(filters) && (query || rawSort === "relevance")) throw new SearchInputError("empty_query");
   const hasPrivateFilters = !!(filters.favoriteOnly || filters.personalTagId || filters.readingStatus);
   if (hasPrivateFilters && !scope) throw new SearchInputError("invalid_filter");
   const resourceIds = scope?.resourceIds;

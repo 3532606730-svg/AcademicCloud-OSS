@@ -10,7 +10,10 @@ import { withoutReaderReceiptIds } from "./reader-answer.js";
 import { ResearchAgentStoreError, type ResearchAgentPrincipal, type ResearchAgentStore } from "./store.js";
 
 type Recheck = (principal: ResearchAgentPrincipal, previous: AgentRunState, current: AgentRunState, receiptId: string) => void | Promise<void>;
-const MAX_HISTORY_RECEIPTS = 2048;
+const MAX_HISTORY_RECEIPTS = 8192;
+const ENDED = new Set(["completed", "partial", "failed", "cancelled", "expired"]);
+/** Same note as the plain transcript, so that a follow-up such as "continue" knows what was left open. */
+const UNFINISHED = "[This answer was not finished.]";
 
 function record(value: Json): value is { [key: string]: Json } {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -29,7 +32,7 @@ function inheritedWithheldDialogue(checkpoint: Json, withheld: ReadonlySet<strin
   return false;
 }
 
-/** Completed pairs from the private transcript, projected for this run's current authority. */
+/** Earlier questions and answers from the private transcript, projected for this run's current authority. */
 export async function researchDialogue(store: ResearchAgentStore, principal: ResearchAgentPrincipal, current: AgentRunState,
   recheck: Recheck, findActiveProject?: (accountId: string, projectId: string) => { id: string } | undefined,
   authorizeHistory?: (previous: AgentRunState) => Promise<boolean>): Promise<{ history: ProviderStep["messages"]; question: string }> {
@@ -47,12 +50,12 @@ export async function researchDialogue(store: ResearchAgentStore, principal: Res
   let remainingReceipts = MAX_HISTORY_RECEIPTS;
   for (let index = 1; index < questionIndex; index++) {
     const answer = messages[index]!, question = messages[index - 1]!;
-    if (answer.role !== "assistant" || question.role !== "user" || question.turnId !== answer.turnId || !answer.content.trim()) continue;
+    if (answer.role !== "assistant" || question.role !== "user" || question.turnId !== answer.turnId || (answer.state === "complete" && !answer.content.trim())) continue;
     let providerAnswer = answer.content;
     const keep = async () => {
-      if (!answer.runId || answer.state !== "complete" || question.state !== "complete") return false;
+      if (!answer.runId || question.state !== "complete") return false;
       const previous = store.load(principal, answer.runId);
-      if (previous.envelope.submissionReview || previous.envelope.scope.kind === "shared_page" || previous.envelope.scope.kind === "shared_task" || previous.envelope.retainedDesktopOcrId || previous.envelope.devicePageOcr || previous.status !== "completed" || previous.envelope.turnId !== answer.turnId
+      if (previous.envelope.submissionReview || previous.envelope.scope.kind === "shared_page" || previous.envelope.scope.kind === "shared_task" || previous.envelope.retainedDesktopOcrId || previous.envelope.devicePageOcr || !ENDED.has(previous.status) || previous.envelope.turnId !== answer.turnId
         || previous.envelope.conversationId !== envelope.conversationId) return false;
       // Narrow scopes must also exclude broader turns which saw search hits but took no receipts.
       const priorScope = previous.envelope.scope;
@@ -73,13 +76,13 @@ export async function researchDialogue(store: ResearchAgentStore, principal: Res
       // An answer influenced by writing-project memory need not have a document receipt.
       const priorWritingId = previous.envelope.workspace.navigation.researchProjectId;
       if (priorWritingId && priorWritingId !== visibleWritingId) return false;
-      if (previous.envelope.workspace.navigation.manuscriptId !== envelope.workspace.navigation.manuscriptId) return false;
-      const previousWord=previous.envelope.workspace.navigation.word, currentWord=envelope.workspace.navigation.word;
-      // A later invitation can name the same edition. Old answers have no reusable grant.
-      if (previousWord?.editionId || previousWord?.revision !== currentWord?.revision ||
-          previousWord?.reviewId !== currentWord?.reviewId || previousWord?.reviewKind!==currentWord?.reviewKind) return false;
+      // Drafts of one writing project share its conversation, whatever their revision or the passage that was open.
+      if (previous.envelope.workspace.navigation.manuscriptId !== envelope.workspace.navigation.manuscriptId && (!priorWritingId || priorWritingId !== researchProjectId)) return false;
+      // A later invitation can name the same shared edition. Old answers have no reusable grant.
+      if (previous.envelope.workspace.navigation.word?.editionId) return false;
       const receipts = store.receiptIds(principal, answer.runId);
       providerAnswer = withoutReaderReceiptIds(answer.content, receipts);
+      if (previous.status !== "completed") providerAnswer = (providerAnswer.trimEnd() + "\n" + UNFINISHED).trimStart();
       if (receipts.length > remainingReceipts) return false;
       remainingReceipts -= receipts.length;
       if (authorizeHistory && !await authorizeHistory(previous)) return false;
@@ -94,8 +97,10 @@ export async function researchDialogue(store: ResearchAgentStore, principal: Res
       if (!(error instanceof ResearchAgentStoreError || error instanceof ResearchIndexedReadError
         || error instanceof ResearchProjectScopeError || error instanceof ResearchSourceReadError || error instanceof ResearchReadToolError)) throw error;
     }
-    withheld.add(answer.content);
-    withheld.add(providerAnswer);
+    if (answer.content.trim()) {
+      withheld.add(answer.content);
+      withheld.add(providerAnswer);
+    }
   }
   let remaining = RESEARCH_HISTORY_LIMITS.chars;
   let first = pairs.length;

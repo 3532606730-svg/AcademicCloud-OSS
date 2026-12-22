@@ -78,6 +78,11 @@ export type DeviceModelAdmission = (accountId:string,profileId:string,baseUrl:st
 export function deviceCodecRevision(target:ResearchCodecTarget,model:Pick<QualifiedResearchCodecPolicy,"profileId"|"profileRevision"|"credentialRevision"|"dialect"|"modelId">,stream=false) {
   return providerDigest({target:key(target,model),wire:stream ? "device_loopback_chat_stream_v1" : "device_loopback_chat_v1",bound:BYTE_LEVEL_BPE_BOUND_REVISION});
 }
+/** The byte bound for an endpoint without its own rule. It only sizes the step record; usage comes from the provider's reply. */
+export function endpointCodecRevision(target:ResearchCodecTarget,model:Pick<QualifiedResearchCodecPolicy,"profileId"|"profileRevision"|"credentialRevision"|"dialect"|"modelId">,stream:boolean,thinking:boolean) {
+  return providerDigest({ target:key(target,model),ruleEndpoint:endpoint(target.baseUrl),ruleRevision:BYTE_LEVEL_BPE_BOUND_REVISION,
+    qualificationId:TOOL_FREE_QUALIFICATION_ID,codecVersion:RESEARCH_SDK_CODEC_VERSION,stream,thinking });
+}
 type CodecSelection = { source: Readonly<CodecSource>; codecVersion: string; revision: string };
 const CODEC_VERSIONS: Record<AiAgentDialect, string> = {
   openai: RESEARCH_SDK_CODEC_VERSION, anthropic: RESEARCH_SDK_CODEC_VERSION, openai_responses: RESPONSES_CODEC_VERSION, google_gemini: GEMINI_CODEC_VERSION,
@@ -103,7 +108,7 @@ export class ResearchServingCodecs {
   private readonly rules: Readonly<QualifiedResearchAccountingRule>[] = [];
 
   constructor(policies: readonly QualifiedResearchCodecPolicy[] = [], rules: readonly QualifiedResearchAccountingRule[] = [],
-    private readonly deviceModel?: DeviceModelAdmission, private readonly strictDeviceAccounting = false) {
+    private readonly deviceModel?: DeviceModelAdmission) {
     if (policies.length > 100 || rules.length > 100) providerFail("invalid_input");
     for (const policy of policies) {
       for (const id of [policy.accountId,policy.providerId,policy.profileId,policy.revision,policy.codecVersion,policy.qualificationId]) providerId(id);
@@ -160,13 +165,10 @@ export class ResearchServingCodecs {
       && rule.dialect === scope.dialect && endpoint(rule.baseUrl) === at && rule.modelIds.includes(binding.model));
     const rule = at === null ? undefined : (allowStreaming ? matching(true) : undefined) ?? matching(false);
     if (!rule) {
-      if (this.strictDeviceAccounting) return null;
-      // Any OpenAI- or Anthropic-format endpoint runs, with or without tools (Owner, 17 November 2026). The byte bound only sizes the
-      // step record; usage is recorded from the provider's own reply.
+      // Any OpenAI- or Anthropic-format endpoint runs, with or without tools (Owner, 17 November 2026).
       void toolFree;
       if (at === null || (scope.dialect !== "openai" && scope.dialect !== "anthropic")) return null;
-      const revision = providerDigest({ target:modelKey,ruleEndpoint:at,ruleRevision:BYTE_LEVEL_BPE_BOUND_REVISION,
-        qualificationId:TOOL_FREE_QUALIFICATION_ID,codecVersion:RESEARCH_SDK_CODEC_VERSION,stream:allowStreaming,thinking });
+      const revision = endpointCodecRevision(target,scope,allowStreaming,thinking);
       return { source: { modelId:binding.model,dialect:scope.dialect,stream:allowStreaming,upperBound:byteLevelBpeInputBound },
         codecVersion: RESEARCH_SDK_CODEC_VERSION, revision };
     }

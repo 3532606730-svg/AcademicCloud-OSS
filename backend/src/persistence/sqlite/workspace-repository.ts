@@ -1,5 +1,6 @@
 import { catalogueAuthors } from "../../library/catalogue-display.js";
 import type { CollectionItem, EvidenceSourceVersion, PageNote, ReadingState, ReaderProgress, TextHighlight, ResearchCollection, ResourceTag, TagItem, WorkspaceRepository, WorkspaceResource } from "../../workspace/model.js";
+import { MAX_COLLECTIONS_OR_TAGS } from "../../workspace/model.js";
 import { cachedPrepare, type SqliteDatabase } from "./database.js";
 import { DOCUMENT_SOURCE_IDENTITIES } from "./document-source-identity.js";
 
@@ -150,16 +151,18 @@ export class SqliteWorkspaceRepository implements WorkspaceRepository {
     return this.sql(`UPDATE personal_reading_states SET status = ?, important = ?, to_cite = ?, revision = revision + 1, updated_at = ?
       WHERE account_id = ? AND file_id = ? AND revision = ?`).run(state.status, +state.important, +state.toCite, state.updatedAt, accountId, state.resourceId, expectedRevision).changes === 1;
   }
-  listReading(accountId: string, beforeId: string | null, limit: number, activeOnly = false): ReadingState[] {
+  listReading(accountId: string, beforeId: string | null, limit: number, activeOnly = false, resourceIds?: string[]): ReadingState[] {
     // Retain cleared rows for CAS and export, while list pages are filled only
     // with currently authored reading status or flags before applying LIMIT.
-    return this.sql<[string, string | null, string | null, number], ReadingRow>(`SELECT ${readingColumns} FROM personal_reading_states
+    const only = resourceIds ? JSON.stringify(resourceIds) : null;
+    return this.sql<[string, string | null, string | null, string | null, string | null, number], ReadingRow>(`SELECT ${readingColumns} FROM personal_reading_states
       WHERE account_id = ? AND (? IS NULL OR file_id < ?)
+        AND (? IS NULL OR file_id IN (SELECT value FROM json_each(?)))
         ${activeOnly ? "AND (status IS NOT NULL OR important = 1 OR to_cite = 1)" : ""}
-      ORDER BY file_id DESC LIMIT ?`).all(accountId, beforeId, beforeId, limit).map(reading);
+      ORDER BY file_id DESC LIMIT ?`).all(accountId, beforeId, beforeId, only, only, limit).map(reading);
   }
   listCollections(accountId: string): ResearchCollection[] {
-    return this.sql<[string], ResearchCollection>(`SELECT ${collectionColumns} FROM personal_collections c WHERE c.account_id = ? ORDER BY c.created_at DESC, c.id DESC LIMIT 201`).all(accountId);
+    return this.sql<[string], ResearchCollection>(`SELECT ${collectionColumns} FROM personal_collections c WHERE c.account_id = ? ORDER BY c.created_at DESC, c.id DESC LIMIT ${MAX_COLLECTIONS_OR_TAGS + 1}`).all(accountId);
   }
   getCollection(accountId: string, id: string): ResearchCollection | null {
     return this.sql<[string, string], ResearchCollection>(`SELECT ${collectionColumns} FROM personal_collections c WHERE c.account_id = ? AND c.id = ?`).get(accountId, id) ?? null;
@@ -195,7 +198,7 @@ export class SqliteWorkspaceRepository implements WorkspaceRepository {
     return this.sql(`DELETE FROM personal_collection_items WHERE account_id = ? AND collection_id = ? AND file_id = ?`).run(accountId, collectionId, resourceId).changes === 1;
   }
   listTags(accountId: string): ResourceTag[] {
-    return this.sql<[string], ResourceTag>(`SELECT ${tagColumns} FROM personal_tags t WHERE t.account_id = ? ORDER BY t.created_at DESC, t.id DESC LIMIT 201`).all(accountId);
+    return this.sql<[string], ResourceTag>(`SELECT ${tagColumns} FROM personal_tags t WHERE t.account_id = ? ORDER BY t.created_at DESC, t.id DESC LIMIT ${MAX_COLLECTIONS_OR_TAGS + 1}`).all(accountId);
   }
   getTag(accountId: string, id: string): ResourceTag | null {
     return this.sql<[string, string], ResourceTag>(`SELECT ${tagColumns} FROM personal_tags t WHERE t.account_id = ? AND t.id = ?`).get(accountId, id) ?? null;

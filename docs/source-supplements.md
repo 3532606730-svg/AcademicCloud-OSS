@@ -1,8 +1,8 @@
 # 0.5.2 第三方源码附件 / Third-party source supplements
 
-以下文件供发行者与本版本源码、构建说明和[第三方声明](../legal/THIRD-PARTY-NOTICES.md)一并提供。保留各附件的 SHA-256 校验文件。不同版本和平台需重新核对。此处给出待交付的文件名及摘要，公开下载地址须在发布时核验。
+以下文件供发行者与本版本源码、构建说明和[第三方声明](../legal/THIRD-PARTY-NOTICES.md)一并提供。保留各附件的 SHA-256 校验文件。不同版本和平台需重新核对。本仓库目前只发布源码，没有发布安装包，所以这三份附件也还没有公开下载。它们会与将来的安装包一起提供。自行打包分发的人，请按下表和第三方声明中的上游地址取得对应源码。0.5.3 的第三方组件版本与 0.5.2 相同，沿用这三份附件。
 
-Keep the original notices and distribute these files alongside the matching application source and build instructions. These are the expected filenames and digests for this build. Check availability on the distribution site before release.
+Keep the original notices and distribute these files alongside the matching application source and build instructions. This repository currently publishes source code only and no installer, so the three archives are not offered for download yet. They will accompany a future installer. If you distribute your own build, obtain the matching sources from the upstream addresses below and in the notices. Version 0.5.3 uses the same third-party component versions as 0.5.2, so these three archives still apply.
 
 | 文件 / File | 内容 / Contents |
 | --- | --- |

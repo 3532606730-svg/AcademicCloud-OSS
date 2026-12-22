@@ -73,7 +73,7 @@ function scopedInput(run: AgentRunState, name: string, raw: Json): Json {
   const input = raw as Record<string, Json>;
   const word=run.envelope.workspace.navigation.word;
   if (word?.editionId && word.editionId===input.editionId && SHARED_REVIEW_WRITES.has(name) &&
-      (input.sharedId!==word.sharedId || input.expectedRevision!==word.revision)) throw new ResearchToolError("source_changed");
+      input.sharedId!==word.sharedId) throw new ResearchToolError("source_changed");
   if (name === "start_deep_research" && input.useExternalDatabases && !run.envelope.webEnabled) {
     throw new ResearchToolError("tool_not_allowed");
   }
@@ -302,7 +302,7 @@ function buildRawTools(deps: ScholarlyV2AgentDeps, historicalV29 = false, histor
       ["topic", "researchQuestion"], researchInput, () => { throw new ResearchToolError("outcome_unknown"); })
       : writeTool("start_deep_research", historicalV37 ? "deep_research_run_v2" : "deep_research_run_v3",
         historicalV37 ? "Start a private research task and save its report. External database search requires web access. Use evidence tools to read source passages."
-          : "Plan localQueries for the research question. The task searches and saves a source inventory. Use evidence tools for actual reading and synthesis. External search requires web access and sends topic only.",
+          : "Search the library, and external databases if allowed, for a larger research question. Plan localQueries for the research question. The task searches and saves a source inventory. Use evidence tools for actual reading and synthesis. External search requires web access and sends topic only.",
         historicalV37 ? ["topic", "researchQuestion"] : ["topic", "researchQuestion", "localQueries"], researchInput, (ctx, i) => {
           const task = need(deps.deepResearch).enqueueApproved(ctx.authenticatedAccountId, ctx.authRevision, {
             ...(typeof i.projectId === "string" ? { projectId: i.projectId } : {}), topic: String(i.topic),

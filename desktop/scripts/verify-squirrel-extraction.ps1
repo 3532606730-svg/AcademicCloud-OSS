@@ -1,4 +1,4 @@
-#requires -Version 7.0
+#requires -Version 5.1
 # Build-time only. Use the pinned local build dependency, never execute code from a downloaded installer.
 param(
     [Parameter(Mandatory)][string] $InstallerDirectory,
@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory)][string] $Scratch
 )
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 $packages = @(Get-ChildItem -LiteralPath $InstallerDirectory -Filter '*-full.nupkg' -File)
 if ($packages.Count -ne 1) { throw 'Expected one full package.' }
 $package = $packages[0].FullName

@@ -4,6 +4,7 @@ import { isAgentToolName } from "./agent-tool-labels.ts";
 import Markdown, { defaultUrlTransform } from "react-markdown";
 import type { Element, Root } from "hast";
 import remarkGfm from "remark-gfm";
+import { cjkEmphasis } from "./markdown-cjk-emphasis.ts";
 
 // Core issues UUIDs for approvals and receipts. Leave DOI and URL paths alone.
 export const bareUuid = /(?:^|[^\w/#=])[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}\b/iu;
@@ -169,7 +170,7 @@ export function AnswerMarkdown({ text, streaming = false, onOpenSource, approved
 }) {
   const titles = useCitationTitles(text, runId, readPages);
   return <div className="ga-markdown" dir="auto">
-    <Markdown remarkPlugins={[remarkGfm]} rehypePlugins={[[foldSystemFields,{streaming}]]} skipHtml disallowedElements={["img", "input"]}
+    <Markdown remarkPlugins={[remarkGfm, cjkEmphasis]} rehypePlugins={[[foldSystemFields,{streaming}]]} skipHtml disallowedElements={["img", "input"]}
       urlTransform={url => citationTarget(url) ? url : defaultUrlTransform(url)} components={{
         a: ({ children, href }) => {
           const citation = citationTarget(href);

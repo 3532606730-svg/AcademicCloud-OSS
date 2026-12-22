@@ -7,6 +7,7 @@ import { wordSelectionForRead, type VerifiedDraft } from "./word-location.js";
 import { READ_MANUSCRIPT_CONTENT_TOOL } from "./manuscript-tools-contract.js";
 import { usesV40Tools } from "./research-instructions.js";
 import { INVESTIGATE, investigate, investigationPrefix, investigationReads, type InvestigationResult } from "./investigation.js";
+import { refusalForModel } from "./tool-refusal.js";
 import type { ResearchToolRegistry } from "./tool-registry.js";
 import { createHash, randomUUID } from "node:crypto";
 import { bounded } from "../ai-gateway/abort.js";
@@ -15,8 +16,8 @@ import { AiConnectionError } from "../ai-gateway/connection-ports.js";
 import { aiProbeThinkingControl, aiProbeThinkingScope, type AiProbeThinkingScope } from "../ai-gateway/probe-contracts.js";
 import { thinkingModeShape } from "./thinking-admission.js";
 import { isDeepSeekEndpoint, nativeContextTokens } from "./native-output.js";
-import { openAiDeviceModel } from "../model-providers/device-pricing.js";
-import { bindDeviceOcrLibrary, bindEvidenceCard, bindQuotedTranslation, expandFoundPages, modelTools, researchToolsForModel, type InvestigationMode } from "./device-tool-selection.js";
+import { openAiChatShape } from "../model-providers/device-pricing.js";
+import { bindDeviceOcrLibrary, bindEvidenceCard, bindQuotedTranslation, expandFoundPages, LOAD_TOOLS, modelTools, researchToolsForModel, type InvestigationMode } from "./device-tool-selection.js";
 import { fitToContext, scopedHistory, type ScopedTurn } from "./context-budget.js";
 import { AI_AGENT_REQUEST_BYTES, createAiAgentWire, needsDeviceTemplateCheck } from "../ai-gateway/agent-wire.js";
 import type { AiAgentDialect, AiAgentEgressPort } from "../ai-gateway/agent-ports.js";
@@ -44,7 +45,7 @@ import { isStrictEvidenceScope } from "./contracts.js";
 import { advertisedResearchTools, InvestigationInterrupted, ResearchReadPaused, EXTERNAL_ONLY_INSTRUCTION_ID, NO_DOCUMENT_INSTRUCTION_ID, SCOPED_TOOLS_INSTRUCTION_ID } from "./tool-registry.js";
 import { CATALOGUE_DISCOVERY_TOOL, CATALOGUING_STATUS, START_CATALOGUING, READ_LIBRARY_TEXT, START_LIBRARY_TEXT } from "./catalogue-contract.js";
 import { checkedRegistry, parseProviderStep, providerDigest, providerWireDigest, providerFail, providerId, providerInteger, providerJson, providerObject,
-  invalidResponse, providerStepDiagnostic, providerString, PROVIDER_STEP_LIMITS, MAX_STEP_OUTPUT_TOKENS, MAX_THINKING_SIGNATURE, CHAT_REASONING_SIGNATURE, ResearchProviderError, type ResearchCodecTarget, type ResearchNativeCodecState, type ResearchPreparedStep, type ResearchProviderAuthority, type ResearchProviderCodec } from "./provider-model.js";
+  invalidResponse, providerStepDiagnostic, providerString, replyModelIdentity, PROVIDER_STEP_LIMITS, MAX_STEP_OUTPUT_TOKENS, MAX_THINKING_SIGNATURE, CHAT_REASONING_SIGNATURE, ResearchProviderError, type ResearchCodecTarget, type ResearchNativeCodecState, type ResearchPreparedStep, type ResearchProviderAuthority, type ResearchProviderCodec } from "./provider-model.js";
 
 export interface ResearchProviderServicePorts {
   researchMode?: (run: AgentRunState) => InvestigationMode;
@@ -504,6 +505,8 @@ export class ResearchProviderService implements ProviderAdapter {
         } else if (result.ok === false) {
           providerObject(result,["ok","error"]); providerObject(result.error,["code","retry","messageKey"]);
           providerString(result.error.code,128); providerString(result.error.retry,64); providerString(result.error.messageKey,256);
+          // Say what to correct. A bare code makes a model repeat the same call or give up.
+          Object.assign(result, { error: refusalForModel(result.error, call.input, definition.inputSchema, stored.redacted === true) });
         } else providerFail("invalid_input");
         if (signedHistory) {
           const origin = this.ports.steps.call(context.authenticatedAccountId,context.runId,part.callId);
@@ -557,10 +560,15 @@ export class ResearchProviderService implements ProviderAdapter {
       const navigation=step.envelope.workspace.navigation;
       let draft:VerifiedDraft|undefined;
       let verified=false;
-      try { verified=!!await this.ports.verifyWord?.(context.authenticatedAccountId,navigation,afterWrite,blocks=>{draft=blocks;}); }
+      // The researcher may keep writing while a turn runs. Then only access counts and the opening position is no longer sent.
+      let moved=afterWrite;
+      try {
+        verified=!!await this.ports.verifyWord?.(context.authenticatedAccountId,navigation,afterWrite,blocks=>{draft=blocks;});
+        if (!verified && !afterWrite) moved=verified=!!await this.ports.verifyWord?.(context.authenticatedAccountId,navigation,true);
+      }
       catch { providerFail("not_found_or_forbidden"); }
       if (!verified) providerFail("source_changed");
-      if (afterWrite || delegated) delete step.envelope.workspace.navigation.word;
+      if (moved || delegated) delete step.envelope.workspace.navigation.word;
       else if (navigation.word?.anchor && (step.envelope.scope.kind==="auto" ||
           (step.envelope.scope.kind==="project" && !navigation.word.editionId && step.envelope.scope.projectId===navigation.researchProjectId))) {
         for (const result of wordReads.reverse()) {
@@ -577,8 +585,13 @@ export class ResearchProviderService implements ProviderAdapter {
       const { history, question } = await this.ports.readResearchDialogue({ accountId: context.authenticatedAccountId, authRevision: context.authRevision }, run);
       const firstCall = step.messages.findIndex(message => message.parts.some(part => part.kind === "tool_call"));
       const prefix = firstCall < 0 ? step.messages : step.messages.slice(0, firstCall);
-      // Compare the entire inherited prefix: an earlier question can have the same text as the current one.
-      if (providerJson(prefix) !== providerJson([...history, { role: "user", parts: [{ kind: "text", text: question }] }])) providerFail("source_changed");
+      // Earlier turns are projected for the current authority before every step. One that can no longer be shown is left out here.
+      // The question itself never changes, and an earlier question can have the same text as the current one.
+      const inherited: ProviderStep["messages"] = [...history, { role: "user", parts: [{ kind: "text", text: question }] }];
+      if (providerJson(prefix) !== providerJson(inherited)) {
+        if (!prefix.length || providerJson(prefix.at(-1)!) !== providerJson(inherited.at(-1)!)) providerFail("source_changed");
+        step.messages = [...inherited, ...step.messages.slice(prefix.length)];
+      }
     }
     let dialogue: ScopedTurn[] = [];
     if (isStrictEvidenceScope(step.envelope.scope) && [SCOPED_DIALOGUE_INSTRUCTION_ID, SCOPED_TOOLS_INSTRUCTION_ID, NO_DOCUMENT_INSTRUCTION_ID, EXTERNAL_ONLY_INSTRUCTION_ID].includes(step.systemInstructionId)) {
@@ -692,8 +705,9 @@ export class ResearchProviderService implements ProviderAdapter {
     const scoped = { ...context,signal:controller.signal };
     let timer: ReturnType<typeof setTimeout> | undefined;
     const staged: ProviderEvent[] = [], calls: Extract<ProviderEvent,{kind:"tool_call"}>[] = [];
-    let reasoning: Extract<ProviderEvent,{kind:"reasoning"}> | null = null;
+    const reasoning: Extract<ProviderEvent,{kind:"reasoning"}>[] = [];
     let draftStep: string | null = null;
+    let usedCalls: Set<string> | null = null;
     try {
       const initial = this.current(scoped);
       const deadline = initial.run.envelope.budget.deadline;
@@ -727,9 +741,8 @@ export class ResearchProviderService implements ProviderAdapter {
       };
       const authorityDigest = providerDigest(hydrated.step.messages);
       const selectedSearch = usesV40Tools(this.registry.version) && !!step.envelope.workspace.navigation.savedSearchId;
-      const { step: projected, instruction: deviceInstruction, books } = researchToolsForModel({
-        ...hydrated.step, tools: modelTools(hydrated.step.tools, step.envelope, mode,selected.memberDevice===true,this.ports.selectedSourcesOnly?.(selected.run)),
-      }, selected.memberDevice === true, !!siblings);
+      const offered = modelTools(hydrated.step.tools, step.envelope, mode,selected.memberDevice===true,this.ports.selectedSourcesOnly?.(selected.run));
+      const { step: projected, instruction: deviceInstruction, books } = researchToolsForModel({ ...hydrated.step, tools:offered }, selected.memberDevice === true, !!siblings);
       // Only new windowed responses need this clarification. Preserve historical
       // tool descriptions and request digests for completed-step replay.
       const windowed = projected.messages.some(message => message.role === "tool" && message.parts.some(part =>
@@ -754,7 +767,7 @@ export class ResearchProviderService implements ProviderAdapter {
         + (records ? "\nFor a request about saved transcriptions, FIRST call read_classical_transcriptions with fileId set to the literal string current for this open document. Match sourceId and physicalPage in the returned records and read baseText. PDF text, OCR and full-text searches cannot establish what the saved transcription says. An empty result may reflect access limits." : "")
         + (records && projected.tools.some(tool => tool.name === "save_document_translation") ?
           "\nIf a saved transcription supplies the requested text and the user wants a new translation, translate it yourself and propose it via save_document_translation. Do not search for pre-existing translations to create a new one." : "")
-        + (progress.redirect ? "\nRecent calls returned no new evidence. Do not repeat them. Switch now to a different authorized tool or source appropriate to the request. If none can help, stop and tell the user what could not be checked and why. Do not infer absence." : "")
+        + progress.advice
         + standingPreferences(this.ports.executions.findAskPreferences?.(context.authenticatedAccountId)?.text)
         + (siblings ? "" : assistantModeInstruction(step.envelope.workspace))
         + (windowed ? "\nWhen documentsTruncated is true, documents lists only editions in this passage window. matchingDocuments counts all matching editions. Use nextOffset to continue." : "");
@@ -810,7 +823,7 @@ export class ResearchProviderService implements ProviderAdapter {
       if (step.maxOutputTokens > MAX_STEP_OUTPUT_TOKENS) providerFail("invalid_input");
       const request = { dialect:fresh.dialect,modelId:fresh.profile.modelId,nativeBody:prepared.nativeBody,
         ...(fresh.memberDevice && usesV40Tools(this.registry.version) && {deviceBaseUrl:fresh.profile.baseUrl}),
-        standardOpenAiChat: fresh.dialect === "openai" ? openAiDeviceModel(fresh.profile.baseUrl, fresh.profile.modelId)?.chat : undefined,
+        standardOpenAiChat: fresh.dialect === "openai" ? openAiChatShape(fresh.profile.baseUrl, fresh.profile.modelId) : undefined,
         ...(fresh.dialect === "google_gemini" ? { stream:prepared.stream } : {}),
         allowedToolNames:sent.tools.map(tool => tool.name),maxOutputTokens:step.maxOutputTokens,remainingTimeMs:deadlineAt === null ? null : Math.max(1,deadlineAt-this.now().getTime()),
         thinkingControl:aiProbeThinkingControl(fresh.thinkingControl) };
@@ -948,15 +961,27 @@ export class ResearchProviderService implements ProviderAdapter {
               else if (event.kind === "reasoning") { providerObject(event,["kind","text","signature"]);
                 // Signed thinking only from the Anthropic wire; reasoning_content (marked, unsigned) only from the chat-format wire.
                 const chat = event.signature === CHAT_REASONING_SIGNATURE;
-                if (reasoning || (codec.dialect === "anthropic" ? chat : codec.dialect !== "openai" || !chat)) providerFail("invalid_provider_output");
+                if (reasoning.length >= 64 || (codec.dialect === "anthropic" ? chat : codec.dialect !== "openai" || !chat || reasoning.length)) providerFail("invalid_provider_output");
                 providerString(event.text,PROVIDER_STEP_LIMITS.reasoningChars,true); providerString(event.signature,MAX_THINKING_SIGNATURE);
                 if (!event.signature.trim()) providerFail("invalid_provider_output");
-                reasoning = event; }
-              else if (event.kind === "tool_call") { providerObject(event,["kind","callId","name","input"]); providerId(event.callId); providerId(event.name);
-                if (!sent.tools.some(tool => tool.name === event.name)) invalidResponse("tool_unavailable");
+                reasoning.push(event); staged.push(event); }
+              else if (event.kind === "tool_call") { providerObject(event,["kind","callId","name","input"]); providerId(event.name);
+                // A permitted tool may be called before its signature was loaded. Its own parser and permissions still decide.
+                if (!sent.tools.some(tool => tool.name === event.name) && !offered.some(tool => tool.name === event.name)) {
+                  if (siblings || !offered.some(tool => tool.name === LOAD_TOOLS)) invalidResponse("tool_unavailable");
+                  // An unknown name goes back to the model through the loader, which answers that there is no such tool.
+                  event.input = { names:[event.name] }; event.name = LOAD_TOOLS;
+                }
                 if (!obj(event.input)) invalidResponse("tool_shape");
-                if (calls.some(call => call.callId === event.callId)) invalidResponse("duplicate_call");
                 if (calls.length >= PROVIDER_STEP_LIMITS.calls) invalidResponse("tool_limit");
+                // Some services number their calls from zero in every reply, or use another form. Core needs one plain id per run.
+                usedCalls ??= this.ports.steps.callIds(context.authenticatedAccountId,context.runId);
+                if (typeof event.callId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/u.test(event.callId) || usedCalls.has(event.callId)) {
+                  // A provider's own stored state names the call by the provider's id.
+                  if (codec.resumableNativeState) invalidResponse("reused_call");
+                  event.callId = "call_" + providerDigest([admitted.step_id,calls.length]).slice(0,32);
+                }
+                usedCalls.add(event.callId);
                 if (step.envelope.devicePageOcr) {
                   const maxCalls = step.envelope.desktopOcrCatalogue ? 2 : 1;
                   if (calls.length >= maxCalls || calls.some(c => c.name === event.name)
@@ -978,6 +1003,7 @@ export class ResearchProviderService implements ProviderAdapter {
                     ...(event.name === "save_document_translation" && {input: bindQuotedTranslation(hydrated.step, event.input)}),
                   });
                 }
+                staged.push(calls.at(-1)!);
               }
               else if (event.kind === "finish") { providerObject(event,["kind","reason","inputTokens","outputTokens","continuationId"]);
                 if (!["stop","tool_calls","length"].includes(event.reason)) providerFail("invalid_provider_output");
@@ -1019,20 +1045,21 @@ export class ResearchProviderService implements ProviderAdapter {
               return reserve(run,attemptStepId(attempt + 1));
             });
           } catch { throw error; }
-          record = retry; dispatched = false; finish = null; staged.length = 0; calls.length = 0; reasoning = null;
+          record = retry; dispatched = false; finish = null; staged.length = 0; calls.length = 0; reasoning.length = 0; usedCalls = null;
         } finally { controller.signal.removeEventListener("abort",follow); }
       }
       // The attempt that delivered the whole response is the step's settled ledger row.
       const admitted = record as unknown as ResearchModelStepRecord;
       await revalidate();
-      const terminal = finish as Extract<ProviderEvent,{kind:"finish"}> | null;
-      if (!terminal || terminal.inputTokens === null || terminal.outputTokens === null) providerFail("outcome_unknown");
-      if (terminal.continuationId !== null) providerFail("capability_unavailable");
-      if ((calls.length && terminal.reason !== "tool_calls") || (!calls.length && terminal.reason === "tool_calls")) invalidResponse("finish");
-      const historicalCalls = this.ports.steps.callIds(context.authenticatedAccountId,context.runId);
-      if (calls.some(call=>historicalCalls.has(call.callId))) invalidResponse("reused_call");
-      // Signed thinking precedes the answer it belongs to, as the Anthropic wire expects.
-      const events: ProviderEvent[] = [...(reasoning ? [reasoning] : []),...compactText(staged, calls.length ? undefined : hydrated),...calls,terminal];
+      const reported = finish as Extract<ProviderEvent,{kind:"finish"}> | null;
+      if (!reported || reported.inputTokens === null || reported.outputTokens === null) providerFail("outcome_unknown");
+      if (reported.continuationId !== null) providerFail("capability_unavailable");
+      // What the reply contains decides how it goes on. Services disagree about the word for it.
+      if (!calls.length && reported.reason === "tool_calls" && !staged.some(event => event.kind === "text_delta" && event.text.trim())) invalidResponse("finish");
+      const terminal = { ...reported,reason:calls.length ? "tool_calls" as const : reported.reason === "tool_calls" ? "stop" as const : reported.reason };
+      // A tool turn with signed thinking goes back exactly as it came: the service refuses thinking blocks that were moved.
+      const events: ProviderEvent[] = [...(codec.dialect === "anthropic" && reasoning.length && calls.length ? inArrivalOrder(staged)
+        : [...reasoning,...compactText(staged, calls.length ? undefined : hydrated),...calls]),terminal];
       const signed = codec.dialect === "google_gemini" ? codec.takeNativeState?.(prepared) ?? null : null;
       if (codec.dialect === "google_gemini" && (calls.length > 1 || (calls.length === 1 ? signed?.callId !== calls[0]!.callId : signed !== null))) {
         providerFail("invalid_provider_output");
@@ -1045,11 +1072,12 @@ export class ResearchProviderService implements ProviderAdapter {
       this.ports.store.inRunTransaction(scoped,run => {
         assertModel(prepared.stream);
         checkExternalGrants();
-        const totals = this.ports.steps.usage(context.authenticatedAccountId,context.runId), budget=run.envelope.budget;
-        if (terminal.inputTokens! > admitted.input_reservation || terminal.outputTokens! > admitted.output_reservation
-          || totals.input-admitted.input_reservation+terminal.inputTokens! > budget.maxInputTokens
-          || totals.output-admitted.output_reservation+terminal.outputTokens! > budget.maxOutputTokens || totals.tools+calls.length > budget.maxToolCalls) providerFail("budget_exhausted");
-        if (!this.ports.steps.finish(admitted,{state:"completed",reason:null,input:terminal.inputTokens,output:terminal.outputTokens,tools:calls.length,now:this.now().toISOString()},step.envelope.devicePageOcr ? undefined : events)) providerFail("outcome_unknown");
+        // The reply is paid for. Its real usage is recorded, and a used-up budget refuses the next request instead.
+        const totals = this.ports.steps.usage(context.authenticatedAccountId,context.runId);
+        if (totals.tools+calls.length > run.envelope.budget.maxToolCalls) providerFail("budget_exhausted");
+        const answered = codec.replyModel?.(sendable) ?? null;
+        if (!this.ports.steps.finish(admitted,{state:"completed",reason:null,input:terminal.inputTokens,output:terminal.outputTokens,tools:calls.length,now:this.now().toISOString(),
+          providerError:answered && answered !== admitted.model_id ? replyModelIdentity(answered) : null},step.envelope.devicePageOcr ? undefined : events)) providerFail("outcome_unknown");
         // Native state belongs to the ledger row that delivered it, which is the retry row when the first attempt dropped.
         if (signed && history) this.ports.nativeContinuity!.record(scoped,{stepId:admitted.step_id,attemptId:admitted.attempt_id,history,state:signed});
       });
@@ -1085,6 +1113,15 @@ export class ResearchProviderService implements ProviderAdapter {
       if (timer) clearTimeout(timer); context.signal.removeEventListener("abort",abort); release?.();
     }
   }
+}
+function inArrivalOrder(events: readonly ProviderEvent[]): ProviderEvent[] {
+  const kept: ProviderEvent[] = [];
+  for (const event of events) {
+    const last = kept.at(-1);
+    if (event.kind === "text_delta" && last?.kind === "text_delta") kept[kept.length - 1] = { kind:"text_delta",text:last.text + event.text };
+    else if (event.kind !== "text_delta" || event.text) kept.push(event);
+  }
+  return kept;
 }
 function compactText(events: readonly ProviderEvent[], evidence?: {citations:ReadonlyMap<string,string>;passages:ReadonlyMap<string,string|null>}): ProviderEvent[] {
   const text = events.filter((event): event is Extract<ProviderEvent,{kind:"text_delta"}> => event.kind === "text_delta").map(event=>event.text).join("");
