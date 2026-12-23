@@ -21,30 +21,32 @@ export class ResearchModelStepRepository {
     return this.database.prepare<[string,string,string],ResearchModelStepRecord>("SELECT * FROM research_agent_model_steps WHERE account_id=? AND run_id=? AND step_id=?")
       .get(accountId,runId,stepId) ?? null;
   }
-  /** Only the new owner of this read group may retire an abandoned lane. Sent requests keep their full hold. */
-  retireInvestigation(accountId: string, runId: string, prefix: string, epoch: number, now: string) {
+  /** A new lease ends the requests an earlier one left open, for example when the app was closed. Sent requests keep their full hold. */
+  retire(accountId: string, runId: string, epoch: number, now: string) {
     this.database.prepare(`UPDATE research_agent_model_steps SET
       state=CASE WHEN state='reserved' THEN 'failed' ELSE 'outcome_unknown' END,
       reason_code='outcome_unknown', finished_at=?,
       input_tokens=CASE WHEN state='reserved' THEN 0 ELSE NULL END,
       output_tokens=CASE WHEN state='reserved' THEN 0 ELSE NULL END
-      WHERE account_id=? AND run_id=? AND step_id GLOB ? AND lease_epoch<?
+      WHERE account_id=? AND run_id=? AND lease_epoch<?
       AND (state='dispatched' OR (state='reserved' AND dispatched_at IS NULL))`)
-      .run(now,accountId,runId,prefix+"*",epoch);
+      .run(now,accountId,runId,epoch);
   }
+  /** An attempt that cost nothing is not a step. A lost reply to a delegated reading keeps its full hold, but nothing waits for it. */
   usage(accountId: string, runId: string, activeLeaseEpoch?: number, siblingAttempts?: ReadonlySet<string>): { steps: number; input: number; output: number; tools: number; unresolved: number } {
     const epoch = activeLeaseEpoch ?? null;
-    return this.database.prepare<[string, number | null, number | null, string, string],{ steps: number; input: number; output: number; tools: number; unresolved: number }>(`SELECT count(*) AS steps,
+    return this.database.prepare<[string, number | null, number | null, string, string],{ steps: number; input: number; output: number; tools: number; unresolved: number }>(`SELECT
+      coalesce(sum(CASE WHEN state='failed' AND input_tokens=0 AND output_tokens=0 THEN 0 ELSE 1 END),0) AS steps,
       coalesce(sum(CASE WHEN state='outcome_unknown' THEN max(coalesce(input_tokens,input_reservation),input_reservation) ELSE coalesce(input_tokens,input_reservation) END),0) AS input,
       coalesce(sum(CASE WHEN state='outcome_unknown' THEN max(coalesce(output_tokens,output_reservation),output_reservation) ELSE coalesce(output_tokens,output_reservation) END),0) AS output,
       coalesce(sum(tool_calls),0) AS tools,
-      coalesce(sum(CASE WHEN (state IN ('reserved','dispatched') AND attempt_id NOT IN (SELECT value FROM json_each(?))) OR (state='outcome_unknown' AND (? IS NULL OR lease_epoch>=?)) THEN 1 ELSE 0 END),0) AS unresolved
+      coalesce(sum(CASE WHEN (state IN ('reserved','dispatched') AND attempt_id NOT IN (SELECT value FROM json_each(?))) OR (state='outcome_unknown' AND step_id NOT GLOB 'investigate-*' AND (? IS NULL OR lease_epoch>=?)) THEN 1 ELSE 0 END),0) AS unresolved
       FROM research_agent_model_steps WHERE account_id=? AND run_id=?`).get(JSON.stringify([...(siblingAttempts ?? [])]), epoch, epoch, accountId, runId)!;
   }
-  reserve(r: ResearchModelStepRecord, localBranch = 0): void {
+  reserve(r: ResearchModelStepRecord, branch = 0): void {
     // Omit default values so older ledgers can still reserve steps without these features.
     const columns: string[] = [], values: number[] = [];
-    if (localBranch !== 0) { columns.push("local_branch"); values.push(localBranch); }
+    if (branch !== 0) { columns.push("research_branch"); values.push(branch); }
     if (r.context_window_tokens != null) { columns.push("context_window_tokens"); values.push(r.context_window_tokens); }
     this.database.prepare(`INSERT INTO research_agent_model_steps(run_id,step_id,account_id,profile_id,profile_revision,credential_revision,approval_revision,
       lease_epoch,attempt_id,request_digest,codec_version,token_bound_revision,dialect,model_id,streaming,input_reservation,output_reservation,
@@ -70,12 +72,12 @@ export class ResearchModelStepRepository {
       .get(accountId,runId,stepId);
     return row ? JSON.parse(row.output_json) as ProviderEvent[] : null;
   }
-  call(accountId: string, runId: string, callId: string): Extract<ProviderEvent, {kind:"tool_call"}> | null {
-    const row = this.database.prepare<[string,string,string],{ event: string }>(`SELECT part.value AS event
+  /** Every tool call of a run as the model wrote it. */
+  calls(accountId: string, runId: string): Map<string, Extract<ProviderEvent, {kind:"tool_call"}>> {
+    const rows = this.database.prepare<[string,string],{ event: string }>(`SELECT part.value AS event
       FROM research_agent_model_step_outputs AS output,json_each(output.output_json) AS part
-      WHERE output.account_id=? AND output.run_id=? AND json_extract(part.value,'$.kind')='tool_call'
-      AND json_extract(part.value,'$.callId')=?`).get(accountId,runId,callId);
-    return row ? JSON.parse(row.event) as Extract<ProviderEvent, {kind:"tool_call"}> : null;
+      WHERE output.account_id=? AND output.run_id=? AND json_extract(part.value,'$.kind')='tool_call'`).all(accountId,runId);
+    return new Map(rows.map(row => JSON.parse(row.event) as Extract<ProviderEvent, {kind:"tool_call"}>).map(event => [event.callId, event]));
   }
   callIds(accountId: string, runId: string): Set<string> {
     const rows = this.database.prepare<[string,string],{ id: string }>(`SELECT json_extract(part.value,'$.callId') AS id

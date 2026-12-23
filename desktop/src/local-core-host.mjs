@@ -17,6 +17,31 @@ import { validLoginName } from "./offline-access.mjs";
 
 const day = 24 * 60 * 60 * 1000;
 const folderOperations = ["folder.scope","folder.set","folder.status","folder.import","folder.stop"];
+// What a request waits for. Reads run side by side. Changes keep the order in which the interface made them, and whatever is asked
+// after a change sees it. Work that waits for an outside answer (slow) holds nothing up except the next of its own kind (only).
+const sharedRoute = /^\/api\/(?:shared-projects|shared-manuscripts|member-discussions)(?:\/|$)/u;
+const readingPosts = /^\/api\/(?:scholarly\/corpus\/search$|device-library\/)/u;
+const outsideRoutes = [
+  [/^\/api\/ai-gateway\/ocr-review$/u, "decision"],
+  [/^\/api\/research-agent\/mcp-servers\/[^/]+\/(?:discover|call)$/u, "mcp"],
+  [/^\/api\/search\/global$/u, "search"],
+  [/^\/api\/search\/semantic\/rebuild$/u, "index"],
+  [/^\/api\/ai-gateway\/(?:providers\/[^/]+\/discover|models\/[^/]+\/check-local|profiles\/[^/]+\/probes)$/u],
+  [/^\/api\/research-sources\/(?:federated-search|search|web\/read|public-web\/search|accounts\/[^/]+\/test)$/u],
+  [/^\/api\/subscriptions\/[^/]+\/check$/u],
+];
+const outsideMethods = { "native.ocrDecision": "decision", "sync.run": "sync", "sync.resolveConflict": "sync", "budget.update": "budget",
+  "folder.set": "folder", "folder.status": "folder", "folder.import": "folder", "folder.stop": "folder" };
+const sideBySide = 6, waitingLimit = 64;
+function roadOf(method, payload) {
+  if (method !== "core.request") return { place: "device", only: outsideMethods[method], slow: Object.hasOwn(outsideMethods, method),
+    change: method === "native.desktopOcr" || overlayRecoveries.includes(method) };
+  const path = String(payload?.path).split("?")[0], place = sharedRoute.test(path) ? "cloud" : "device";
+  if (payload?.method === "GET" || readingPosts.test(path)) return { place };
+  const outside = payload?.method === "POST" && outsideRoutes.find(([route]) => route.test(path));
+  return outside ? { place, only: outside[1], slow: true } : { place, change: true };
+}
+
 const overlayReads = ["notes.list","highlights.list","evidence.destinations","citation.generate"];
 const overlayRecoveries = ["notes.recover","highlights.recover","evidence.recover"];
 const denied = () => ({ ok: false, code: "not_authorized" });
@@ -128,16 +153,20 @@ async function projectGrants(library,authority,targets,current) {
   return grants;
 }
 
+const servicePath = /^\/api\/ocr-services\/([A-Za-z0-9_-]{1,140})\/test$/u;
+
 export class DesktopLocalCoreHost {
   #generation = 0;
   #lifetime = new AbortController();
   #current = null;
-  #queue = [];
+  #opening = null;
+  #traffic = [];
+  #held = false;
   #searches = new Map();
-  #running = false;
   #verified = null;
+  #verifying = null;
 
-  constructor({ rootDir, origin, access, storage, trustedFrame, cookieHeader, deviceLibrary, confirmModelBudget, confirmMcp, checkWordFonts,
+  constructor({ rootDir, origin, access, storage, trustedFrame, cookieHeader, deviceLibrary, confirmModelBudget, confirmMcp, confirmOcrService, checkWordFonts,
     fetchImpl = globalThis.fetch, processOptions = {}, now = Date.now,
     offlineNotesFrame = () => false, legacyNotes, legacyHighlights, legacyEvidence, createProcess = options => new DesktopLocalCoreProcess(options) }) {
     this.rootDir = rootDir;
@@ -149,6 +178,7 @@ export class DesktopLocalCoreHost {
     this.deviceLibrary = deviceLibrary;
     this.confirmModelBudget = confirmModelBudget;
     this.confirmMcp = confirmMcp;
+    this.confirmOcrService = confirmOcrService;
     this.checkWordFonts = checkWordFonts;
     this.now = now;
     this.trustedFrame = trustedFrame;
@@ -161,6 +191,9 @@ export class DesktopLocalCoreHost {
     this.createProcess = createProcess;
     this.lease = new SealedJsonStore(join(rootDir, "workstation-grant.v1"), storage, 8192, () => ({ grant: null }),
       state => !!state && Object.hasOwn(state, "grant") && validLease(state.grant));
+    // Which recognition services may receive pages, by account, service and address. Another address asks again.
+    this.ocrConsent = new SealedJsonStore(join(rootDir, "ocr-services.v1"), storage, 65_536, () => ({ allowed: [] }),
+      state => Array.isArray(state?.allowed) && state.allowed.length <= 500 && state.allowed.every(key => typeof key === "string" && /^[a-f0-9]{64}$/u.test(key)));
   }
 
   #frameAllowed(event, method) {
@@ -177,6 +210,20 @@ export class DesktopLocalCoreHost {
       return cached.authority;
     }
     if (!frameAllowed(event) || generation !== this.#generation) return null;
+    if (refresh) return this.#verifyAccount(event, generation, frameAllowed);
+    // Ordinary requests that arrive together share one check.
+    if (this.#verifying?.generation === generation) {
+      const authority = await this.#verifying.answer.catch(() => null);
+      if (!frameAllowed(event) || generation !== this.#generation) return null;
+      if (authority) return authority;
+    }
+    const check = { generation, answer: this.#verifyAccount(event, generation, frameAllowed) };
+    this.#verifying = check;
+    try { return await check.answer; }
+    finally { if (this.#verifying === check) this.#verifying = null; }
+  }
+
+  async #verifyAccount(event, generation, frameAllowed) {
     this.#verified = null;
     const observed = await this.access.observeAccountConnection();
     const { binding } = observed;
@@ -216,7 +263,8 @@ export class DesktopLocalCoreHost {
     let authority;
     try { authority = await this.#authorize(event, generation, ocrReview || !!citation || (sharedRequest && this.#verified?.authority.state === "offline") || ["session", "status", "sync.run", "budget.update", "citation.generate", ...overlayRecoveries].includes(method), frameAllowed); } catch { return denied(); }
     if (!authority) {
-      if (generation === this.#generation) this.#closeProcess();
+      // A window closed meanwhile ends its own request. Only a lost identity ends the work of the others.
+      if (generation === this.#generation && frameAllowed(event)) this.#closeProcess();
       return denied();
     }
     const current = async () => {
@@ -314,10 +362,21 @@ export class DesktopLocalCoreHost {
       }
       const databasePath = localCoreDatabasePath(this.rootDir, this.origin, authority.accountId);
       const budgets = new DeviceModelBudgets(databasePath, this.storage, this.now);
-      if (!this.#current) {
-        const vaultKey = await deviceVaultKey(databasePath, this.storage);
-        const modelPolicies = await budgets.current(authority.accountId, this.origin);
+      // The database has one core and one key. Requests that arrive while it starts wait for it.
+      do {
+        while (this.#opening) await this.#opening;
         if (!await current()) return denied();
+      } while (this.#opening);
+      if (!this.#current) {
+        const opening = Promise.withResolvers();
+        this.#opening = opening.promise;
+        let vaultKey, modelPolicies;
+        try {
+          vaultKey = await deviceVaultKey(databasePath, this.storage);
+          modelPolicies = await budgets.current(authority.accountId, this.origin);
+          if (!await current()) return denied();
+        } finally { this.#opening = null; opening.resolve(); }
+        // Nothing is awaited until the process exists, so those waiting find it.
         const modelAuthority = async (refresh=false) => {
           // Settings may have started this child. Paid steps must follow the actual workspace
           // frame that submitted or resumed the run, even after the settings window closes.
@@ -441,18 +500,23 @@ export class DesktopLocalCoreHost {
             return await authorizeModel() ? cached ?? null : null;
           }
           if (["library_scope", "catalogue_page", "holdings_search", "library_text_states", "source_locator", "reader_page", "indexed_passages"].includes(kind)) {
-            const confirmed=await readAgentLibrary(kind,input,connection);
+            let confirmed=await readAgentLibrary(kind,input,connection), account=verified;
+            // When the account service answers again, only this one request was lost and is sent once more.
+            for (let again=0; confirmed?.unreachable && again<2; again++) {
+              account=await modelAuthority(true);
+              if (account?.state!=="online" || signal?.aborted) break;
+              confirmed=await readAgentLibrary(kind,input,{...connection,authority:account});
+            }
             const deviceLibrary=this.deviceLibrary?.();
             // A cached online observation may predate a disconnect. Only a fresh
             // offline account lease may reopen the cached edition. HTTP denials
             // and indeterminate account state cannot authorize a local read.
             if (confirmed?.unreachable && (selectedScope || kind==="reader_page" || kind==="indexed_passages")) {
-              const offline=await modelAuthority(true);
-              if (offline?.state!=="offline" || !deviceLibrary || signal?.aborted || input?.sharedOnly) return null;
-              this.#verified={authority:offline,checkedAt:this.now()};
+              if (account?.state!=="offline" || !deviceLibrary || signal?.aborted || input?.sharedOnly) return null;
+              this.#verified={authority:account,checkedAt:this.now()};
               const result=kind==="reader_page"
-                ? await deviceLibrary.readNativePage(offline,null,input?.page,signal,input)
-                : await deviceLibrary.agentEvidence(offline,kind,input,{...connection,authority:offline});
+                ? await deviceLibrary.readAgentPage(account,null,input?.page,signal,input)
+                : await deviceLibrary.agentEvidence(account,kind,input,{...connection,authority:account});
               return await authorizeModel() ? result : null;
             }
             if (kind==="indexed_passages" && deviceLibrary && !input?.sharedOnly && emptySharedPassages(confirmed?.window,input)) {
@@ -464,10 +528,9 @@ export class DesktopLocalCoreHost {
               // The device can verify individual editions, but cannot establish Library-wide coverage.
               return input.source || input.documentId ? cached : {...cached,partial:true};
             }
-            if (kind!=="reader_page" || !deviceLibrary) return confirmed;
-            if (verified.state !== "offline" && confirmed?.page !== null) return confirmed;
+            if (kind!=="reader_page" || !deviceLibrary || (verified.state!=="offline" && confirmed?.page===undefined)) return confirmed;
             if (!await authorizeModel()) return null;
-            const page=await deviceLibrary.readNativePage(verified,confirmed,input?.page,signal,input);
+            const page=await deviceLibrary.readAgentPage(verified,confirmed,input?.page,signal,input);
             return await authorizeModel() ? page : null;
           }
           if(kind==="named_task"){
@@ -570,7 +633,8 @@ export class DesktopLocalCoreHost {
           clearInterval(watch);
           signal.removeEventListener("abort",cancel);
           delete owner.ocrCurrent;
-          owner.modelEvent=previousEvent;
+          // A turn started meanwhile keeps its own window.
+          if (owner.modelEvent===event) owner.modelEvent=previousEvent;
         }
       }
       if (method === "native.ocrDecision") {
@@ -626,7 +690,9 @@ export class DesktopLocalCoreHost {
         if (method === "budget.update") {
           const confirm = (zh, en) => this.confirmModelBudget(event, zh, en, payload.action === "authorize");
           const result = await budgets.update({ accountId:authority.accountId, origin:this.origin, input:payload, registry:registry.body, confirm, current });
-          if (result.changed) this.#closeProcess();
+          // A new allowance reaches the running core. Taking one back ends work under way at once, after the quick requests beside it.
+          if (result.changed && (payload.action === "revoke" || !await runtime.call("model-policies", await budgets.current(authority.accountId, this.origin)).catch(() => false)))
+            await this.#replaceProcess(runtime);
         }
         const value = (await budgets.current(authority.accountId,this.origin,registry.body,true)).map(({profileId,modelId,expiresAt,unlimited,needsReauthorization,maxCalls,maxCostMicros,maxInputTokens,maxOutputTokens}) =>
           unlimited === true ? {profileId,modelId,expiresAt:null,unlimited:true} : {profileId,modelId,expiresAt,maxCalls,maxCostMicros,maxInputTokens,maxOutputTokens,...(needsReauthorization && {needsReauthorization:true})});
@@ -792,7 +858,7 @@ export class DesktopLocalCoreHost {
           return await current() ? {ok:true,value} : denied();
         }
       }
-      if (library && typeof payload?.path === "string" && /^\/api\/(?:projects\/|evidence\/|scholarly\/(?:knowledge-graph|backlinks|links)(?:\?|$)|manuscripts\/[A-Za-z0-9_-]{1,128}\/bibliography(?:\?|$)|research-projects\/[A-Za-z0-9_-]{1,128}\/deliverable-bundle(?:\?|$))/u.test(payload.path)) {
+      if (library && typeof payload?.path === "string" && /^\/api\/(?:projects\/|evidence\/|scholarly\/(?:knowledge-graph|backlinks|links)(?:\?|$)|manuscripts\/[A-Za-z0-9_-]{1,128}\/bibliography(?:\?|$)|research-projects\/[A-Za-z0-9_-]{1,128}\/(?:deliverable-bundle|integrity-check)(?:\?|$))/u.test(payload.path)) {
         const targets = await runtime.call("project-targets",payload);
         if (Array.isArray(targets) && targets.length) {
           const grants = await projectGrants(library,authority,targets,current);
@@ -927,6 +993,8 @@ export class DesktopLocalCoreHost {
         this.#searches.set(searchId, {frame:event.senderFrame, controller});
         return this.#enqueue(event, method, payload, controller.signal).finally(() => this.#searches.delete(searchId));
       }
+      const tested = payload.method === "POST" && servicePath.exec(payload.path);
+      if (tested && Object.keys(payload).every(key=>["method","path","body"].includes(key))) return this.#testOcrService(event, tested[1]);
       const cancel=this.#current && payload.method==="POST" && /^\/api\/research-agent\/runs\/([A-Za-z0-9_-]{1,128})\/cancel$/u.exec(payload.path);
       if (cancel && Object.keys(payload).every(key=>["method","path","body"].includes(key))) {
         return this.#execute(event,method,payload,this.#generation,cancel[1]);
@@ -942,6 +1010,57 @@ export class DesktopLocalCoreHost {
     return result.ok ? result.value : null;
   }
 
+  /**
+   * A recognition service of the account for one job. It is looked up through the queue, which also opens the core. Its pages then travel
+   * beside the queue, so that a slow service never holds up the rest of the interface.
+   */
+  async openOcrService(event, id) {
+    if (!this.trustedFrame(event)) return { code: "service_missing" };
+    const listed = await this.#enqueue(event, "core.request", { method: "GET", path: "/api/ocr-services" });
+    if (!listed.ok) return { code: listed.code === "not_authorized" ? "source_unavailable" : listed.code };
+    const service = listed.value.statusCode === 200 && listed.value.body?.services?.find(item => item.id === id);
+    if (!service) return { code: "service_missing" };
+    if (!service.ready) return { code: "service_key_missing" };
+    const accountId = this.#current?.accountId;
+    if (!accountId) return { code: "source_unavailable" };
+    const consent = createHash("sha256").update(JSON.stringify([this.origin, accountId, service.id, service.baseUrl])).digest("hex");
+    if (!(await this.ocrConsent.read().catch(() => ({ allowed: [] }))).allowed.includes(consent)) {
+      if (!await this.confirmOcrService?.(event, service) || !this.trustedFrame(event)) return { code: "service_declined" };
+      // If the answer cannot be kept, the next job asks again.
+      await this.ocrConsent.update(state => { state.allowed = [...state.allowed.filter(key => key !== consent), consent].slice(-500); return true; });
+    }
+    return { ...service, read: (image, granted, signal) => this.#ocrServicePage(event, accountId, { serviceId: service.id, image }, granted, signal) };
+  }
+
+  async #testOcrService(event, id) {
+    const status = await this.#enqueue(event, "status");
+    if (!status.ok) return status;
+    const accountId = this.#current?.accountId;
+    if (!accountId) return denied();
+    const signal = AbortSignal.any([this.#lifetime.signal, AbortSignal.timeout(300_000)]);
+    const value = await this.#ocrServicePage(event, accountId, { serviceId: id }, async () => true, signal);
+    if (value.code === "source_unavailable") return denied();
+    const { ok, code, detail, ...body } = value;
+    return { ok: true, value: ok ? { statusCode: 200, body } : { statusCode: 422, body: { error: code, ...(detail && { detail }) } } };
+  }
+
+  async #ocrServicePage(event, accountId, input, granted, signal) {
+    // Saving a model allowance or signing in again replaces the core while a book is being read.
+    if (!this.#current || this.#current.runtime.closed) await this.#enqueue(event, "status");
+    const owner = this.#current, generation = this.#generation;
+    const allowed = async () => !signal.aborted && this.trustedFrame(event) && generation === this.#generation && owner?.accountId === accountId
+      && this.now() < owner.expiresAt && await this.access.isCurrentBinding(owner.key) && await granted() && !signal.aborted;
+    if (!await allowed()) return { ok: false, code: signal.aborted ? "aborted" : "source_unavailable" };
+    const pageId = randomUUID();
+    const cancel = () => { void owner.runtime.call("ocr-service-cancel", { pageId }).catch(() => {}); };
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      const value = await owner.runtime.call("ocr-service-page", { pageId, ...input });
+      return await allowed() ? value : { ok: false, code: signal.aborted ? "aborted" : "source_unavailable" };
+    } catch { return { ok: false, code: signal.aborted ? "aborted" : "service_unreachable" }; }
+    finally { signal.removeEventListener("abort", cancel); }
+  }
+
   // Called only by Electron main after the native worker has measured the saved pages.
   async desktopOcrActuator(event,bindingKey,proposalId,action,body) {
     if (!this.trustedFrame(event) || typeof bindingKey !== "string" || !validId(proposalId) ||
@@ -952,32 +1071,53 @@ export class DesktopLocalCoreHost {
   }
 
   #enqueue(event,method,payload,searchSignal) {
-    if (this.#queue.length + Number(this.#running) >= 16) return Promise.resolve({ ok: false, code: "device_core_busy" });
+    if (this.#traffic.length >= waitingLimit) return Promise.resolve({ ok: false, code: "device_core_busy" });
     const generation = this.#generation;
     const {promise, resolve, reject} = Promise.withResolvers();
+    const entry = { ...roadOf(method, payload), started: false, done: promise };
+    const leave = () => {
+      this.#traffic.splice(this.#traffic.indexOf(entry), 1);
+      this.#advance();
+    };
     const cancel = () => {
-      const index = this.#queue.indexOf(start);
-      if (index === -1) return;
-      this.#queue.splice(index, 1);
+      if (entry.started) return;
       resolve(denied());
+      leave();
     };
-    const start = async () => {
+    entry.start = async () => {
+      entry.started = true;
       searchSignal?.removeEventListener("abort", cancel);
-      try {
-        resolve(await this.#execute(event, method, payload, generation, undefined, searchSignal));
-      } catch (error) { reject(error); }
+      try { resolve(await this.#execute(event, method, payload, generation, undefined, searchSignal)); }
+      catch (error) { reject(error); }
+      finally { leave(); }
     };
-    this.#queue.push(start);
+    this.#traffic.push(entry);
     searchSignal?.addEventListener("abort", cancel, {once:true});
-    if (!this.#running) void this.#drain();
+    this.#advance();
     return promise;
   }
 
-  async #drain() {
-    this.#running = true;
+  #advance() {
+    let quick = this.#traffic.filter(entry => entry.started && !entry.slow).length;
+    for (const [index, entry] of [...this.#traffic].entries()) {
+      if (this.#held) return;
+      if (entry.started || !this.#traffic.includes(entry) || (!entry.slow && quick >= sideBySide)) continue;
+      if (this.#traffic.slice(0, this.#traffic.indexOf(entry)).some(earlier => (entry.only && earlier.only === entry.only) || (earlier.change && earlier.place === entry.place))) continue;
+      if (!entry.slow) quick++;
+      void entry.start();
+    }
+  }
+
+  async #replaceProcess(runtime) {
+    this.#held = true;
     try {
-      while (this.#queue.length) await this.#queue.shift()();
-    } finally { this.#running = false; }
+      await Promise.race([Promise.allSettled(this.#traffic.filter(entry => entry.started && !entry.slow).map(entry => entry.done)),
+        new Promise(resolve => setTimeout(resolve, 5_000).unref?.())]);
+      if (this.#current?.runtime === runtime) this.#closeProcess();
+    } finally {
+      this.#held = false;
+      this.#advance();
+    }
   }
 
   #closeProcess() {

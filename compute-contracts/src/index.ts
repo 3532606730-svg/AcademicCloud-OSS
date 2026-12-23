@@ -21,6 +21,7 @@ export type DerivedComputeErrorCode = (typeof DERIVED_COMPUTE_ERROR_CODES)[numbe
 
 export * from "./ocr.js";
 export * from "./ocr-engine.js";
+export * from "./ocr-services.js";
 
 export interface DerivedComputeDispatchJob {
   id: string;

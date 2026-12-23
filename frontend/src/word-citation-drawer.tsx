@@ -21,7 +21,7 @@ export interface WordCitationContext {
 }
 
 /** Insert the complete citation in one undo step. A text selection is never overwritten. */
-function insertCitation(editor: Editor, doc: ManuscriptDocumentV1, result: CitationInsertion) {
+export function insertCitation(editor: Editor, doc: ManuscriptDocumentV1, result: CitationInsertion) {
   const { state, view, schema } = editor;
   const { $to } = state.selection;
   const tr = closeHistory(state.tr);

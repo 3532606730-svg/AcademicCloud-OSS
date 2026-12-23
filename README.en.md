@@ -67,7 +67,7 @@ A shipment of tea leaves Hankou, arrives in Shanghai and sails on to London. Thr
 
 ## Quick start
 
-Only the source code is published for now. There is no ready-made Windows installer yet. The research and writing features live in the desktop client, so [build it for Windows](docs/windows-build.md) and connect it to a site you host or already have access to. To look at the Drive alone, run the local trial.
+This repository publishes the source code only, without a Windows installer. The research and writing features live in the desktop client, so [build it for Windows](docs/windows-build.md) and connect it to a site you host or already have access to. To look at the Drive alone, run the local trial.
 
 ~~~sh
 git clone https://github.com/3532606730-svg/AcademicCloud-OSS.git
@@ -91,7 +91,7 @@ Manual reading and writing require no paid model. For questions, choose a local 
 | Windows client and local Core | The interface and assistant share research tools. Read cached material and search local indexes offline. A working local model also supports some offline questions. |
 | Site Core | Manages accounts, collection permissions and synchronization. The database stores records and object storage holds original files. Each server has its own sign-in and search scope. |
 | External sources | Online searches send queries to the selected providers. Federated search is unavailable when the scope is strictly limited to the current page or selection. |
-| Models and OCR | Cloud models receive authorized task content. Cloud OCR may receive an entire PDF. With a local model, site synchronization and external searches can still use the network. |
+| Models and OCR | Cloud models receive authorized task content. Online text recognition receives one page image at a time, and each service asks before its first use. With a local model, site synchronization and external searches can still use the network. |
 
 **How the tools are counted** — In the 0.5.3 beta, the `research-tools-v66` registry contains **102 distinct tools** by name. Of these, 69 read data, 30 propose changes and 3 write data. The assistant discovers tools according to scope and settings. Core checks permissions again at execution. You review proposals for actions that require approval. A given task uses a subset of the registry.
 

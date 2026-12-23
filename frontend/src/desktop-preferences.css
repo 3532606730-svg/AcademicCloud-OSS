@@ -12,14 +12,15 @@
 .desktop-pref-sidebar nav { display: flex; flex-direction: column; gap: 2px; }
 .desktop-pref-sidebar button { padding: 7px 10px; border: 0; border-radius: 5px; color: inherit; background: transparent; text-align: start; font: inherit; cursor: pointer; }
 .desktop-pref-sidebar button:hover { background: var(--theme-hover, #e5ebf0); }
-.desktop-pref-sidebar button[aria-current="page"] { background: var(--theme-accent-soft, #dce8f8); color: var(--theme-accent-ink, #254b85); font-weight: 650; }
+.desktop-pref-sidebar button[aria-current="page"] { background: var(--theme-hover); color: var(--theme-text); font-weight: 600; }
 .desktop-pref-sidebar button:focus-visible { outline: 2px solid var(--theme-accent, #2e5594); outline-offset: -2px; }
 .desktop-pref-version { margin-top: auto; padding-inline: 8px; color: var(--theme-text-secondary, #56606b); }
 .desktop-pref-main { min-width: 0; overflow: auto; padding: 27px clamp(20px, 4vw, 42px) 38px; scrollbar-gutter: stable; }
 .desktop-pref-main > h1 { margin: 0 0 16px; font-size: 23px; font-weight: 650; line-height: 1.3; }
 .desktop-pref-main > h1:focus { outline: none; }
-.desktop-pref-card { padding: 15px 17px; border: 1px solid var(--theme-border, #dbe0e5); border-radius: 8px; margin-block-end: 12px; }
-.desktop-pref-card h2 { margin: 0 0 8px; font-size: 15px; font-weight: 630; }
+/* Sections with headings, no boxes: the same pattern as settings-list.css. */
+.desktop-pref-card { max-width: 44rem; margin-block-end: 28px; }
+.desktop-pref-card h2 { margin: 0 0 6px; font-size: 15px; font-weight: 600; }
 .desktop-pref-card p { margin: 0 0 10px; }
 .desktop-pref-card p:last-child { margin-bottom: 0; }
 .desktop-pref-description { color: var(--theme-text-secondary, #56606b); }
@@ -68,3 +69,4 @@
 .desktop-appearance-dialog { width: min(28rem, 90vw); padding: 20px; color: var(--theme-text); background: var(--theme-surface); border: 1px solid var(--theme-border); border-radius: 8px; }
 .desktop-appearance-dialog header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
 .desktop-appearance-dialog h2 { margin: 0; font-size: 18px; }
+.desktop-preferences .dw-card { max-width: 44rem; margin-block-end: 28px; padding: 0; border: 0; background: none; box-shadow: none; }

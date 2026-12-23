@@ -10,7 +10,7 @@ import { deviceResearchInstruction } from "./research-instructions.js";
 import { parseBoundedToolObject } from "./tool-input.js";
 import { ResearchToolError, type RegisteredResearchTool } from "./tool-registry.js";
 
-import { exactMappingProject, exactMappingSchema } from "./v1-workstation-contract.js";
+import { exactMappingProject, exactMappingSchema, isLibraryListing } from "./v1-workstation-contract.js";
 import { SELECTED_HOLDING_KEYS } from "../drive/document-source.js";
 
 export const LOAD_TOOLS = "load_research_tools";
@@ -25,17 +25,14 @@ function listed({ name, description }: ToolDefinition): string {
   return name + ": " + (purpose.length > 110 ? purpose.slice(0, 109) + "…" : purpose);
 }
 
-export type InvestigationMode = "parallel" | "serial" | "off";
+export type InvestigationMode = "parallel" | "off";
 
-/** The step ledger admits concurrent reads only on its keyless lanes. All other
- * budgeted workstation models keep independent transcripts on the foreground lane. */
+/** Whether the main assistant may hand questions to independent readers. They work at the same time with every configured model. */
 export function investigationMode(envelope: RunEnvelope, execution: "device" | "external" | null): InvestigationMode {
   if (!execution ||
     !["auto","library","project"].includes(envelope.scope.kind)) return "off";
   // Signed native call identifiers cannot be rebound to branch-local receipt identifiers.
-  if (envelope.provider.dialect === "google_gemini") return "off";
-  return execution === "device" && envelope.provider.credentialRevision === 0 &&
-    envelope.provider.dialect === "openai_chat_completions" ? "parallel" : "serial";
+  return envelope.provider.dialect === "google_gemini" ? "off" : "parallel";
 }
 
 /** Apply this to the already scoped registry both before discovery and before dispatch. */
@@ -131,8 +128,6 @@ export function modelTools(tools: readonly ToolDefinition[], envelope: RunEnvelo
       inputSchema:exactMappingSchema};
     if ((scope.kind === "reader_page" || scope.kind === "reader_selection") && tool.name === "read_document_page_mappings") return {...tool,
       description: "Resolve only the open physical PDF page to its printed page or folio. Copy libraryId and fileId (reader.source.resourceId) from the workspace. A missing label leaves the printed page unknown."};
-    if (tool.name === "investigate_sources" && mode === "serial") return {...tool,
-      description: "Delegate independent read-only investigations. Each assistant works separately in sequence under this run's budget. Send one self-contained question per assistant in one call. Do not claim simultaneous execution."};
     if (tool.name === "list_deep_research_runs" && envelope.workspace.navigation.savedSearchId) return {...tool,
       description: "Read the selected saved search with {}. Follow nextOffset using offset. Use the returned sources to read originals.",
       inputSchema: {type:"object",additionalProperties:false,properties:{offset:{type:"integer",minimum:0}}}};
@@ -143,11 +138,14 @@ export function modelTools(tools: readonly ToolDefinition[], envelope: RunEnvelo
 /** Loads signatures for the next model step. All execution still goes through ResearchToolRegistry. */
 export function researchToolLoader(available: (context: CoreExecutionContext) => readonly ToolDefinition[]): RegisteredResearchTool {
   function check(context: CoreExecutionContext, input: Json) {
+    const nothingOpen = new Set(["list_project_sources"]);
     const { names } = input as { names: string[] };
     const permitted = new Set(available(context).map(tool => tool.name));
     const unavailable = names.filter(name => !permitted.has(name));
     return { names: names.filter(name => permitted.has(name)),
-      ...(unavailable.length && { unavailable, advice: "These names are not tools here. Copy names exactly from the list of available tools." }) };
+      ...(unavailable.length && { unavailable, advice: unavailable.every(name => nothingOpen.has(name))
+        ? "list_project_sources needs an open writing project or collection. For the whole Library call global_hybrid_search without query. For a project from list_research_projects use read_research_project_workspace with its projectId."
+        : "These names are not tools here. Copy names exactly from the list of available tools." }) };
   }
   return {
     definition: { name: LOAD_TOOLS, version: "tool_selection_v2", effect: "read", replay: "reauthorize_read",
@@ -181,7 +179,7 @@ function foundBooks(step: ProviderStep) {
       if (!passages && !["global_hybrid_search", "list_project_sources", "list_deep_research_runs"].includes(part.name)) continue;
       const value = part.result.value;
       if (!record(value)) continue;
-      const holdings = part.name === "global_hybrid_search" && value.observation === "current_library_search" ? value : value.cloudHoldings;
+      const holdings = part.name === "global_hybrid_search" && (value.observation === "current_library_search" || isLibraryListing(value)) ? value : value.cloudHoldings;
       const items = passages && Array.isArray(value.documents) ? value.documents : record(holdings) && Array.isArray(holdings.items) ? holdings.items : Array.isArray(value.sources) ? value.sources : [];
       const pages = Array.isArray(value.devicePageMatches) ? value.devicePageMatches : value.libraryPageMatches;
       for (const item of [...items, ...(Array.isArray(pages) ? pages : [])]) {
@@ -223,13 +221,23 @@ export function bindDeviceOcrLibrary(step:ProviderStep, input:Json):Json {
   return libraryId ? {...input,libraryId} : input;
 }
 
+/** Complete a request for pages or for a catalogue record from the exact versions already found. Models mix the short form with the full one, or repeat only part of the
+ * identifiers. Whatever they state themselves must agree with the found version; otherwise the request stays as it is. */
 export function expandFoundPages(input: Json, books: ReadonlyMap<string, FoundBook>): Json {
-  if (!record(input) || Object.keys(input).length !== 1 || !Array.isArray(input.pages)) return input;
-  return { pages: input.pages.map(page => {
-    if (!record(page) || Object.keys(page).length !== 2 || typeof page.sourceId !== "string" || typeof page.physicalPage !== "number") return page;
-    const book = books.get(page.sourceId);
-    return book ? { ...book, physicalPage: page.physicalPage } : page;
-  }) };
+  if (!record(input)) return input;
+  const complete = (request: Record<string, Json>, shared: Record<string, Json> = {}): Json => {
+    const { libraryId, source, sourceId, ...rest } = request;
+    const named = source === undefined && sourceId === undefined ? shared.source : source;
+    const stated: Record<string, Json> = { ...(record(named) ? named : {}), ...(sourceId === undefined ? {} : { sourceId }) };
+    const editions = typeof stated.sourceId === "string" ? [books.get(stated.sourceId)]
+      : typeof stated.resourceId === "string" ? [...books.values()].filter(found => found.source.resourceId === stated.resourceId) : [];
+    const library = libraryId ?? shared.libraryId, book = editions.length === 1 ? editions[0] : undefined;
+    if (!book || (library !== undefined && library !== book.libraryId) || Object.entries(stated).some(([key, value]) => book.source[key] !== value)) return request;
+    return { ...rest, ...book };
+  };
+  if (!Array.isArray(input.pages)) return complete(input);
+  const { pages, ...shared } = input;
+  return { ...shared, pages: pages.map(page => record(page) ? complete(page, shared) : page) };
 }
 
 /** Only an exact quotation on one reauthorized page can supply missing proposal fields.
@@ -239,7 +247,7 @@ export function bindQuotedTranslation(step: ProviderStep, input: Json): Json {
 }
 
 export function bindEvidenceCard(step:ProviderStep,input:Json): Json {
-  if (!record(input) || input.comparisonWitnesses !== undefined || input.webReadId !== undefined || input.projectSourceId != null) return input;
+  if (!record(input) || input.comparisonWitnesses !== undefined || input.webReadId !== undefined) return input;
   return bindPageQuote(step,input,"originalText");
 }
 

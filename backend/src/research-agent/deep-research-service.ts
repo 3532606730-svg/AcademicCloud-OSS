@@ -1,9 +1,10 @@
 import { RESEARCH_AGENT_LIMITS } from "./store.js";
 import { renderReport } from "./deep-research-report.js";
+import { databaseQueries, searchTerms } from "./search-terms.js";
 import { createHash, randomUUID } from "node:crypto";
 import { projectHoldingId, projectHoldings } from "../manuscripts/project-holdings.js";
 import type { SqliteDatabase } from "../persistence/sqlite/database.js";
-import type { GlobalHybridSearchService, SavedCorpusBinding } from "../retrieval/global-hybrid-search.js";
+import type { GlobalHybridSearchService, GlobalSearchEntityKind, SavedCorpusBinding } from "../retrieval/global-hybrid-search.js";
 import type { ResearchSourcesService } from "../research-sources/service.js";
 import { checkFederatedAccess } from "../research-sources/federated-authority.js";
 import type { ResearchSourcesSnapshot } from "../research-sources/public-contracts.js";
@@ -57,7 +58,7 @@ export interface DeepResearchRunRecord {
   readonly status: DeepResearchStatus;
   readonly plan: { readonly subQueries: readonly string[]; readonly useExternalDatabases: boolean; readonly roles: readonly LegacyRole[];
     readonly sourceKeys?: readonly string[]; readonly approvedAuthRevision?: number; readonly pausedBeforeStart?: boolean;
-    readonly pauseRequested?: boolean; readonly searchCompleted?: boolean; readonly reportVersion?: 2 | 3 | 4 };
+    readonly pauseRequested?: boolean; readonly searchCompleted?: boolean; readonly reportVersion?: 2 | 3 | 4 | 5 };
   readonly steps: readonly DeepResearchStep[];
   readonly findings: readonly DeepResearchFinding[];
   readonly provenanceSummary: { readonly personalCorpus: number; readonly academicDatabase: number; readonly publicWeb: number; readonly modelKnowledge: number };
@@ -96,6 +97,9 @@ function safeJson<T>(raw: string, fallback: T): T {
 export const localQueryLimit = 16;
 /** Leads per local query and per database, and what is kept of each text. All leads of a run share one stored list. */
 const HITS_PER_QUERY = 30, RECORDS_PER_DATABASE = 20, EXCERPT_CHARS = 1200, FINDINGS_CHARS = 500_000;
+const corpusLabels: Record<GlobalSearchEntityKind, string> = { library_holding: "资料库", library_page: "正文命中", page_note: "页注", evidence_card: "证据卡",
+  project: "课题", project_memory: "课题笔记", translation: "译文", transcription: "录文", manuscript: "文稿" };
+const named = (terms: readonly string[]) => terms.map(term => term.length > 60 ? term.slice(0, 60).toWellFormed() + "…" : term).join("、");
 function fitFindings(findings: SavedFinding[]): string {
   let encoded = JSON.stringify(findings);
   for (let kept = EXCERPT_CHARS; encoded.length > FINDINGS_CHARS && kept >= 1; kept = Math.floor(kept / 2)) {
@@ -105,8 +109,8 @@ function fitFindings(findings: SavedFinding[]): string {
   return encoded;
 }
 
-function localSearchPlan(topic: string, queries: readonly string[] | undefined): string[] {
-  if (queries === undefined) return [topic];
+function localSearchPlan(topic: string, question: string, queries: readonly string[] | undefined): string[] {
+  if (queries === undefined) return searchTerms(topic, question);
   if (!Array.isArray(queries) || !queries.length || queries.length > localQueryLimit ||
       queries.some(query => typeof query !== "string" || !query.trim() || query.length > 300)) throw new Error("invalid_input");
   return [...new Set(queries.map(query => query.trim()))];
@@ -384,7 +388,7 @@ export class DeepResearchService {
       if (books.length && this.deps.deviceHoldings && Array.isArray(saved) && saved.some(f => isSavedFinding(f) && f.deviceBook && f.physicalPage)) {
         const {subQueries} = safeJson<{subQueries?: string[]}>(String(row.plan_json), {});
         const project = this.deviceProject(accountId, projectId);
-        if (subQueries?.length) verifiedPages = await this.deps.deviceHoldings(accountId, localSearchPlan(String(row.topic), subQueries), project, true);
+        if (subQueries?.length) verifiedPages = await this.deps.deviceHoldings(accountId, localSearchPlan(String(row.topic), "", subQueries), project, true);
       }
     }
     return this.mapRow(accountId, this.runRow(accountId, id), books, verifiedPages);
@@ -438,8 +442,8 @@ export class DeepResearchService {
     const now = new Date().toISOString();
     if (input.useExternalDatabases && !this.deps.researchSources) throw new Error("capability_unavailable");
     const useExternal = input.useExternalDatabases === true;
-    const subQueries = localSearchPlan(topic, input.localQueries);
-    const plan = { subQueries, ...(useExternal && { localPending: true }), useExternalDatabases: useExternal, roles: [], sourceKeys: input.sourceKeys ?? [], approvedAuthRevision, reportVersion: 4 };
+    const subQueries = localSearchPlan(topic, question, input.localQueries);
+    const plan = { subQueries, ...(useExternal && { localPending: true }), useExternalDatabases: useExternal, roles: [], sourceKeys: input.sourceKeys ?? [], approvedAuthRevision, reportVersion: 5 };
     const budgetCap = Math.max(0, Number(input.budgetCapUsd ?? 0));
 
     this.database.prepare(`
@@ -555,7 +559,6 @@ export class DeepResearchService {
     const steps: DeepResearchStep[] = [];
     const findings: SavedFinding[] = [];
     const t1 = Date.now();
-    const seenKeys = new Set<string>();
     const queries = [...subQueries];
     if (this.deps.deviceHoldings) {
       const project = this.deviceProject(accountId, projectId);
@@ -569,33 +572,39 @@ export class DeepResearchService {
           locator: physicalPage ? `p.${physicalPage}` : "题录", readingDepth: "bibliographic", excerpt: "", url: null });
       }
     }
+    // What answers to several of the words comes first.
+    const records = new Map<string, { finding: SavedFinding; matched: number }>();
     for (const sq of queries) {
+      const counted = new Set<string>();
       const res = this.deps.globalSearch.search(accountId, { query: sq, mode: "hybrid", ...(projectId ? { projectId } : {}), limit: HITS_PER_QUERY }, !this.deps.deviceHoldings);
       for (const hit of res.hits) {
         const key = `${hit.kind}:${hit.id}:${hit.locator.physicalPage ?? ""}`;
-        if (seenKeys.has(key)) continue;
+        if (counted.has(key)) continue;
+        counted.add(key);
+        const known = records.get(key);
+        if (known) { known.matched++; continue; }
         // A vector-only chunk has no byte-generation or page receipt. It cannot authorize a stored source excerpt.
         if (hit.matchKind === "semantic_vector" && hit.locator.fileId) continue;
         const corpusBinding = this.deps.globalSearch.savedCorpusBinding(accountId, projectId, hit.kind, hit.locator);
         if (!corpusBinding) continue;
-        seenKeys.add(key);
-        findings.push({
+        records.set(key, { matched: 1, finding: {
           corpusBinding,
           provenanceTier: "personal_corpus",
-          sourceLabel: `个人馆藏/研究工作区 (${hit.kind})`,
+          sourceLabel: corpusLabels[hit.kind],
           title: hit.title,
           locator: hit.locator.physicalPage ? `p.${hit.locator.physicalPage}` : hit.id,
           ...(hit.locator.physicalPage && { physicalPage: hit.locator.physicalPage }),
           url: null,
           readingDepth: hit.kind === "library_page" || hit.kind === "evidence_card" ? "excerpt" : "bibliographic",
           excerpt: hit.snippet.slice(0, EXCERPT_CHARS).toWellFormed(),
-        });
+        } });
       }
     }
+    findings.push(...[...records.values()].sort((a, b) => b.matched - a.matched).map(({ finding }) => finding));
     steps.push({
-      index: steps.length + 1, role: "workspace_search", title: "检索工作区资料", status: "completed",
-      summaryEn: `Searched ${projectId ? "project materials" : "your library and research"}. Queries: ${queries.length}. Unique matches: ${findings.length}.`,
-      summary: `使用 ${queries.length} 条检索式，在${projectId ? "课题资料" : "馆藏与个人研究"}中检得 ${findings.length} 条去重线索。`,
+      index: steps.length + 1, role: "workspace_search", title: "查资料库和个人研究", status: "completed",
+      summaryEn: `Searched ${projectId ? "project materials" : "your library and research"} for: ${named(queries)}. Unique matches: ${findings.length}.`,
+      summary: `在${projectId ? "课题资料" : "资料库和个人研究"}里逐个查了 ${queries.length} 个词（${named(queries)}），找到 ${findings.length} 条。`,
       durationMs: Math.max(1, Date.now() - t1), timestamp: new Date().toISOString(),
     });
 
@@ -613,13 +622,20 @@ export class DeepResearchService {
       }).immediate();
       const t2 = Date.now();
       try {
-        const fed = await this.deps.researchSources.federatedSearch(accountId, {
-          query: topic,
+        const [asked, simpler] = databaseQueries(topic);
+        const ask = (query: string) => this.deps.researchSources!.federatedSearch(accountId, {
+          query,
           ...(sourceKeys?.length ? { databaseKeys: [...sourceKeys] } : {}),
           maxResultsPerSource: RECORDS_PER_DATABASE,
           includePublicWeb: false,
         }, AbortSignal.any([signal, AbortSignal.timeout(60_000)]));
+        let query = asked!, fed = await ask(query);
         signal?.throwIfAborted();
+        if (simpler && !fed.academicDatabaseResults.length && fed.provenanceSummary.sourcesSucceeded) {
+          const again = await ask(simpler).catch(() => null);
+          signal?.throwIfAborted();
+          if (again?.academicDatabaseResults.length) { fed = again; query = simpler; }
+        }
         for (const rec of fed.academicDatabaseResults) {
           dbCount += 1;
           const excerptSource = rec.excerptSource;
@@ -640,9 +656,9 @@ export class DeepResearchService {
         const incomplete = fed.sourceStatuses.filter(source => source.status !== "ok" && source.status !== "no_results");
         const status = sourcesSucceeded === 0 ? "failed" : sourcesSucceeded < sourcesQueried ? "partial" : "completed";
         let summaryEn = sourcesQueried
-          ? `Databases searched successfully: ${sourcesSucceeded}/${sourcesQueried}. Unique records: ${dbCount}.`
+          ? `Databases searched successfully: ${sourcesSucceeded}/${sourcesQueried} for “${query}”. Unique records: ${dbCount}.`
           : "No databases were available to search.";
-        let databaseSummary = sourcesQueried ? `${sourcesSucceeded}/${sourcesQueried} 个数据库完成检索，取得 ${dbCount} 条去重书目。` : "没有可执行的数据库检索。";
+        let databaseSummary = sourcesQueried ? `用「${query}」问了 ${sourcesQueried} 个公开学术库，${sourcesSucceeded} 个有回应，${dbCount ? `找到 ${dbCount} 条` : "没有查到"}。` : "没有可以查的公开学术库。";
         for (const source of incomplete) {
           const [detail, en] = databaseFailureLabels[source.status] ?? ["未能取得检索结果","no results received"];
           summaryEn += ` ${source.label} — ${en}.`;

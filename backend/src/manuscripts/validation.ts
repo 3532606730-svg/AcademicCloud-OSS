@@ -29,6 +29,8 @@ function checkedCaption<T>(read:()=>T):T {
 
 import { footnoteLayoutText, isNoteMarkers, validFootnoteLayout, validNoteFormat, validTableFormat } from "@academiccloud/compute-contracts/manuscript-footnote-layout";
 
+import type { RefusalReason } from "../research-agent/refusal-reasons.js";
+
 export type ManuscriptErrorCode =
   | "not_found"
   | "invalid_input"
@@ -41,11 +43,14 @@ export class ManuscriptError extends Error {
   constructor(
     readonly code: ManuscriptErrorCode,
     message?: string,
-    options?: ErrorOptions,
+    options?: ErrorOptions & { reason?: RefusalReason },
   ) {
     super(message ?? code, options);
     this.name = "ManuscriptError";
+    this.reason = options?.reason;
   }
+  /** The rule a proposed change broke, for the model that proposed it. */
+  readonly reason: RefusalReason | undefined;
 }
 
 export { CITATION_STYLE_TO_CSL } from "../contracts/manuscripts.js";

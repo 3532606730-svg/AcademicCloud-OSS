@@ -36,6 +36,8 @@ export interface AssistantContextData {
   openSource?: (resourceId: string, sourceId: string, page: number) => void;
   openSettings?: () => void;
   openResearchSources?: () => void;
+  /** Recorded changes, where each one can be undone. */
+  openChangeHistory?: () => void;
   openResearchTasks?: () => void;
 }
 type Presentation = "closed" | "dock" | "expanded";
@@ -124,7 +126,7 @@ export function usePublishAssistantContext(value: AssistantContextData, priority
     restoreWordAvailable: !!value.restoreWordChange,
     pageNavigationAvailable: !!value.goToPage, sourceNavigationAvailable: !!value.openSource,
     reviewAvailable: !!value.reviewDeviceText, settingsAvailable: !!value.openSettings, researchSourcesAvailable: !!value.openResearchSources,
-    researchTasksAvailable: !!value.openResearchTasks });
+    researchTasksAvailable: !!value.openResearchTasks, changeHistoryAvailable: !!value.openChangeHistory });
   const latestStamp = useRef(stamp); latestStamp.current = stamp;
   useLayoutEffect(() => {
     if (!publish) return;
@@ -160,7 +162,8 @@ export function usePublishAssistantContext(value: AssistantContextData, priority
       } }),
       ...(latest.current.openSettings ? { openSettings: () => latest.current.openSettings?.() } : {}),
       ...(latest.current.openResearchSources ? { openResearchSources: () => latest.current.openResearchSources?.() } : {}),
-      ...(latest.current.openResearchTasks ? { openResearchTasks: () => latest.current.openResearchTasks?.() } : {}) });
+      ...(latest.current.openResearchTasks ? { openResearchTasks: () => latest.current.openResearchTasks?.() } : {}),
+      ...(latest.current.openChangeHistory ? { openChangeHistory: () => latest.current.openChangeHistory?.() } : {}) });
     return () => { active = false; unpublish(); };
   }, [publish, priority, stamp]);
 }
@@ -223,6 +226,7 @@ export function GlobalAssistantProvider({ accountId, api, children, workspaceNav
     const opener = values.at(-1)?.value.openSource;
     const openSettings = values.at(-1)?.value.openSettings;
     const openResearchSources = values.at(-1)?.value.openResearchSources;
+    const openChangeHistory = values.at(-1)?.value.openChangeHistory;
     const openResearchTasks = values.at(-1)?.value.openResearchTasks;
     const writing = current.module === "reader" ? values.find(entry => entry.value.splitWriting)?.value : undefined;
     const selected = current.module === "library" && current.libraryId
@@ -237,7 +241,7 @@ export function GlobalAssistantProvider({ accountId, api, children, workspaceNav
         ...(writing.restoreWordChange && {restoreWordChange:writing.restoreWordChange}),
         wordPending:!!writing.wordPending, wordSelectionUnavailable:!!writing.wordSelectionUnavailable } : {}),
       ...(opener ? { openSource: opener } : {}), ...(openSettings ? { openSettings } : {}),
-      ...(openResearchSources ? { openResearchSources } : {}), ...(openResearchTasks ? { openResearchTasks } : {}) };
+      ...(openResearchSources ? { openResearchSources } : {}), ...(openChangeHistory ? { openChangeHistory } : {}), ...(openResearchTasks ? { openResearchTasks } : {}) };
   }, [entries]);
   const [selectionHandoff, setSelectionHandoff] = useState<{ anchor: string; text: string } | null>(null);
   const selectionAnchor = pageContext.module === "reader" && pageContext.resourceId && pageContext.sourceId && pageContext.page

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { LibraryIcon, TextIcon, StarIcon, PendingIcon, RecycleIcon, GlobeIcon, ChatIcon } from "./icons.tsx";
+import { ChevronIcon, LibraryIcon, TextIcon, StarIcon, PendingIcon, RecycleIcon, GlobeIcon, ChatIcon } from "./icons.tsx";
 import { LanguageSwitch, useLanguage } from "./i18n-react.tsx";
 
 /** Product destinations only. Research collections and storage folders remain
@@ -27,7 +27,7 @@ export function AppNavigation({ active, onLibrary, onResearch, onWriting, onFavo
     { id: "library", label: t("nav.library"), icon: LibraryIcon, action: onLibrary },
     { id: "research", label: t("workspace.title"), icon: TextIcon, action: onResearch },
     { id: "writing", label: t("nav.writing"), icon: TextIcon, action: onWriting },
-    { id: "inbox", label: language === "zh-CN" ? "研究收件箱" : "Research inbox", icon: PendingIcon,
+    { id: "inbox", label: language === "zh-CN" ? "待整理" : "To organize", icon: PendingIcon,
       action: onInbox, dialog: true },
     { id: "favorites", label: t("nav.favorites"), icon: StarIcon, action: onFavorites },
     { id: "pending", label: t("nav.pending"), icon: PendingIcon, action: onPending },
@@ -48,6 +48,7 @@ export function AppNavigation({ active, onLibrary, onResearch, onWriting, onFavo
 export function AccountMenu({
   accountName,
   nativeMenu,
+  wide = false,
   owner,
   busy,
   onManage,
@@ -60,6 +61,8 @@ export function AccountMenu({
 }: {
   accountName: string;
   nativeMenu: boolean;
+  /** The sidebar has room for the name. */
+  wide?: boolean;
   owner: boolean;
   busy: boolean;
   onManage: (returnFocus: HTMLElement) => void;
@@ -156,6 +159,7 @@ export function AccountMenu({
         onClick={() => (open ? close(true) : setOpen(true))}
       >
         <span className="avatar" aria-hidden="true">{accountName.slice(0, 1).toUpperCase()}</span>
+        {wide && <><span className="account-trigger-name" aria-hidden="true">{accountName}</span><ChevronIcon size={13}/></>}
       </button>
       {open && (
         <div ref={menuRef} className="account-popover">

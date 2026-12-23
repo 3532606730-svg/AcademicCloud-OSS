@@ -1,3 +1,4 @@
+import { REFUSAL_REASONS, refusalReason } from "./refusal-reasons.js";
 import { RESEARCH_INVALID_ARGUMENTS_KEY, type AgentErrorCode, type AgentFailure, type Json } from "./contracts.js";
 
 type Schema = Record<string, unknown>;
@@ -77,18 +78,22 @@ const ADVICE: Partial<Record<AgentErrorCode, string>> = {
 };
 
 /**
- * What a model needs to continue after a refused call. The ledger stores only the coarse code; the reason is derived from the recorded
- * arguments and the published schema each time the result is shown to the model.
+ * What a model needs to continue after a refused call. The ledger stores the code and, for rules of the current draft or record, the
+ * key of a fixed sentence. Problems of form are derived from the recorded arguments and the signature the model was given.
  */
 export function refusalForModel(error: AgentFailure, input: Json, inputSchema: Json, stale = false): Json {
   const { code } = error;
   if (stale) return { code, advice: "This earlier result is no longer shown because its source changed or access ended. Call the tool again for the current state." };
+  const reason = refusalReason(code, error.messageKey);
+  if (reason) return { code, advice: REFUSAL_REASONS[reason] };
   if (code === "context_unavailable" && record(input) && !Object.hasOwn(input, "query") && record(inputSchema) && record(inputSchema.properties) && Object.hasOwn(inputSchema.properties, "query"))
-    return { code, advice: "No list of Library holdings is available for this call. To list what a collection or project contains, use list_project_sources. Otherwise call again with query: title words, an author or a phrase." };
+    return { code, advice: "No list of Library holdings is available for this call. Call again with query: title words, an author or a phrase. list_project_sources lists an open writing project or collection." };
   if (code !== "invalid_input") return { code, advice: ADVICE[code] ?? "This call cannot be completed. Continue without it." };
   if (record(input) && Object.hasOwn(input, RESEARCH_INVALID_ARGUMENTS_KEY))
     return { code, advice: "The arguments were not readable JSON. Send the call again with one complete JSON object." };
   const wrong = problems(input, inputSchema).slice(0, PROBLEMS);
-  return { code, advice: wrong.length ? "Correct the arguments and call again.": "The fields have valid types, but this combination of values is not accepted. Check the rules in the tool description and call again.",
+  const given = record(input) ? Object.keys(input).slice(0, 12).map(key => key.replace(/[^\w-]/gu, "?").slice(0, 48)).join(", ") : "";
+  return { code, advice: wrong.length ? "Correct the arguments and call again."
+    : `The fields have valid types, but this combination of fields or values is not accepted${given && ` (given: ${given})`}. Leave out what the request does not need, check the rules in the tool description and call again.`,
     ...(wrong.length ? { problems: wrong } : {}) };
 }

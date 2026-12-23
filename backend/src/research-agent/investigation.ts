@@ -7,8 +7,8 @@ import { parseBoundedToolObject } from "./tool-input.js";
 import { advertisedResearchTools, ResearchReadPaused, SCOPED_TOOLS_INSTRUCTION_ID, type RegisteredResearchTool, type ResearchToolRegistry } from "./tool-registry.js";
 
 export const INVESTIGATE = "investigate_sources";
-/** Local answers run in at most three lanes, the number the step ledger knows. Further questions wait for a free lane. */
-const LANES = 3;
+/** Questions worked on at the same time. A model on this computer shares one graphics card and a hosted Core serves many accounts. */
+export const investigationLanes = (shared: boolean) => shared ? 3 : MAX_INVESTIGATION_QUESTIONS;
 const MAX_OUTPUT_BYTES = 262_144;
 const reads = new Set(["global_hybrid_search", "list_project_sources", "list_deep_research_runs", "read_indexed_pages",
   "read_current_page", "read_current_selection", "search_indexed_passages"]);
@@ -28,8 +28,43 @@ const schema = { type: "object", required: ["questions"], additionalProperties: 
 type Calls = { callId: string; name: string; digest: string }[];
 type Tools = Pick<ResearchToolRegistry, "registry" | "execute" | "resolveToolResult">;
 type Inference = (step: ProviderStep, branch: number) => AsyncIterable<ProviderEvent>;
-type Assignment = { evidence: string[]; question: string; answer: string; calls: Calls; status: "reported" | "incomplete" };
+type Assignment = { evidence: string[]; question: string; answer: string; calls: Calls; status: "reported" | "incomplete"; problem?: string };
 export type InvestigationResult = { reports: Assignment[]; mode?: "parallel"|"serial" };
+
+/** Requests of one group that may be under way together. Fewer follow once the service asks for a slower pace or the amount left covers fewer. */
+export class RequestLanes {
+  private active = 0;
+  private readonly waiting = new Set<() => void>();
+  constructor(private open: number) {}
+  async enter(signal: AbortSignal): Promise<() => void> {
+    while (this.active >= this.open) {
+      signal.throwIfAborted();
+      await new Promise<void>((resolve, reject) => {
+        const stop = () => { this.waiting.delete(wake); reject(signal.reason); };
+        const wake = () => { signal.removeEventListener("abort", stop); resolve(); };
+        this.waiting.add(wake);
+        signal.addEventListener("abort", stop, { once: true });
+      });
+    }
+    signal.throwIfAborted();
+    this.active++;
+    let held = true;
+    return () => {
+      if (!held) return;
+      held = false;
+      this.active--;
+      const next = [...this.waiting];
+      this.waiting.clear();
+      for (const wake of next) wake();
+    };
+  }
+  /** False for the only request under way: there is no other to wait for. */
+  narrow(): boolean {
+    if (this.active < 2) return false;
+    this.open = Math.max(1, Math.floor(Math.min(this.open, this.active) / 2));
+    return true;
+  }
+}
 
 export function investigationTool(getTools: () => Tools, run: (context: CoreExecutionContext, questions: string[]) =>
   Promise<{value: InvestigationResult; receiptIds: string[]}>): RegisteredResearchTool {
@@ -78,7 +113,8 @@ function fitReports(reports: Assignment[]) {
 
 /** Each question has a separate, read-only transcript. Deterministic step IDs replay the Core
  * ledger after interruption. The enclosing tool owns the only checkpoint in the main dialogue. */
-export async function investigate(context: CoreExecutionContext, envelope: RunEnvelope, questions: string[], tools: Tools, infer: Inference, mode: "parallel" | "serial" = "parallel") {
+export async function investigate(context: CoreExecutionContext, envelope: RunEnvelope, questions: string[], tools: Tools, infer: Inference,
+  lanes = investigationLanes(true), settled?: (finished: number) => void) {
   const available = investigationReads(advertisedResearchTools(tools.registry, envelope, SCOPED_TOOLS_INSTRUCTION_ID), envelope);
   if (!available.length || !questions.length || questions.length > MAX_INVESTIGATION_QUESTIONS) throw new ResearchProviderError("tool_not_allowed");
   const checkBoundary = () => {
@@ -127,18 +163,22 @@ export async function investigate(context: CoreExecutionContext, envelope: RunEn
     }
     throw new ResearchProviderError("budget_exhausted");
   };
-  const incomplete = (error: unknown) => error instanceof ResearchProviderError &&
-    ["provider_failure", "invalid_provider_output", "timeout", "outcome_unknown"].includes(error.code);
+  // One reading that fails leaves the others and the main assistant at work.
+  const failed = (error: unknown) => error instanceof ResearchProviderError &&
+    ["provider_failure", "invalid_provider_output", "timeout", "outcome_unknown"].includes(error.code) ? error.code : null;
   const reports: Assignment[] = [], stops: unknown[] = [], waiting = [...questions.entries()];
-  await Promise.all(Array.from({length: mode === "parallel" ? LANES : 1}, async (_, lane) => {
+  let finished = 0;
+  await Promise.all(Array.from({length: Math.min(lanes, questions.length)}, async (_, lane) => {
     for (let next = waiting.shift(); next; next = waiting.shift()) {
       const [index, question] = next;
       try { checkBoundary(); reports[index] = await read(question, index, lane + 1); }
       catch (reason) {
-        if (incomplete(reason)) reports[index] = {question, evidence: [], calls: [], status: "incomplete", answer: ""};
+        const problem = failed(reason);
         // After a pause or a fatal error the waiting questions do not start.
-        else { stops.push(reason); waiting.length = 0; }
+        if (!problem) { stops.push(reason); waiting.length = 0; return; }
+        reports[index] = {question, evidence: [], calls: [], status: "incomplete", answer: "", problem};
       }
+      settled?.(++finished);
     }
   }));
   context.signal.throwIfAborted();
@@ -150,5 +190,5 @@ export async function investigate(context: CoreExecutionContext, envelope: RunEn
     for (const report of reports) if (report.evidence[i]) receipts.add(report.evidence[i]!);
   }
   // Each underlying read retains its own receipt and is revalidated even if there are too many to inline.
-  return {value: {reports,mode}, receiptIds: [...receipts].slice(0, TOOL_CALL_RECEIPTS)};
+  return {value: {reports,mode: "parallel" as const}, receiptIds: [...receipts].slice(0, TOOL_CALL_RECEIPTS)};
 }

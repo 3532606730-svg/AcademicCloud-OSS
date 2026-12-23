@@ -26,6 +26,9 @@ export interface OcrEngine { id: string; version: string; model: string }
 export interface OcrPage { page: number; text: string; truncated: boolean; confidence: number | null; lineGeometry: unknown }
 export interface OcrExtractionClaim { id: string; attemptId: string; fileId: string; sourceId: string; sizeBytes: number; pages: number[]; leaseExpiresAt: string }
 
+/** Text recognised or corrected on the researcher's own computer. Its ids never occur in a shared index. */
+export const ownReading = (pageTextId: string) => pageTextId.startsWith("own_");
+
 /**
  * ADR-062 §1: a native page is unusable when, without whitespace, it has fewer than 10 characters, or when more than 30% of its
  * letters fall in U+0080–U+00FF, as in a mis-encoded layer. Ordinary French or German text stays far below that share.

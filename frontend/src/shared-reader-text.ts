@@ -2,10 +2,35 @@ import type { SharedReaderPageText, SharedReaderTextApi } from "./document-text-
 import type { ReaderLocalOcr } from "./local-ocr-ui.tsx";
 import { hasDocumentText } from "./document-retrieval.ts";
 import { OCR_PRODUCER_REVISION, unusableTextLayer } from "../../backend/src/retrieval/document-text-model.ts";
+import { hasSearchableOcrPage } from "@academiccloud/compute-contracts";
+import type { DesktopPageOcr } from "./desktop-host.ts";
 
 export interface ReaderSharedText { api: SharedReaderTextApi; resourceId: string; sourceId: string }
-export interface RecognizedReaderPage { page: number; text: string; origin: "ocr_machine" | "human_correction"; shared: boolean; contributor?: string; geometry: unknown; rotation: number; engineId?: string; truncated?: boolean }
+export interface RecognizedReaderPage { page: number; text: string; origin: "ocr_machine" | "human_correction"; shared: boolean; /** Read on this computer or by a service it asked. */ device?: true; contributor?: string; geometry: unknown; rotation: number; engineId?: string; truncated?: boolean }
 export const usableReaderNative = (text: string) => hasDocumentText(text) && !unusableTextLayer(text);
+
+/** The researcher's own reading of a page. An edited text no longer fits the boxes of the machine. */
+export function deviceReading(value: DesktopPageOcr, page: number): RecognizedReaderPage | null {
+  if (value.state !== "ready" || value.physicalPage !== page || value.region || !hasSearchableOcrPage(value)) return null;
+  const corrected = value.correctedText !== undefined, upright = new Set(value.analysis?.regions.filter(region => region.direction === "ttb").map(region => region.start));
+  return { page, text: value.correctedText ?? value.text, origin: corrected ? "human_correction" : "ocr_machine", shared: false, device: true,
+    rotation: value.geometry?.rotation ?? 0, truncated: !corrected && value.truncated,
+    geometry: corrected || !value.geometry ? null : { ...value.geometry, lineBoxes: value.geometry.lineBoxes.map(box => upright.has(box.start) ? { ...box, vertical: true } : box) } };
+}
+
+/** An empty page needs no recognition. Looks at a small copy of what was painted. */
+export function looksBlank(canvas: HTMLCanvasElement | null): boolean {
+  try {
+    const width = 60, height = 80, copy = document.createElement("canvas");
+    copy.width = width; copy.height = height;
+    const context = copy.getContext("2d", { willReadFrequently: true })!;
+    context.drawImage(canvas!, 0, 0, width, height);
+    const { data } = context.getImageData(0, 0, width, height);
+    const light = Array.from({ length: width * height }, (_, index) => data[index * 4]! * .3 + data[index * 4 + 1]! * .59 + data[index * 4 + 2]! * .11);
+    const paper = [...light].sort((a, b) => a - b)[light.length >> 1]!;
+    return light.filter(value => Math.abs(value - paper) > 30).length < light.length * .002;
+  } catch { return false; }
+}
 
 /** Release UI ownership promptly even when an injected transport ignores cancellation. */
 function boundedRead<T>(work: (signal: AbortSignal) => Promise<T>, signal: AbortSignal): Promise<T> {
@@ -57,7 +82,7 @@ async function retainedPage(source: ReaderSharedText, local: ReaderLocalOcr | un
       : {geometry:pageText.lineGeometry, ...(pageText.engineId && {engineId:pageText.engineId})}) };
 }
 
-export interface ReaderTextBox { start: number; end: number; x: number; y: number; width: number; height: number }
+export interface ReaderTextBox { start: number; end: number; x: number; y: number; width: number; height: number; /** Known only for readings on this computer. */ vertical?: boolean }
 export function recognizedLineBoxes(value: Pick<RecognizedReaderPage, "text" | "geometry">): ReaderTextBox[] {
   const geometry = value.geometry;
   if (!geometry || typeof geometry !== "object" || !("lineBoxes" in geometry) || !Array.isArray(geometry.lineBoxes)
@@ -98,8 +123,20 @@ export function recognizedTextLayer(value: RecognizedReaderPage, width: number, 
   const context = document.createElement("canvas").getContext("2d");
   for (const box of boxes) {
     const span = document.createElement("span"), text = value.text.slice(box.start, box.end);
-    const vertical = box.height * baseHeight > box.width * baseWidth * 2;
-    const size = Math.max(1, (vertical ? box.width * baseWidth : box.height * baseHeight) * .9);
+    const boxWidth = box.width * baseWidth, boxHeight = box.height * baseHeight;
+    // Services often return whole paragraphs. Their text is set over the area it came from, line by line.
+    const letters = [...text].reduce((sum, letter) => sum + (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u3000-\u303f\uff00-\uff60]/u.test(letter) ? 1 : .5), 0);
+    const type = Math.sqrt(boxWidth * boxHeight / Math.max(1, letters * 1.5));
+    if (Math.min(boxWidth, boxHeight) > type * 2.4) {
+      span.textContent = text; span.dir = "auto";
+      Object.assign(span.style, { left: `${box.x * 100}%`, top: `${box.y * 100}%`, width: `${boxWidth}px`, height: `${boxHeight}px`,
+        fontSize: `${type * .97}px`, lineHeight: "1.5", whiteSpace: "pre-wrap", overflow: "hidden", overflowWrap: "anywhere" });
+      if (box.vertical) { span.style.writingMode = "vertical-rl"; span.style.textOrientation = "mixed"; }
+      layer.append(span, document.createTextNode("\n"));
+      continue;
+    }
+    const vertical = boxHeight > boxWidth * 2;
+    const size = Math.max(1, (vertical ? boxWidth : boxHeight) * .9);
     span.textContent = text; span.dir = "auto";
     span.style.left = `${box.x * 100}%`; span.style.top = `${box.y * 100}%`;
     span.style.fontSize = `${size}px`; span.style.lineHeight = "1";

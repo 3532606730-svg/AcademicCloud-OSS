@@ -20,7 +20,7 @@ import { restoredPageSettings, WordPageHistory, updateWordPage } from "./word-pa
 import { isImeKey } from "./ime-key.ts";
 import {formatNoteNumber, formatRunningNumber, noteNumberFormats, isNoteNumberFormat, fontFace, isPageMargins, pageGeometry, standardMargins, standardParagraphSpacing} from "@academiccloud/compute-contracts/manuscript-page-layout";
 import { ManuscriptCommandMenu } from "./manuscript-command-menu.tsx";
-import { allDocumentFootnotes, blockPlainText } from "./manuscript-editor-utils.ts";
+import { allDocumentFootnotes, blockPlainText, MANUSCRIPT_STYLE_LABELS } from "./manuscript-editor-utils.ts";
 import { WritingSourceOpen, writingSourceAction, writingSourceTarget, type NoteSourceAction, type OpenSourcePageTarget } from "./writing-source-navigation.ts";
 import { useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { useFootnoteSourceLink } from "./collection-evidence-link.tsx";
@@ -40,9 +40,12 @@ import TableCell from "@tiptap/extension-table-cell";
 import TableHeader from "@tiptap/extension-table-header";
 import CharacterCount from "@tiptap/extension-character-count";
 import { StructuredFootnote } from "./structured-footnote.tsx";
-import { WordCitationDrawer, type WordCitationContext } from "./word-citation-drawer.tsx";
+import { DraftTitle } from "./draft-title.tsx";
+import { CitationReview, confirmedNoteTexts, linkedNoteChanges, type CitationChange } from "./linked-note-style.tsx";
+import { WordCitationDrawer, insertCitation, type WordCitationContext } from "./word-citation-drawer.tsx";
+import { prepareProjectCitation } from "./manuscript-project-citation.ts";
 import { useProjectCitationCommand } from "./project-citation-command.ts";
-import type { AuthoredReview, ManuscriptDocumentV1, ManuscriptFootnoteRun } from "../../backend/src/contracts/manuscripts.ts";
+import { MANUSCRIPT_CITATION_STYLES, type AuthoredReview, type ManuscriptCitationStyle, type ManuscriptDocumentV1, type ManuscriptFootnoteRun } from "../../backend/src/contracts/manuscripts.ts";
 import {
   collectFootnotesMap,
   manuscriptGuard,
@@ -89,6 +92,12 @@ export interface TiptapWordEditorProps {
   readonly saveStatus?: ReactNode;
   readonly citationLabel?: string;
   readonly citationContext?: WordCitationContext;
+  readonly onTitleChange?: ((title: string) => void) | undefined;
+  /** A new draft starts with its name. */
+  readonly titleFocus?: boolean;
+  readonly onTitleFocused?: (() => void) | undefined;
+  readonly onCitationStyleChange?: ((style: ManuscriptCitationStyle) => void) | undefined;
+  readonly onShare?: ((trigger: HTMLElement) => void) | undefined;
 }
 
 const manuscriptSearch = Extension.create({
@@ -115,7 +124,8 @@ function captionLink(target:EventTarget) {
 const SPECIAL_CHARS = ["《", "》", "「", "」", "『", "』", "〔", "〕", "【", "】", "·", "—", "□", "※", "†", "§", "ā", "ī", "ū", "ē", "ō"];
 // The original review ledger is account-scoped. Never carry a late response
 // into another open document or turn a historical decision into a text edit.
-export function TiptapWordEditor({ assistantDocument, collaboration, manuscriptId, title, document: doc, authoredReview, onChange, onJumpToSource, v1Api, zh = true, documentCommands, revisionHistory, saveStatus, citationLabel, citationContext }: TiptapWordEditorProps) {
+export function TiptapWordEditor({ assistantDocument, collaboration, manuscriptId, title, document: doc, authoredReview, onChange, onJumpToSource, v1Api, zh = true, documentCommands, revisionHistory, saveStatus, citationLabel, citationContext,
+  onTitleChange, titleFocus = false, onTitleFocused, onCitationStyleChange, onShare }: TiptapWordEditorProps) {
   const t = (cn: string, en: string) => (zh ? cn : en);
   const [showToc, setShowToc] = useState(() => doc.blocks.some(block => block.type === "heading"));
   const [tablePanel,setTablePanel] = useState<{manuscriptId:string; initial:ReturnType<typeof currentTable>} | null>(null);
@@ -459,16 +469,44 @@ export function TiptapWordEditor({ assistantDocument, collaboration, manuscriptI
   }
 
   function updateFootnoteText(id: string, nextText: string, layout?: ManuscriptFootnoteRun["layout"]) {
-    const existing = footnotesRef.current.get(id);
-    const updated = existing && replaceManuscriptNoteText(existing, nextText, layout);
-    if (!editor || !updated) return;
-    const tr = editor.state.tr;
+    updateFootnotes(new Map([[id, nextText]]), layout);
+  }
+
+  function updateFootnotes(texts: ReadonlyMap<string, string>, layout?: ManuscriptFootnoteRun["layout"]) {
+    if (!editor) return;
+    const tr = texts.size > 1 ? closeHistory(editor.state.tr) : editor.state.tr;
     editor.state.doc.descendants((node, pos) => {
-      if (node.type.name === "scholarlyFootnote" && node.attrs.footnoteId === id) {
-        tr.setNodeMarkup(pos, undefined, scholarlyFootnoteAttrs(updated, node.attrs.footnoteNum));
-      }
+      if (node.type.name !== "scholarlyFootnote") return;
+      const nextText = texts.get(node.attrs.footnoteId), existing = footnotesRef.current.get(node.attrs.footnoteId);
+      const updated = existing && nextText !== undefined && replaceManuscriptNoteText(existing, nextText, layout);
+      if (updated) tr.setNodeMarkup(pos, undefined, scholarlyFootnoteAttrs(updated, node.attrs.footnoteNum));
     });
     if (tr.docChanged) editor.view.dispatch(tr);
+  }
+
+  // Changing the citation style leaves existing notes alone until the researcher has seen what would change.
+  const [noteStyle, setNoteStyle] = useState<{ manuscriptId: string; offered?: boolean; busy?: boolean; message?: string; changes?: CitationChange[] } | null>(null);
+  const numberedNotes = useRef<ReturnType<typeof allDocumentFootnotes>>([]);
+  numberedNotes.current = footnotesList;
+  const linkedNotes = numberedNotes.current.filter(note => note.sourceLink?.fileId || note.sourceLink?.projectSourceId).length;
+  async function restyleNotes(selection?: CitationChange[]) {
+    const manuscripts = citationContext?.api.manuscripts;
+    if (!manuscripts || !editor || noteStyle?.busy) return;
+    setNoteStyle(current => ({ manuscriptId, busy: true, ...(selection && current?.changes && { changes: current.changes }) }));
+    try {
+      const bibliography = await manuscripts.getBibliography(manuscriptId, citationContext.style);
+      if (editor.isDestroyed) return;
+      if (bibliography.style !== citationContext.style) throw new Error("draft_changed");
+      const { changes, skipped } = linkedNoteChanges(numberedNotes.current, bibliography, doc.pageSettings);
+      if (selection) {
+        updateFootnotes(confirmedNoteTexts(selection, changes));
+        setNoteStyle({ manuscriptId, message: t(`已更新 ${selection.length} 条注释，可以撤销。`, `Updated ${selection.length} notes. This can be undone.`) });
+      } else setNoteStyle(changes.length ? { manuscriptId, changes } : { manuscriptId, message: skipped
+        ? t(`没有可以直接更换的注释。${skipped} 条排版复杂、出处有变或手工改写过，已原样保留，可以交给 AI 助手逐条改。`, `No note can be replaced directly. ${skipped} structured, changed or hand-written notes were kept; the assistant can rewrite them one by one.`)
+        : t("有出处的注释都已符合当前引文格式。", "Linked notes already match the citation style.") });
+    } catch {
+      if (!editor.isDestroyed) setNoteStyle({ manuscriptId, message: t("暂时无法核对出处，注释没有改动，请稍后重试。", "Could not check the sources. No notes were changed. Try again.") });
+    }
   }
 
   const findInput = useRef<HTMLInputElement>(null);
@@ -501,7 +539,9 @@ export function TiptapWordEditor({ assistantDocument, collaboration, manuscriptI
       const nodes=state.doc.slice(from,to).content.content;
       const spans=nodes.map(node=>({text:node.text ?? "",href:node.marks.find(mark=>mark.type.name==="link")?.attrs.href}));
       const replacement=manuscriptReplacement(spans,replaceText);
-      if (!replacement || spans.map(s=>s.text).join("")!==findQuery) {
+      // A match that runs across a link must not make the link disappear unseen.
+      const losesLink=spans.length>1 && replacement?.some((text,i)=>!text && spans[i]!.href);
+      if (!replacement || losesLink || spans.map(s=>s.text).join("")!==findQuery) {
         // No changes have been dispatched. Select the unsafe match for review.
         view.dispatch(state.tr.setSelection(TextSelection.create(state.doc,from,to)).scrollIntoView());
         setUnsafeMatch(true);
@@ -626,7 +666,24 @@ export function TiptapWordEditor({ assistantDocument, collaboration, manuscriptI
   const assistantEnabled=!!broker?.available && !!assistantDocument && !(collaboration && reading);
   const writing=assistantEnabled ? writingContext : undefined;
   usePublishAssistantContext(writingContext,collaboration ? 60 : 20,assistantEnabled);
-  useProjectCitationCommand(manuscriptId, editor && citationContext ? () => setDrawer("cite") : null);
+  // A draft that nobody has clicked into keeps its cursor before the title. A quotation then belongs at the end.
+  const cursorPlaced = useRef(false);
+  useEffect(() => {
+    cursorPlaced.current = false;
+    if (!editor) return;
+    const placed = () => { cursorPlaced.current = true; };
+    editor.on("focus", placed);
+    return () => { editor.off("focus", placed); };
+  }, [editor, manuscriptId]);
+  useProjectCitationCommand(manuscriptId, editor && citationContext ? () => setDrawer("cite") : null,
+    editor && citationContext && writable && !reviewer ? async quotation => {
+      const { api, project, style, accountId: owner, updateProject } = citationContext;
+      const result = await prepareProjectCitation(api, project.project.id, style, { action: "quote", ...quotation }, zh,
+        AbortSignal.timeout(60_000), owner, updateProject);
+      if (!result || editor.isDestroyed || !editor.isEditable || editor.view.composing) throw new Error("draft_changed");
+      if (!cursorPlaced.current) editor.commands.setTextSelection(editor.state.doc.content.size);
+      insertCitation(editor, doc, result);
+    } : null);
   if (!editor) return null;
   const table = currentTable(editor);
   const selectionFormat = readManuscriptFormat(editor,doc.pageSettings);
@@ -658,6 +715,14 @@ export function TiptapWordEditor({ assistantDocument, collaboration, manuscriptI
       {!collaboration && doc.pageSettings.wordTrackRevisions && !reviewer && !identifying && <div className="tt-find-bar" role="status">
         <small>{t("导出到 Word 后会继续跟踪修订。要记录此处的编辑，请在“审阅”中开启修订。","Tracking stays on in the exported Word file. To track edits here, choose Review → Track changes.")}</small>
       </div>}
+      {noteStyle?.manuscriptId === manuscriptId && !noteStyle.changes && <div className="tt-find-bar" role="status">
+        <span>{noteStyle.busy ? t("正在核对注释的出处…", "Checking the sources of the notes…") : noteStyle.message ??
+          t(`引文格式已改为${citationLabel ?? ""}。已有的 ${linkedNotes} 条有出处的注释要一起换吗？`, `The citation style is now ${citationLabel ?? ""}. Change the ${linkedNotes} linked notes as well?`)}</span>
+        {noteStyle.offered && <button type="button" className="tt-btn" disabled={assistantDocument?.saved === false} onClick={() => void restyleNotes()}>{t("核对并更换", "Review changes")}</button>}
+        {!noteStyle.busy && <button type="button" className="tt-btn" onClick={() => setNoteStyle(null)}>{noteStyle.offered ? t("保持原样", "Keep them") : t("知道了", "Dismiss")}</button>}
+      </div>}
+      {noteStyle?.manuscriptId === manuscriptId && noteStyle.changes && <CitationReview changes={noteStyle.changes} zh={zh} busy={!!noteStyle.busy}
+        onClose={() => setNoteStyle(null)} onApply={items => void restyleNotes(items)}/>}
       {reviewer && <div className="tt-find-bar" role="status">
         <span>{t("正在修订","Tracking")} · <bdi>{reviewer}</bdi></span>
         <small>{t("记录段落和单元格内的文字与字符格式修改，以及同样式普通段落的拆分与合并。编辑注释、链接或插入表格等结构需先停止修订。","Tracks text and character formatting in paragraphs and cells, and splits or joins of matching paragraphs. Stop tracking to edit notes or links or insert structures such as tables.")}</small>
@@ -665,7 +730,10 @@ export function TiptapWordEditor({ assistantDocument, collaboration, manuscriptI
       </div>}
       <div className="tt-ribbon" role="toolbar" aria-label={t("文稿编辑", "Manuscript editing")}>
         {assistantDocument && <AssistantButton zh={zh} selected={!editor.state.selection.empty}/>}
-        {documentCommands && <ManuscriptCommandMenu label={t("文件", "File")}>{documentCommands}</ManuscriptCommandMenu>}
+        {documentCommands && <ManuscriptCommandMenu label={t("文件", "File")}>
+          {onTitleChange && !showManuscriptTitle(doc) && <label><span>{t("文稿名称", "Draft name")}</span><DraftTitle title={title} label={t("文稿名称", "Draft name")} onChange={onTitleChange}/></label>}
+          {documentCommands}
+        </ManuscriptCommandMenu>}
         {writable && <>
         <span className="tt-ribbon-group">
           <button type="button" className="tt-btn" onClick={() => editor.chain().focus().undo().run()} disabled={!editor.can().undo()} aria-label={t("撤销", "Undo")} title="Ctrl+Z">↶</button>
@@ -705,6 +773,14 @@ export function TiptapWordEditor({ assistantDocument, collaboration, manuscriptI
           <button type="button" className="tt-btn" aria-pressed={showSymbols} onClick={() => setShowSymbols((v) => !v)}>{t("特殊符号", "Ω")}</button>
         </ManuscriptCommandMenu>
         <ManuscriptCommandMenu label={t("版式", "Layout")}>
+          {citationContext && onCitationStyleChange && <label><span>{t("引文格式", "Citation style")}</span>
+            <select className="tt-select" aria-label={t("引文格式", "Citation style")} value={citationContext.style} onChange={event => {
+              const style = MANUSCRIPT_CITATION_STYLES.find(item => item === event.target.value);
+              if (!style) return;
+              onCitationStyleChange(style);
+              setNoteStyle(linkedNotes ? { manuscriptId, offered: true } : null);
+            }}>{MANUSCRIPT_CITATION_STYLES.map(style => <option key={style} value={style}>{MANUSCRIPT_STYLE_LABELS[style][zh ? "zh" : "en"]}</option>)}</select></label>}
+          {citationContext && linkedNotes > 0 && <button type="button" className="tt-btn" onClick={() => void restyleNotes()}>{t("按引文格式更新注释…", "Match notes to the citation style…")}</button>}
           <button type="button" className="tt-btn" onClick={() => setSectionPanel("current")}>{t("分节与分栏", "Sections and columns")}</button>
           <label><span>{t("行距", "Line spacing")}</span><select className="tt-select" aria-label={t("行距", "Line spacing")} value={String(doc.pageSettings.lineSpacing)}
             onChange={(e) => updateWordPage(editor, { lineSpacing: Number(e.target.value) })}>
@@ -751,6 +827,7 @@ export function TiptapWordEditor({ assistantDocument, collaboration, manuscriptI
             onClick={()=>void toggleTracking()}>{t("修订文字", "Track changes")}</button>
           <button type="button" className="tt-btn" aria-pressed={showReview} onClick={() => setDrawer(showReview ? null : "review")}>{t("批注与修订", "Review")}</button>
         </ManuscriptCommandMenu>}
+        {onShare && <button type="button" className="tt-btn tt-share" onClick={event => onShare(event.currentTarget)}>{t("共享", "Share")}</button>}
         <button type="button" className="tt-btn tt-outline-toggle" aria-pressed={showToc} onClick={() => setShowToc(value => !value)}>{t("大纲", "Outline")}</button>
       </div>
 
@@ -854,9 +931,9 @@ export function TiptapWordEditor({ assistantDocument, collaboration, manuscriptI
             } as CSSProperties}
           >
             <style>{academicEditorCss(doc.pageSettings)}</style>
-            {showManuscriptTitle(doc) && title.trim() && (
-              <h1 className="tt-page-header">{title}</h1>
-            )}
+            {showManuscriptTitle(doc) && title.trim() && <h1 className="tt-page-header">{onTitleChange
+              ? <DraftTitle title={title} label={t("文稿名称", "Draft name")} focus={titleFocus} onFocused={onTitleFocused} onChange={onTitleChange}
+                onDone={() => editor.commands.focus("start")}/> : title}</h1>}
 
             <div className="tt-prosemirror-host"
               onMouseDownCapture={event=>{
@@ -904,10 +981,10 @@ export function TiptapWordEditor({ assistantDocument, collaboration, manuscriptI
                       aria-label={fn.placement === "endnote" ? t(`返回正文尾注 ${label}`, `Back to endnote ${label} in text`) : t(`返回正文脚注 ${label}`, `Back to footnote ${label} in text`)}>
                       {fn.placement === "endnote" ? t("尾注 ", "Endnote ") : ""}[{label}]</button>
                     {!writable || reviewer ? <span>{fn.text}</span> : fn.layout ? <StructuredFootnote layout={fn.layout} zh={zh} onChange={(text, layout) => updateFootnoteText(fn.id, text, layout)} /> :
-                    <textarea rows={1} value={fn.text} onChange={(e) => updateFootnoteText(fn.id, e.target.value)}
+                    <textarea className="tt-note-text" rows={1} value={fn.text} onChange={(e) => updateFootnoteText(fn.id, e.target.value)}
                       aria-label={fn.placement === "endnote" ? t(`尾注 ${label}`, `Endnote ${label}`) : t(`脚注 ${label}`, `Footnote ${label}`)} />}
                     {externalSourceLink(fn.sourceLink,fn.text,!!source)}
-                    {source && <button type="button" className="tt-btn" onClick={source.open}>{source.label}</button>}
+                    {source && <button type="button" className="tt-note-source" onClick={source.open}>{source.label}</button>}
                   </div>;
                 })}
               </section>

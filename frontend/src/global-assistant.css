@@ -101,7 +101,7 @@ body:has(.pdf-reader__more-popover) .ga-launcher { visibility: hidden; }
 .ga-markdown a { color: var(--wb-accent-ink); text-decoration: underline; }
 .ga-table { overflow: auto; max-width: 100%; margin: 12px 0; }
 .ga-table table { border-collapse: collapse; font-size: 13px; min-width: 100%; }
-.ga-table :is(td,th) { padding: 7px 10px; border: 1px solid var(--wb-line); text-align: left; white-space: nowrap; }
+.ga-table :is(td,th) { min-width: 4.5em; padding: 7px 10px; border: 1px solid var(--wb-line); text-align: left; vertical-align: top; overflow-wrap: break-word; }
 .ga-table th { background: var(--wb-subtle); font-weight: 600; }
 .ga-message-actions, .ga-citations { display: flex; flex-wrap: wrap; gap: 4px; font-size: 12px; margin-top: 10px; color: var(--wb-text-2); }
 .ga-message-actions button, .ga-citations button { padding: 5px 8px; }
@@ -113,6 +113,12 @@ body:has(.pdf-reader__more-popover) .ga-launcher { visibility: hidden; }
 .ga-context--disclosure { align-items: flex-start; }
 .ga-context--disclosure span { white-space: normal; overflow-wrap: anywhere; }
 .ga-context button { width: 28px; height: 28px; flex: 0 0 auto; }
+.ga-attached { display: flex; flex-wrap: wrap; gap: 4px; margin: 0 0 6px; }
+.ga-attached:empty { display: none; }
+.ga-attached > :is(.ga-context, .ga-disclosure) { display: inline-flex; align-items: center; gap: 4px; box-sizing: border-box; max-width: 100%; min-height: 24px; margin: 0; padding: 1px 7px; border-radius: 6px; color: var(--wb-text-2); background: var(--theme-hover); font-size: 12px; overflow-wrap: normal; }
+.ga-attached > .ga-disclosure > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ga-attached :is(.ga-context, .ga-disclosure) button { width: auto; min-width: 20px; height: 20px; min-height: 0; padding: 0 4px; border: 0; border-radius: 4px; color: inherit; background: none; font-size: 12px; }
+.ga-attached :is(.ga-context, .ga-disclosure) button:hover:not(:disabled) { color: var(--wb-text); background: var(--theme-border); }
 .ga-tools { font-size: 12px; color: var(--wb-text-2); margin-bottom: 8px; }
 .ga-tools summary { cursor: pointer; width: fit-content; }
 .ga-tools > button { padding: 6px 10px; border: 1px solid var(--wb-line); }
@@ -195,6 +201,10 @@ html .global-assistant .ga-composer textarea { display: block; width: 100%; min-
 .ga-model-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 3px 8px; margin-top: 8px; color: var(--wb-text-2); font-size: 11px; }
 .ga-model-row label { display: flex; align-items: center; gap: 5px; min-width: 0; }
 .ga-model-row select { border: 0; background: transparent; font-size: 11px; max-width: 150px; min-width: 0; }
+.ga-model-row .ga-direct-writing { align-items: flex-start; gap: 8px; color: var(--wb-text); font-size: 12px; }
+.ga-direct-writing input { flex: none; width: 15px; min-height: 0; height: 15px; margin: 2px 0 0; }
+.ga-direct-writing small { display: block; margin-top: 2px; color: var(--wb-text-2); font-size: 11px; line-height: 1.5; }
+.agent-written button { padding: 0 4px; border: 0; color: var(--wb-accent-ink); background: none; font: inherit; cursor: pointer; }
 .ga-disclosure { display: block; margin-top: 5px; color: var(--wb-text-2); font-size: 10px; overflow-wrap: anywhere; }
 .global-assistant--expanded {
   --ga-history-width: clamp(160px, 20%, 260px);

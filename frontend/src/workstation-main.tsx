@@ -1,3 +1,4 @@
+import "./window-frame.ts";
 import { desktopHost } from "./desktop-host.ts";
 import { localFontFamilies, unlistedFonts } from "./word-local-fonts.ts";
 import { StrictMode } from "react";

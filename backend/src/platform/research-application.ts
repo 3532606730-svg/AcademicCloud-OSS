@@ -27,6 +27,9 @@ import { CompatibleAiProbeAdapter } from "../ai-gateway/compatible-probe-adapter
 import { AnthropicAiProbeAdapter } from "../ai-gateway/anthropic-probe-adapter.js";
 import { AiExecutionService } from "../ai-gateway/execution-service.js";
 import { SqliteAiExecutionRepository } from "../persistence/sqlite/ai-execution-repository.js";
+import { OcrServicesService } from "../ocr-services/service.js";
+import type { OcrHttp } from "../ocr-services/transport.js";
+import { SqliteOcrServiceRepository } from "../persistence/sqlite/ocr-service-repository.js";
 import { ResearchSourcesService } from "../research-sources/service.js";
 import { FederatedAcademicSearchService } from "../research-sources/federated-search.js";
 import { ServerSourceCredentialVault } from "../research-sources/credential-vault.js";
@@ -70,10 +73,12 @@ interface ResearchComposition {
   aiConnectionRuntime: AiConnectionRuntime | undefined;
   researchSourcesRuntime: { egress: SourceEgressPort; client: SourceHttpsClient } | undefined;
   researchAgentOptions: ResearchAgentCompositionOptions | undefined;
+  /** Tests answer recognition requests themselves. */
+  ocrHttp?: OcrHttp | undefined;
 }
 
 export async function composeResearchApplication({ config, storage, database, persistence, drive, computeRuntime,
-  aiVaultKey, aiConnectionRuntime, researchSourcesRuntime, researchAgentOptions, deviceOnly }: ResearchComposition) {
+  aiVaultKey, aiConnectionRuntime, researchSourcesRuntime, researchAgentOptions, deviceOnly, ocrHttp }: ResearchComposition) {
   const { libraryService, workspaceRepository, workspace, sharedProjects, sharedSourceManifests } = drive;
   const aiGatewayRepository = new SqliteAiGatewayRepository(database);
   const aiModelProviderRepository = new SqliteModelProviderRepository(database);
@@ -156,6 +161,7 @@ export async function composeResearchApplication({ config, storage, database, pe
     taskCenter: taskCenterService,
   };
   const savedLibraryViews = new SavedLibraryViews(persistence, database, libraryService);
+  const ocrServices = new OcrServicesService(persistence, new SqliteOcrServiceRepository(database), aiModelProviderRepository, aiGatewayVault, aiVaultKey, deviceOnly, ocrHttp);
   const app = await createApp({
     ...(deviceOnly ? {auth:drive.options.auth!,logger:drive.options.logger} : drive.options),
     ...(researchAgentOptions?.databaseDirectory ? { databaseDirectory: researchAgentOptions.databaseDirectory } : {}),
@@ -168,6 +174,7 @@ export async function composeResearchApplication({ config, storage, database, pe
     localOcr: libraryOptions.localOcr,
     aiGateway: { service: new AiGatewayService(persistence, aiGatewayRepository, aiGatewayVault, undefined, undefined, aiProbes, aiExecution) },
     aiModelRegistry: { service: new ModelProviderRegistryService(persistence, aiModelProviderRepository, aiGatewayRepository, aiGatewayVault) },
+    ocrServices: { service: ocrServices },
     aiConnection: { service: new AiConnectionService(persistence, aiGatewayRepository, aiGatewayVault,
       aiConnectionRuntime?.egress ?? aiEgress, aiConnectionRuntime?.adapter ?? new CompatibleAiModelsAdapter(), undefined, aiAdmission,
       { repository: aiModelProviderRepository, vault: aiGatewayVault }) },
@@ -179,6 +186,8 @@ export async function composeResearchApplication({ config, storage, database, pe
     manuscripts: { projects: researchProjectsService, manuscripts: manuscriptsService },
   });
 
+  // The device reads pages through this service directly, next to its one-at-a-time request path (local-runtime/entry.ts).
+  app.decorate("ocrServices", ocrServices);
   const desktopRetention = libraryOptions.localOcr.retention;
   let researchCore: Promise<ResearchAgentCore> | undefined;
   // Lazy: the agent Core, its deployment-owned accounting rules and its runtime load on first use. ADR-070: claimed runs execute in

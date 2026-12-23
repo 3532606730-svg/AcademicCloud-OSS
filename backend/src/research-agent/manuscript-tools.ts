@@ -58,7 +58,7 @@ function assertManuscriptScopeAllowed(
 function mapManuscriptError(error: unknown): never {
   if (error instanceof ManuscriptError) {
     if (error.code === "not_found") throw new ResearchToolError("not_found_or_forbidden");
-    if (error.code === "invalid_input") throw new ResearchToolError("invalid_input");
+    if (error.code === "invalid_input") throw new ResearchToolError("invalid_input", error.reason);
     throw new ResearchToolError("capability_unavailable");
   }
   throw error;

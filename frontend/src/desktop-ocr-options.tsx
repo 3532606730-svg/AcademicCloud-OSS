@@ -1,12 +1,31 @@
 import { useEffect, useState } from "react";
-import { desktopOcrStrategy, type DesktopOcrAnalysis, type DesktopOcrStrategy } from "@academiccloud/compute-contracts";
-import type { desktopHost, DesktopComputeCapabilities } from "./desktop-host.ts";
+import { chosenOcrService, desktopOcrStrategy, ocrServiceChoice, type DesktopOcrAnalysis, type DesktopOcrEngineChoice, type DesktopOcrStrategy } from "@academiccloud/compute-contracts";
+import { desktopHost, type DesktopComputeCapabilities } from "./desktop-host.ts";
 import { ocrRecoveryMessage } from "./desktop-ocr-progress.ts";
+import { openDesktopPreferences } from "./desktop-preference-state.ts";
+import { ocrServiceEstimate, ocrServiceRate } from "./ocr-service-text.ts";
+import { ocrServiceOf, useOcrServices, useUsualOcrEngine, type OcrServicesConnection } from "./use-ocr-services.ts";
+import "./settings-list.css";
 
 type Compute = NonNullable<NonNullable<ReturnType<typeof desktopHost>>["compute"]>;
 
-export function automaticOcr(scope: DesktopOcrStrategy["scope"]): DesktopOcrStrategy {
-  return desktopOcrStrategy("auto", scope)!;
+export function automaticOcr(scope: DesktopOcrStrategy["scope"], engine: DesktopOcrEngineChoice = "auto"): DesktopOcrStrategy {
+  return { ...desktopOcrStrategy("auto", scope)!, engine };
+}
+
+/** Everything a page can be read with: this computer and the services the researcher connected. */
+export function useOcrMethods(compute: Compute | undefined, connection: OcrServicesConnection | undefined, visible: boolean) {
+  const probe = useOcrLanguages(compute, visible);
+  const services = useOcrServices(connection, visible);
+  const [usual] = useUsualOcrEngine(connection?.accountId);
+  // A service that is gone no longer decides how the next document is read.
+  const known = usual === "auto" || !services || !!ocrServiceOf(usual, services);
+  return { probe, services, usual: known ? usual : "auto" as const };
+}
+export type OcrMethods = ReturnType<typeof useOcrMethods>;
+export function ocrMethodReady({ engine, language }: DesktopOcrStrategy, { probe, services }: OcrMethods): boolean {
+  if (chosenOcrService(engine)) return !!ocrServiceOf(engine, services);
+  return !!probe.languages?.length && (language === "auto" || probe.languages.includes(language));
 }
 
 export function ocrRequest(strategy: DesktopOcrStrategy) {
@@ -70,27 +89,17 @@ export function ocrFallbackNotice(pages: number | undefined, zh: boolean) {
     : `Basic OCR was used on ${pages} ${pages === 1 ? "page" : "pages"} without a usable on-device AI plan.`;
 }
 
-export function OcrPlanningNote({ planning, strategy, zh, book = false, fallbackPages, missingWindowsLanguages }: {
-  missingWindowsLanguages?: string[] | undefined;
-  book?: boolean;
-  fallbackPages?: number | undefined;
-  planning: DesktopOcrAnalysis["ocrPlanning"];
-  strategy: DesktopOcrStrategy | undefined;
-  zh: boolean;
-}) {
-  const specified = strategy && [strategy.language, strategy.layout, strategy.direction, strategy.engine].some(value => value !== "auto");
-  const source = planning === "model" ? (zh ? "本机 AI 已选择识别方式。" : "On-device AI selected the recognition method.")
-    : planning === "unavailable" ? (zh ? "本机 AI 暂不可用，已采用基础识别。" : "On-device AI was unavailable. Basic OCR was used.")
-    : planning === "invalid" ? (zh ? "本机 AI 未给出可用方案，已采用基础识别。" : "On-device AI returned no usable plan. Basic OCR was used.")
-    : null;
-  const settings = specified ? (zh ? "识别设置由你指定。" : "Custom OCR settings selected.") : null;
-  const fallback = ocrFallbackNotice(fallbackPages, zh);
-  const missing = missingWindowsLanguages?.map(code => ocrLanguageName(code, zh)).join(zh ? "、" : ", ");
-  const notice = missing && (zh ? "原文可能含有" + missing + "。识别时 Windows 未提供对应的识别语言包，请对照原页核对。"
-    : "The page may contain " + missing + ". Windows OCR had no matching language pack at scan time. Check the original.");
-  if (!source && !settings && !fallback && !notice) return null;
-  const latest = fallback && planning !== "model" ? null : source;
-  return <p>{book && latest && (zh ? "最近一次识别 · " : "Latest scan · ")}{[latest, settings, fallback, notice].filter(Boolean).join(zh ? "" : " ")}</p>;
+/** Only what the researcher can act on. How the engines were chosen belongs to the details of a page. */
+export function OcrLanguageNote({ missingWindowsLanguages, zh }: { missingWindowsLanguages?: string[] | undefined; zh: boolean }) {
+  if (!missingWindowsLanguages?.length) return null;
+  const missing = missingWindowsLanguages.map(code => ocrLanguageName(code, zh)).join(zh ? "、" : ", ");
+  return <p>{zh ? `原文可能含有${missing}，而 Windows 没有安装对应的语言包，容易读错。可以安装语言包，或改用在线识别服务。`
+    : `The text may contain ${missing}, and Windows has no language pack for it, so misreadings are likely. Install the pack or use an online service.`}</p>;
+}
+
+export function ocrPlanningText(planning: DesktopOcrAnalysis["ocrPlanning"], zh: boolean) {
+  return planning === "model" ? (zh ? "由本机 AI 选择识别方式" : "Method chosen by on-device AI")
+    : planning ? (zh ? "本机 AI 不可用，按通用方式识别" : "On-device AI unavailable, general method used") : null;
 }
 
 export function OcrLanguageOptions({ languages, zh }: { languages: string[]; zh: boolean }) {
@@ -100,15 +109,47 @@ export function OcrLanguageOptions({ languages, zh }: { languages: string[]; zh:
   </>;
 }
 
-export function OcrOptions({ strategy, probe, disabled, checkingBlocked = disabled, onChange, zh }: {
+/** One question first: how is it read? Language and layout only concern this computer and stay folded away. */
+export function OcrOptions({ strategy, methods, disabled, checkingBlocked = disabled, pages, onChange, zh }: {
   strategy: DesktopOcrStrategy;
-  probe: ReturnType<typeof useOcrLanguages>;
+  methods: OcrMethods;
   checkingBlocked?: boolean;
   disabled: boolean;
+  /** How many pages would be read, for the estimated cost. */
+  pages?: number | undefined;
   onChange: (strategy: DesktopOcrStrategy) => void;
   zh: boolean;
 }) {
-  const {languages, state} = probe;
+  const { services, probe } = methods;
+  const online = chosenOcrService(strategy.engine) !== null, service = ocrServiceOf(strategy.engine, services);
+  const canAdd = desktopHost()?.workstation?.kind === "workspace";
+  return <div className="ocr-options">
+    {(!!services?.length || online || canAdd) && <label className="ocr-options__method"><span>{zh ? "识别方式" : "Read with"}</span>
+      <select value={online ? strategy.engine : "auto"} disabled={disabled} onChange={event => {
+        if (event.target.value === "add") openDesktopPreferences("ocr");
+        else onChange({ ...strategy, engine: event.target.value as DesktopOcrEngineChoice });
+      }}>
+        <option value="auto">{zh ? "本机识别（免费，不联网）" : "This computer (free, offline)"}</option>
+        {services?.map(item => <option key={item.id} value={ocrServiceChoice(item.id)}>{item.name}</option>)}
+        {online && !service && <option value={strategy.engine} disabled>{!services ? (zh ? "正在读取…" : "Loading…") : (zh ? "原来的识别服务已移除" : "The earlier service was removed")}</option>}
+        {canAdd && <option value="add">{zh ? "添加识别服务…" : "Add a recognition service…"}</option>}
+      </select></label>}
+    {service && <small className="ocr-options__note">{service.local ? (zh ? `书页送到你自己网络里的 ${service.host}，不经过互联网。` : `Pages go to ${service.host} in your own network, not over the internet.`)
+      : zh ? `书页图片会发送到 ${service.host}，${pages ? `${pages} 页` : ""}${pages ? ocrServiceEstimate(service.price, pages, zh) : ocrServiceRate(service.price, zh)}。`
+      : `Page images are sent to ${service.host}; ${pages ? `${pages} ${pages === 1 ? "page" : "pages"}, ${ocrServiceEstimate(service.price, pages, zh)}` : ocrServiceRate(service.price, zh)}.`}</small>}
+    {(strategy.scope === "all" || strategy.scope === "missing") && <label className="ocr-options__method"><span>{zh ? "识别范围" : "Pages"}</span>
+      <select value={strategy.scope} disabled={disabled} onChange={event => onChange({ ...strategy, scope: event.target.value === "all" ? "all" : "missing" })}>
+        <option value="missing">{zh ? "只识别没有文字的页" : "Pages without text"}</option>
+        <option value="all">{zh ? "整本重新识别，保留我的校订" : "All pages again, keeping my corrections"}</option>
+      </select></label>}
+    {!online && <LocalOcrOptions strategy={strategy} probe={probe} disabled={disabled} checkingBlocked={checkingBlocked} onChange={onChange} zh={zh} />}
+  </div>;
+}
+
+function LocalOcrOptions({ strategy, probe, disabled, checkingBlocked, onChange, zh }: {
+  strategy: DesktopOcrStrategy; probe: ReturnType<typeof useOcrLanguages>; disabled: boolean; checkingBlocked: boolean; onChange: (strategy: DesktopOcrStrategy) => void; zh: boolean;
+}) {
+  const { languages, state } = probe;
   if (!languages?.length) {
     const checking = state === "checking" || state === "slow";
     const message = state === "checking" ? (zh ? "正在检查本机识别能力…" : "Checking on-device OCR…")
@@ -124,10 +165,10 @@ export function OcrOptions({ strategy, probe, disabled, checkingBlocked = disabl
     </>;
   }
   const unavailable = strategy.language !== "auto" && !languages.includes(strategy.language);
-  const adjusted = strategy.scope === "all" || strategy.language !== "auto" || strategy.layout !== "auto" || strategy.direction !== "auto" || strategy.engine !== "auto";
-  return <details open={adjusted}>
-    <summary>{zh ? "调整识别方式" : "Adjust recognition"}</summary>
-    <label>{zh ? "原文语言" : "Document language"} <select value={strategy.language} disabled={disabled}
+  const adjusted = strategy.language !== "auto" || strategy.layout !== "auto" || strategy.direction !== "auto" || strategy.engine !== "auto";
+  return <details className="settings-more" open={adjusted}>
+    <summary>{zh ? "识别不准？指定语言和版式" : "Misread? Set language and layout"}</summary>
+    <label className="ocr-options__method"><span>{zh ? "原文语言" : "Document language"}</span><select value={strategy.language} disabled={disabled}
       onChange={event => onChange({ ...strategy, language: event.target.value })}>
       {unavailable && <option value={strategy.language} disabled>{zh ? "上次的语言不可用，请重新选择" : "Previous language unavailable. Choose a language."}</option>}
       <OcrLanguageOptions languages={languages} zh={zh}/>
@@ -135,23 +176,18 @@ export function OcrOptions({ strategy, probe, disabled, checkingBlocked = disabl
     {strategy.engine !== "auto" && <button type="button" disabled={disabled} onClick={() => onChange({ ...strategy, engine: "auto" })}>
       {zh ? "恢复自动选择识别引擎" : "Choose the OCR engine automatically"}
     </button>}
-    <label>{zh ? "排版" : "Layout"} <select value={strategy.layout} disabled={disabled}
+    <label className="ocr-options__method"><span>{zh ? "排版" : "Layout"}</span><select value={strategy.layout} disabled={disabled}
       onChange={event => onChange({ ...strategy, layout: event.target.value as DesktopOcrStrategy["layout"] })}>
       <option value="auto">{zh ? "自动判断" : "Detect automatically"}</option>
       <option value="horizontal">{zh ? "横排" : "Horizontal"}</option>
       <option value="vertical">{zh ? "竖排" : "Vertical"}</option>
     </select></label>
-    <label>{zh ? "阅读方向" : "Reading direction"} <select value={strategy.direction} disabled={disabled}
+    <label className="ocr-options__method"><span>{zh ? "阅读方向" : "Reading direction"}</span><select value={strategy.direction} disabled={disabled}
       onChange={event => onChange({ ...strategy, direction: event.target.value as DesktopOcrStrategy["direction"] })}>
       <option value="auto">{zh ? "自动判断" : "Detect automatically"}</option>
       <option value="ltr">{zh ? "从左到右" : "Left to right"}</option>
       <option value="rtl">{zh ? "从右到左" : "Right to left"}</option>
       <option value="ttb">{zh ? "从上到下" : "Top to bottom"}</option>
     </select></label>
-    {(strategy.scope === "all" || strategy.scope === "missing") && <label>{zh ? "识别范围" : "Pages to scan"} <select value={strategy.scope} disabled={disabled}
-      onChange={event => onChange({ ...strategy, scope: event.target.value === "all" ? "all" : "missing" })}>
-      <option value="missing">{zh ? "仅补齐缺字页" : "Pages without text"}</option>
-      <option value="all">{zh ? "重新识别全书，保留校订" : "Rescan all pages, keeping corrections"}</option>
-    </select></label>}
   </details>;
 }

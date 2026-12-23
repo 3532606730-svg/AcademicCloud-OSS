@@ -112,13 +112,17 @@ export function parseResearchIndexedSearch(value: unknown): { query: string; lib
   if (typeof value.query !== "string" || !value.query.trim() || value.query.length > INDEXED_READER_LIMITS.queryChars || !value.query.isWellFormed() || value.query.includes("\0")) fail("invalid_input");
   if (value.libraryId !== undefined) id(value.libraryId); if (value.projectId !== undefined) id(value.projectId); if (value.documentId !== undefined) id(value.documentId);
   if (value.wholeLibrary !== undefined && typeof value.wholeLibrary !== "boolean") fail("invalid_input");
-  // One place to look per search: a document, a collection or the whole Library.
-  if ([value.source, value.documentId, value.projectId, value.wholeLibrary].filter(item => item !== undefined).length > 1) fail("invalid_input");
+  // One place to look per search: a document, a collection or the whole Library. A named document is the narrowest and decides.
+  if (value.source !== undefined && value.documentId !== undefined) fail("invalid_input");
+  const named = value.source !== undefined || value.documentId !== undefined;
+  const projectId = named ? undefined : value.projectId;
+  const wholeLibrary = named || projectId !== undefined && !value.wholeLibrary ? undefined : value.wholeLibrary;
+  if (projectId !== undefined && wholeLibrary !== undefined) fail("invalid_input");
   if (value.limit !== undefined) integer(value.limit, 1, RESEARCH_SEARCH_WINDOW.max);
   if (value.offset !== undefined) integer(value.offset, 0, Number.MAX_SAFE_INTEGER);
   return { query: value.query.trim(), ...(value.libraryId === undefined ? {} : { libraryId: value.libraryId }),
-    ...(value.projectId === undefined ? {} : { projectId: value.projectId }), ...(value.source === undefined ? {} : { source: source(value.source) }),
-    ...(value.documentId === undefined ? {} : { documentId: value.documentId }), ...(value.wholeLibrary === undefined ? {} : { wholeLibrary: value.wholeLibrary }),
+    ...(projectId === undefined ? {} : { projectId }), ...(value.source === undefined ? {} : { source: source(value.source) }),
+    ...(value.documentId === undefined ? {} : { documentId: value.documentId }), ...(wholeLibrary === undefined ? {} : { wholeLibrary }),
     ...(value.limit === undefined ? {} : { limit: value.limit }), ...(value.offset === undefined ? {} : { offset: value.offset }) };
 }
 /** Where a stored search looked, for rechecking it. */
@@ -517,19 +521,27 @@ export class ResearchReadEvidence {
       if (origin.kind === "private_ocr" && devicePrivateOcr && !devicePrivateOcr.active(account,libraryId,source))
         return devicePrivateOcr.run(account,source,libraryId,next);
       if ((origin.kind === "native_text" || origin.kind === "shared_ocr") && location.kind === "page_text" && devicePage
-        && !devicePage.current(account,libraryId,source,location.physicalPage)) {
-        const loaded = await devicePage.run(account,source,libraryId,location.physicalPage,async () => ({value:await next()}));
+        && !devicePage.current(account,libraryId,source,location.physicalPage,origin.pageTextId)) {
+        const loaded = await devicePage.run(account,source,libraryId,location.physicalPage,async () => ({value:await next()}),undefined,origin.pageTextId);
         return loaded ? loaded.value : fail("source_changed");
       }
       return next();
     };
-    return bind(0);
+    return this.withPagesOf(principal.accountId,plan.map(({receipt})=>receipt),() => bind(0));
+  }
+  /** The pages of these receipts are fetched together, not one after the other. */
+  private withPagesOf<T>(account: string, receipts: readonly SourceReadReceipt[], work: () => Promise<T>): Promise<T> {
+    const pages = receipts.flatMap(({source,origin,location}) => (origin.kind === "native_text" || origin.kind === "shared_ocr") && location.kind === "page_text"
+      ? [{source,physicalPage:location.physicalPage,pageTextId:origin.pageTextId}] : []);
+    return this.services.devicePage?.together?.(account,pages,work) ?? work();
   }
   async revalidateEvidenceAsync(context: CoreExecutionContext, values: readonly string[]): Promise<EvidenceRead[]> {
     if (!this.services.devicePrivateOcr && !this.services.devicePage && !this.services.deviceCatalogue) return this.revalidateEvidence(context, values);
     const principal = this.principal(context);
     const ids = receiptIds(values,PROVIDER_STEP_LIMITS.receipts);
     const memo: RecheckMemo = new Map(), out: EvidenceRead[] = [];
+    const receipts = this.services.store.inRunTransaction(context,() => ids.map(id => this.services.store.getReceipt(context,id)));
+    return this.withPagesOf(principal.accountId,receipts,async () => {
     for (const id of ids) {
       const check = () => this.services.store.inRunTransaction(context,run => {
         if (run.envelope.scope.kind === "none") fail("tool_not_allowed");
@@ -547,6 +559,7 @@ export class ResearchReadEvidence {
       }));
     }
     return out;
+    });
   }
   async revalidateReceiptsAsync(context: CoreExecutionContext, values: readonly string[]): Promise<SourceReadReceipt[]> {
     return (await this.revalidateEvidenceAsync(context, values)).map(read => read.receipt);
@@ -576,6 +589,8 @@ export class ResearchReadEvidence {
   }
 }
 
+/** The search ran over the text on the researcher's computer: text layers, recognised pages and corrections. Saved runs still carry the second name. */
+const DEVICE_TEXT_LIMITATIONS = ["text_on_this_computer_first_16000_characters_per_page","cached_pdf_native_text_only_first_16000_characters_per_page"];
 const identifierSchema: Json = { type: "string", pattern: "^[A-Za-z0-9_-]{1,128}$", maxLength: 128 };
 const objectSchema = (properties: Record<string, Json>, required = Object.keys(properties)): Json => ({ type: "object", additionalProperties: false, properties, required });
 const sourceSchema = objectSchema({ resourceId: identifierSchema, artifactId: identifierSchema, artifactVersionId: identifierSchema, sourceId: identifierSchema });
@@ -728,7 +743,8 @@ export function createResearchReadTools(services: ResearchReadToolServices,
         ? {reader,library:navigation.libraryId} : null;
     });
     const verified = services.devicePage && open
-      ? await services.devicePage.run(context.authenticatedAccountId,open.reader.source,open.library,open.reader.physicalPage,read,() => fail("context_unavailable")) : null;
+      ? await services.devicePage.run(context.authenticatedAccountId,open.reader.source,open.library,open.reader.physicalPage,read,() => fail("context_unavailable"),
+        selected ? open.reader.selections[0]?.textRevision : undefined) : null;
     return verified ?? read();
   }
   return [
@@ -872,7 +888,7 @@ export function createResearchReadTools(services: ResearchReadToolServices,
       + "past_end (the range starts after the page's text), outside_selection, changed (search again for the current edition), not_accessible, not_available.",
       objectSchema({
         pages: { ...indexedPageList, maxItems: 500 },
-        libraryId: { type: "string", pattern: "^[A-Za-z0-9_-]{1,128}$", maxLength: 128, description: "Required in range mode (alongside source, startPage, endPage). Omit when using pages[]." },
+        libraryId: { type: "string", pattern: "^[A-Za-z0-9_-]{1,128}$", maxLength: 128, description: "Required in range mode (alongside source, startPage, endPage). With pages[] it counts for the entries that name none." },
         source: sourceSchema,
         startPage: { type: "integer", minimum: 1, maximum: 1_000_000 },
         endPage: { type: "integer", minimum: 1, maximum: 1_000_000 },
@@ -882,10 +898,18 @@ export function createResearchReadTools(services: ResearchReadToolServices,
         if (!value || typeof value !== "object" || Array.isArray(value)) fail("invalid_input");
         const raw = value as Record<string, unknown>;
         if (Object.hasOwn(raw, "pages")) {
-          object(raw, ["pages"]);
-          const pages = array(raw.pages, 500);
+          // A library or book given once beside the list counts for every entry that names none.
+          object(raw, ["pages"], ["libraryId", "source"]);
+          const { pages: list, ...shared } = raw;
+          const pages = array(list, 500);
           if (!pages.length) fail("invalid_input");
-          return json({ pages: pages.map(parseIndexedPageRead).slice(0, INDEXED_READER_LIMITS.pages) });
+          return json({ pages: pages.map(page => {
+            if (!page || typeof page !== "object" || Array.isArray(page)) return parseIndexedPageRead(page);
+            const entry: Record<string, unknown> = { ...shared, ...page };
+            // Models repeat the document's id next to its source.
+            if (entry.resourceId !== undefined && entry.resourceId === (entry.source as SourceVersion | undefined)?.resourceId) delete entry.resourceId;
+            return parseIndexedPageRead(entry);
+          }).slice(0, INDEXED_READER_LIMITS.pages) });
         }
         object(raw, ["libraryId", "source", "startPage", "endPage"]);
         id(raw.libraryId);
@@ -912,11 +936,12 @@ export function createResearchReadTools(services: ResearchReadToolServices,
         + "when nextOffset is not null, search again with that offset for the next pages. To read a whole page, use read_indexed_pages. "
         + "Where it looks: by default the collection that is open (the workspace's projectId or collectionId), otherwise the whole library. Give at most one of: documentId, to search only one document (its id from any result); "
         + "projectId, to search another of your collections (from list_research_collections); wholeLibrary: true, to search the whole library while a collection is open. libraryId may be left out."
+        + (cachedIndex ? " Pages that were only recognised on this computer are found by global_hybrid_search." : "")
         + (sharedIndex ? " The shared index covers Library content only. See privateCorrectionsIncluded for whether personal corrections were searched." : ""),
       objectSchema({ query: { type: "string", minLength: 1, maxLength: INDEXED_READER_LIMITS.queryChars }, libraryId: identifierSchema,
         projectId: identifierSchema, documentId: identifierSchema, wholeLibrary: { type: "boolean" },
         limit: { type: "integer", minimum: 1, maximum: RESEARCH_SEARCH_WINDOW.max }, offset: { type: "integer", minimum: 0 } }, ["query"]),
-      objectSchema({ reads: readsSchema, indexedOnly: sharedIndex ? {type:"boolean"} : {const:false}, privateCorrectionsIncluded: sharedIndex ? {type:"boolean"} : {const:true}, limitations: { type: "array", maxItems: cachedIndex ? 2 : 1, items: cachedIndex ? { enum: ["account_private_machine_text_not_indexed","cached_pdf_native_text_only_first_16000_characters_per_page","incomplete_document_or_page_coverage"] } : { const: "account_private_machine_text_not_indexed" } },
+      objectSchema({ reads: readsSchema, indexedOnly: sharedIndex ? {type:"boolean"} : {const:false}, privateCorrectionsIncluded: sharedIndex ? {type:"boolean"} : {const:true}, limitations: { type: "array", maxItems: cachedIndex ? 2 : 1, items: cachedIndex ? { enum: ["account_private_machine_text_not_indexed",...DEVICE_TEXT_LIMITATIONS,"incomplete_document_or_page_coverage"] } : { const: "account_private_machine_text_not_indexed" } },
         unsupportedAccountResources: { type: "integer", minimum: 0 }, total: { type: "integer", minimum: 0 }, offset: { type: "integer", minimum: 0 },
         nextOffset: { anyOf: [{ type: "integer", minimum: 1 }, { type: "null" }] },
         ...(windowedDocuments && { matchingDocuments: { type: "integer", minimum: 0 }, documentsTruncated: { const: true } }),
@@ -942,7 +967,7 @@ export function createResearchReadTools(services: ResearchReadToolServices,
               const reads=window.entries.length ? await services.indexedReader.readToolPages(context,{pages:window.entries.map(({source,page,range,libraryId})=>({
                 source,libraryId:window.cached?libraryId:target.libraryId,physicalPage:page.physicalPage,pageTextId:page.pageTextId,range}))},services.mayReadDeviceSources,"passages") : [];
               return success(json({reads:reads.map(summary),indexedOnly:true,privateCorrectionsIncluded:false,
-                limitations:window.cached?["cached_pdf_native_text_only_first_16000_characters_per_page",...(window.partial || omittedSelections?["incomplete_document_or_page_coverage"]:[])]:[],unsupportedAccountResources:0,
+                limitations:window.cached?[DEVICE_TEXT_LIMITATIONS[0],...(window.partial || omittedSelections?["incomplete_document_or_page_coverage"]:[])]:[],unsupportedAccountResources:0,
                 total:window.total,offset:window.offset,nextOffset:window.nextOffset,...searchDocuments(window.documents,reads,window.matchingDocuments),
                 observation:"indexed_search_snapshot",observedAt:observedAt()}),reads);
             });
@@ -956,7 +981,7 @@ export function createResearchReadTools(services: ResearchReadToolServices,
         if (!result.ok) return;
         const search = parseResearchIndexedSearch(input);
         const window=result.value as {indexedOnly?:boolean;total?:number;limitations?:string[];documents?:{source:SourceVersion;libraryId:string}[]};
-        if (window.limitations?.includes("cached_pdf_native_text_only_first_16000_characters_per_page")) {
+        if (DEVICE_TEXT_LIMITATIONS.some(name=>window.limitations?.includes(name))) {
           if (!window.documents || !deviceScope(context,search,window.documents)) fail("tool_not_allowed");
           // Recheck the same local originals as the initial search, including books
           // outside this page of hits. Never substitute a remote locator for a missing copy.

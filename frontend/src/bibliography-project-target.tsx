@@ -2,6 +2,17 @@ import { useEffect, useRef, useState } from "react";
 import { isImeKey } from "./ime-key.ts";
 import type { ManuscriptsApi, ResearchProjectSummary } from "./manuscript-api.ts";
 
+const LAST_PROJECT = "academiccloud.writing.lastProjectId";
+/** The project a researcher worked in last stays the first choice after a restart, too. */
+export function lastWritingProject(): string | undefined {
+  try { return window.sessionStorage.getItem(LAST_PROJECT) ?? window.localStorage.getItem(LAST_PROJECT) ?? undefined; }
+  catch { return undefined; }
+}
+export function rememberWritingProject(id: string): void {
+  try { window.sessionStorage.setItem(LAST_PROJECT, id); window.localStorage.setItem(LAST_PROJECT, id); }
+  catch { /* Storage may be disabled. */ }
+}
+
 export function ProjectTarget({ api, selected, select, busy, zh, writing = false }: {
   api: ManuscriptsApi;
   selected: ResearchProjectSummary | undefined;
@@ -35,8 +46,7 @@ export function ProjectTarget({ api, selected, select, busy, zh, writing = false
       setProjects(available);
       let last = preferred;
       if (writing && !last) {
-        try { last = window.sessionStorage.getItem("academiccloud.writing.lastProjectId") ?? undefined; }
-        catch { /* Storage may be disabled. */ }
+        last = lastWritingProject();
       }
       select(available.find(p => p.id === last) ?? (writing || available.length === 1 ? available[0] : undefined));
       if (!available.length) setDraft("");

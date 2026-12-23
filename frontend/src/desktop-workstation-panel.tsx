@@ -30,7 +30,8 @@ function formatBytes(bytes: number): string {
 type WorkstationActions = {
   retentionApi?: DesktopRetentionApi | undefined;
   onOpenOffline?: (() => void) | undefined;
-  onOpenCachedPage?: ((target: { key: string; resourceId: string; sourceId: string; page: number }) => void) | undefined;
+  /** Without a page the document opens where it was left. */
+  onOpenCachedPage?: ((target: { key: string; resourceId: string; sourceId: string; page?: number }) => void) | undefined;
   onCacheChanged?: (() => void) | undefined;
   disabled?: boolean;
   accountId?: string;
@@ -49,6 +50,16 @@ export function DesktopWorkstationControl(actions: WorkstationActions) {
     </button>
     {open && <DesktopWorkstationDialog host={host} onClose={() => setOpen(false)} {...actions} />}
   </>;
+}
+
+/** How much of a downloaded book can be searched, in one phrase. */
+function textOf(coverage: DesktopLocalBookCoverage, zh: boolean): string {
+  const { pageCount, nonEmptyNativePages, nativeScanPending } = coverage, recognized = coverage.recognizedMissingPages ?? coverage.ocrTextPages ?? 0;
+  if (nativeScanPending) return zh ? `共 ${pageCount} 页，还没有读取文字` : `${pageCount} pages, text not read yet`;
+  const searchable = Math.min(pageCount, nonEmptyNativePages + recognized);
+  return searchable >= pageCount ? (zh ? `共 ${pageCount} 页，全部可以搜索` : `all ${pageCount} pages searchable`)
+    : searchable ? (zh ? `共 ${pageCount} 页，${searchable} 页可以搜索` : `${searchable} of ${pageCount} pages searchable`)
+    : (zh ? `共 ${pageCount} 页，是扫描图，还不能搜索` : `${pageCount} scanned pages, not searchable yet`);
 }
 
 export function DesktopWorkstationDialog({ host, onClose, onOpenOffline, onOpenCachedPage, onCacheChanged, retentionApi, section, accountId }: WorkstationActions & {
@@ -397,7 +408,7 @@ export function DesktopWorkstationDialog({ host, onClose, onOpenOffline, onOpenC
             className="button button--small"
             onClick={() => { onClose(); onOpenOffline(); }}
           >
-            {zh ? "离线文献" : "Offline library"}
+            {zh ? "打开离线工作台" : "Offline library"}
           </button>
         )}
         {refreshButton}
@@ -507,14 +518,14 @@ export function DesktopWorkstationDialog({ host, onClose, onOpenOffline, onOpenC
 
       {(!section || section === "storage" || section === "ocr") && <div className="dw-card">
         <div className="dw-card-head">
-          <h3>{zh ? "本机原件缓存" : "Local Original Cache"}</h3>
+          <h3>{zh ? "已下载的文献" : "Local Original Cache"}</h3>
           {cache && (
             <span className="muted">
               {cachedCount} {zh ? "本" : cachedCount === 1 ? "item" : "items"} · {formatBytes(cache.totalBytes)} / {formatBytes(cache.maxBytes)}
             </span>
           )}
         </div>
-        <p className="muted">{zh ? "单份 PDF 最多 512 MiB，缓存后须保留 512 MiB 磁盘空间。离线阅读限当前登录会话，最长 24 小时。到期后请联网续期。"
+        <p className="muted">{zh ? "下载后断网也能阅读，最长 24 小时，之后联网一次即可续上。单份 PDF 最大 512 MB，磁盘需另留 512 MB。"
           : "Each PDF can be up to 512 MiB. Keep another 512 MiB free on disk. Offline access lasts up to 24 hours in this session. Reconnect to renew it."}</p>
         {host.compute?.ocr && ocrLanguage && (section === "ocr" || Boolean(host.compute.cachedOcr && cache?.entries.length) || coverage.some(item => item.missingTextPagesCount > (item.recognizedMissingPages ?? item.ocrTextPages ?? 0))) && (
           <label>{zh ? "识别语言" : "OCR language"}{" "}
@@ -531,7 +542,7 @@ export function DesktopWorkstationDialog({ host, onClose, onOpenOffline, onOpenC
           </button> : ocrLanguage && !!cache?.entries.length && <button className="button button--small" type="button" disabled={computing || Boolean(busyKey) || remainingPages === 0}
             onClick={() => void requestBatch(interrupted ? "resume" : "start")}>{interrupted && remainingPages !== 0
             ? resumeLabel
-            : (zh ? "识别已缓存 PDF 的缺字页" : "Recognize missing text in cached PDFs")}</button>}
+            : (zh ? "识别还没有文字的页" : "Recognize missing text in cached PDFs")}</button>}
           {!batchRunning && !statusUnavailable && cachedOcr?.undoToken && (undoToken === cachedOcr.undoToken ? <>
             <small>{zh ? "仅撤销上批机器录文。保留人工校订、后续重识别和原件。" : "Undo the last batch only. Corrections, rescans and originals are kept."}</small>
             <button type="button" className="button button--small" disabled={computing || Boolean(busyKey)} onClick={() => void requestBatch("undo")}>
@@ -567,22 +578,13 @@ export function DesktopWorkstationDialog({ host, onClose, onOpenOffline, onOpenC
                 return (
                   <li key={entry.key} className="dw-cache-item">
                     <div className="dw-cache-meta">
-                      <strong title={entry.title}><bdi>{entry.title}</bdi></strong>
+                      {onOpenCachedPage ? <button type="button" className="dw-cache-title" title={zh ? "打开" : "Open"}
+                        onClick={() => onOpenCachedPage({ key: entry.key, resourceId: entry.resourceId, sourceId: entry.sourceId })}><bdi>{entry.title}</bdi></button>
+                        : <strong title={entry.title}><bdi>{entry.title}</bdi></strong>}
                       <small className="muted">
-                        {formatBytes(entry.size)} · {zh ? "离线有效至" : "Valid until"} {new Date(entry.expiresAt).toLocaleString(language)}
+                        {formatBytes(entry.size)}{cov && " · " + textOf(cov, zh)}{!!cov?.reviewPageCount && (zh ? ` · ${cov.reviewPageCount} 页建议核对` : ` · review ${cov.reviewPageCount} ${cov.reviewPageCount === 1 ? "page" : "pages"}`)}
                       </small>
-                      {!!cov?.reviewPageCount && <small>{zh ? `${cov.reviewPageCount} 页需在阅读器核对` : `Review ${cov.reviewPageCount} pages in the reader`}</small>}
-                      {cov && (
-                        <small className="dw-coverage-line">
-                          {cov.nativeScanPending ? (zh ? "尚未提取整书原生文字。" : "Book text has not been extracted.") : zh
-                            ? `${cov.nonEmptyNativePages}/${cov.processedPages} 页有原生文字，${cov.missingTextPagesCount} 页缺文本${cov.processedPages < cov.pageCount ? `（全书 ${cov.pageCount} 页）` : ""}`
-                            : `${cov.nonEmptyNativePages}/${cov.processedPages} pages with native text, ${cov.missingTextPagesCount} with text gaps${cov.processedPages < cov.pageCount ? ` (${cov.pageCount} total)` : ""}`}
-                        </small>
-                      )}
-                      {Boolean(cov?.ocrPages) && <small className="dw-coverage-line">
-                        {zh ? `本机 OCR 已处理 ${cov?.ocrPages} 页，${cov?.ocrTextPages} 页可检索` :
-                          `Device OCR processed ${cov?.ocrPages} ${cov?.ocrPages === 1 ? "page" : "pages"}, ${cov?.ocrTextPages} searchable`}
-                      </small>}
+                      <small className="muted">{zh ? "断网可读至" : "Readable offline until"} {new Date(entry.expiresAt).toLocaleString(language, { dateStyle: "medium", timeStyle: "short" })}</small>
                     </div>
                     <div className="dw-cache-actions">
                       {host.compute && needsScan && !canRecognize && (
@@ -608,7 +610,7 @@ export function DesktopWorkstationDialog({ host, onClose, onOpenOffline, onOpenC
                         !!cov?.ocrTextPages && <button type="button" className="button button--small button--quiet"
                           aria-expanded={retentionKey === entry.key} disabled={computing || Boolean(busyKey)}
                           onClick={() => setRetentionKey(key => key === entry.key ? null : entry.key)}>
-                          {zh ? "OCR 私有留存" : "Private OCR retention"}
+                          {zh ? "备份识别文字" : "Back up recognized text"}
                         </button>}
                       {host.originals?.remove && (
                         <button
@@ -617,7 +619,7 @@ export function DesktopWorkstationDialog({ host, onClose, onOpenOffline, onOpenC
                           disabled={computing || Boolean(busyKey)}
                           onClick={() => requestRemoval(entry.key, entry.title)}
                         >
-                          {zh ? "移出缓存" : "Remove"}
+                          {zh ? "移除" : "Remove"}
                         </button>
                       )}
                     </div>
@@ -638,7 +640,7 @@ export function DesktopWorkstationDialog({ host, onClose, onOpenOffline, onOpenC
                   </button>}
                   {host.originals?.remove && <button type="button" className="button button--quiet button--small"
                     disabled={computing || Boolean(busyKey)} onClick={() => requestRemoval(entry.key)}>
-                    {zh ? "移出缓存" : "Remove"}
+                    {zh ? "移除" : "Remove"}
                   </button>}
                 </div>
               </li>)}
@@ -653,7 +655,7 @@ export function DesktopWorkstationDialog({ host, onClose, onOpenOffline, onOpenC
               <div className="dw-clear-row">
                 {confirmClear ? (
                   <>
-                    <span className="muted">{zh ? "清空本机原件缓存、提取的文字和本机 OCR 校订？页注、高亮和文稿会保留。" : "Clear cached originals, extracted text and local OCR corrections? Notes, highlights and manuscripts are kept."}</span>
+                    <span className="muted">{zh ? "移除全部已下载的原件、提取的文字和本机 OCR 校订？页注、高亮和文稿会保留。" : "Clear cached originals, extracted text and local OCR corrections? Notes, highlights and manuscripts are kept."}</span>
                     <button type="button" className="button button--danger button--small" disabled={computing || Boolean(busyKey)} onClick={() => void handleClearAll()}>
                       {zh ? "确认清空" : "Confirm clear"}
                     </button>
@@ -676,7 +678,7 @@ export function DesktopWorkstationDialog({ host, onClose, onOpenOffline, onOpenC
         ) : (
           <p className="muted">
             {zh
-              ? "尚未缓存原件。在阅读器中点击「原件与下载 → 缓存到本机」后，即可离线阅读并零流量执行本机文本提取。"
+              ? "还没有下载文献。在阅读器中点击「原件与下载 → 缓存到本机」后，即可离线阅读并零流量执行本机文本提取。"
               : "No cached originals yet. Cache a PDF from the Reader to enable offline reading and zero-cost local text extraction."}
           </p>
         )}
@@ -701,7 +703,7 @@ export function DesktopWorkstationDialog({ host, onClose, onOpenOffline, onOpenC
     {(!section || section === "advanced") && host.compute && (coverage.length > 0 || section === "advanced") && (
       <div className="dw-card dw-search-card">
         <div className="dw-card-head">
-          <h3>{zh ? "本机加密全文检索" : "Device-Local Encrypted Search"}</h3>
+          <h3>{zh ? "在已下载的文献里检索" : "Device-Local Encrypted Search"}</h3>
           <span className="muted">
             {zh ? `${coverage.length} 份文献可检索` : `${coverage.length} documents searchable`}
           </span>

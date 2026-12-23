@@ -362,14 +362,26 @@ export function findGlobalAcademicDatabase(key: string): GlobalDatabaseCatalogEn
   return GLOBAL_ACADEMIC_DATABASE_CATALOG.find((entry) => entry.key === key) ?? null;
 }
 
-export function listGlobalAcademicDatabaseCatalog(filter: { region?: DatabaseRegion; authModel?: string; query?: string } = {}): GlobalDatabaseCatalogEntry[] {
-  const q = filter.query?.trim().toLowerCase() ?? "";
-  return GLOBAL_ACADEMIC_DATABASE_CATALOG.filter((entry) => {
-    if (filter.region && entry.region !== filter.region) return false;
-    if (filter.authModel && entry.authModel !== filter.authModel) return false;
-    if (q && !`${entry.key} ${entry.name} ${entry.nativeName} ${entry.domain}`.toLowerCase().includes(q)) return false;
-    return true;
-  });
+/** Entries that contain every word of the query, otherwise those that contain some of them, best match first. */
+export function matchingWords<T>(entries: readonly T[], query: string | undefined, text: (entry: T) => string): T[] {
+  const words = [...new Set((query ?? "").toLowerCase().split(/[\s,;、，；]+/u).filter(Boolean))];
+  if (!words.length) return [...entries];
+  const texts = entries.map(entry => ({ entry, text: text(entry).toLowerCase() }));
+  const complete = texts.filter(row => words.every(word => row.text.includes(word)));
+  if (complete.length) return complete.map(row => row.entry);
+  // Words like "of" occur everywhere and say nothing about the subject.
+  const telling = words.filter(word => word.length > 2 || /[^\x00-\x7f]/u.test(word));
+  return texts.map(row => ({ ...row, found: telling.filter(word => row.text.includes(word)).length }))
+    .filter(row => row.found > 0).sort((a, b) => b.found - a.found).map(row => row.entry);
+}
+
+export interface CatalogFilter { region?: DatabaseRegion; authModel?: string; query?: string }
+export function filterCatalog(entries: readonly GlobalDatabaseCatalogEntry[], filter: CatalogFilter = {}): GlobalDatabaseCatalogEntry[] {
+  return matchingWords(entries.filter(entry => (!filter.region || entry.region === filter.region) && (!filter.authModel || entry.authModel === filter.authModel)),
+    filter.query, entry => `${entry.key} ${entry.name} ${entry.nativeName} ${entry.domain}`);
+}
+export function listGlobalAcademicDatabaseCatalog(filter: CatalogFilter = {}): GlobalDatabaseCatalogEntry[] {
+  return filterCatalog(GLOBAL_ACADEMIC_DATABASE_CATALOG, filter);
 }
 
 /** Decodes OpenAlex's `abstract_inverted_index` object (`{ word: [pos...] }`) into bounded plain text. */

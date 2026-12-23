@@ -1,3 +1,4 @@
+import { MAX_BULK_ITEMS } from "../../backend/src/drive/document-source.ts";
 import { isImeKey } from "./ime-key.ts";
 import { Fragment, useId, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 
@@ -6,7 +7,7 @@ import { translate, type Language } from "./i18n.ts";
 import { libraryMaterialKey } from "./library-display-title.ts";
 import "./library-workbench-table.css";
 
-export const LIBRARY_WORKBENCH_SELECTION_LIMIT = 100;
+export const LIBRARY_WORKBENCH_SELECTION_LIMIT = MAX_BULK_ITEMS;
 
 export interface LibraryWorkbenchTableProps {
   holdings: LibraryHolding[];
@@ -111,7 +112,7 @@ export function LibraryWorkbenchTable({ holdings, library, selectedIds, activeId
   const clearOnToggle = allChecked || atLimit;
   const checkLabel = clearOnToggle ? (zh ? "清除文献选择" : "Clear item selection")
     : holdings.length > LIBRARY_WORKBENCH_SELECTION_LIMIT
-      ? (zh ? "选择前 100 项" : "Select first 100 items")
+      ? (zh ? `选择前 ${LIBRARY_WORKBENCH_SELECTION_LIMIT} 项` : `Select first ${LIBRARY_WORKBENCH_SELECTION_LIMIT} items`)
       : (zh ? "全选已加载文献" : "Select all loaded items");
   const labels: Record<Column, string> = { title: zh ? "标题" : "Title", authors: zh ? "作者 / 责任者" : "Authors / contributors", date: zh ? "日期" : "Date",
     type: zh ? "资料类型" : "Material type", edition: zh ? "版本" : "Edition", publisher: zh ? "出版者" : "Publisher", filename: zh ? "原件文件名" : "Source filename" };
@@ -245,7 +246,7 @@ export function LibraryWorkbenchTable({ holdings, library, selectedIds, activeId
   return <div className={`library-workbench-table${resizing ? " is-resizing" : ""}`}>
     <div className="lwt-scroll">
       <table ref={table} id={tableId} className="lwt-grid" style={columns.length > 4 ? { minWidth: 130 * columns.length } : undefined} role="grid" aria-label={zh ? `${library.name}文献列表` : `${library.name} catalogue`} aria-multiselectable="true" aria-disabled={disabled || undefined} aria-describedby={helpId} aria-colcount={columns.length} aria-rowcount={holdings.length ? nextRowIndex - 1 : 2} onKeyDown={keyDown}>
-        <caption className="lwt-sr-only">{zh ? "Ctrl 或 Command 多选，Shift 连选；上下键移动，Enter 打开，Shift+F10 打开菜单。最多选择 100 项。" : "Ctrl or Command adds to selection; Shift selects a range. Arrow keys move, Enter opens, Shift+F10 opens the menu. Select up to 100 items."}</caption>
+        <caption className="lwt-sr-only">{zh ? `Ctrl 或 Command 多选，Shift 连选；上下键移动，Enter 打开，Shift+F10 打开菜单。最多选择 ${LIBRARY_WORKBENCH_SELECTION_LIMIT} 项。` : `Ctrl or Command adds to selection; Shift selects a range. Arrow keys move, Enter opens, Shift+F10 opens the menu. Select up to ${LIBRARY_WORKBENCH_SELECTION_LIMIT} items.`}</caption>
         <colgroup>{columns.map((key) => <col key={key} className={`lwt-col-${key}`} style={{ width: `${percent(widths[key])}%` }} />)}</colgroup>
         <thead><tr role="row" aria-rowindex={1}>{columns.map((key, index) => {
           const next = columns[index + 1];
@@ -302,7 +303,7 @@ export function LibraryWorkbenchTable({ holdings, library, selectedIds, activeId
         })}</tbody>
       </table>
     </div>
-    <div className="lwt-status"><span id={helpId} aria-live="polite">{zh ? `${holdings.length} 项文献 · 已选 ${selectedCount} 项` : `${holdings.length} ${holdings.length === 1 ? "item" : "items"} · ${selectedCount} selected`}{selectedCount >= LIBRARY_WORKBENCH_SELECTION_LIMIT ? zh ? " · 最多 100 项" : " · Maximum 100 items" : ""}</span>
+    <div className="lwt-status"><span id={helpId} aria-live="polite">{zh ? `${holdings.length} 项文献 · 已选 ${selectedCount} 项` : `${holdings.length} ${holdings.length === 1 ? "item" : "items"} · ${selectedCount} selected`}{atLimit ? zh ? ` · 最多 ${LIBRARY_WORKBENCH_SELECTION_LIMIT} 项` : ` · Maximum ${LIBRARY_WORKBENCH_SELECTION_LIMIT} items` : ""}</span>
       <button className="lwt-columns-trigger" type="button" popoverTarget={`${instanceId}-columns`} disabled={disabled}>{zh ? "显示列" : "Columns"}</button>
       <fieldset className="lwt-columns-picker" id={`${instanceId}-columns`} popover="auto">
         <legend>{zh ? "显示列" : "Visible columns"}</legend>

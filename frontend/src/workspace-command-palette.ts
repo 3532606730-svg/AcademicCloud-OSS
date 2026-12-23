@@ -1,19 +1,39 @@
 import { preferenceSections } from "../../desktop/src/workstation-commands.mjs";
 import type { CommandPaletteItem } from "./command-palette.tsx";
 import { openDesktopPreferences } from "./desktop-preference-state.ts";
+import type { WorkbenchMenuItem } from "./workbench-context-menu.tsx";
 import type { Translator } from "./i18n-react.tsx";
 import type { ThemeMode } from "./theme.tsx";
 import type { WorkspaceView } from "./view-context.ts";
 
 export type WorkspaceCommandActions = Record<string, CommandPaletteItem["onSelect"] | undefined>;
 
+/** What the sidebar offers under 工具, in the words of the work rather than of the module. */
+export function workspaceTools(actions: WorkspaceCommandActions, t: Translator, zh: boolean): WorkbenchMenuItem[] {
+  const groups: [string, [string, string][]][] = zh ? [
+    ["查资料", [["tool-databases", "学术数据库导航"], ["research-sources", "研究资源库"], ["research-subscriptions", "学术订阅"], ["studio-deep-research", "专题检索"]]],
+    ["整理", [["catalog-batch", t("bulk.batchCatalog")], ["catalog-history", "编目记录与撤销"], ["nav-recent", "阅读记录与收藏集"], ["nav-favorites", t("nav.favorites")], ["nav-downloads", "已下载的文献"]]],
+    ["研究", [["studio-glossary", "术语与语料"], ["studio-graph", "材料关联与引用"], ["studio-tei", "古籍录文与校订"], ["local-research", "纪年换算与文字对勘"], ["studio-integrity", "论证与引文自查"], ["desktop-docx-to-pdf", "Word 转 PDF"]]],
+    ["记录", [["research-activity", "任务进度"], ["research-history", "研究变更与撤销"]]],
+  ] : [
+    ["Find", [["tool-databases", "Database directory"], ["research-sources", "Research sources"], ["research-subscriptions", "Subscriptions"], ["studio-deep-research", "Topic searches"]]],
+    ["Organize", [["catalog-batch", t("bulk.batchCatalog")], ["catalog-history", "Cataloguing history"], ["nav-recent", "Reading records and collections"], ["nav-favorites", t("nav.favorites")], ["nav-downloads", "Downloaded literature"]]],
+    ["Research", [["studio-glossary", "Glossary and corpus"], ["studio-graph", "Connections and citations"], ["studio-tei", "Transcription"], ["local-research", "Chronology and collation"], ["studio-integrity", "Arguments and integrity"], ["desktop-docx-to-pdf", "Word to PDF"]]],
+    ["Records", [["research-activity", "Task progress"], ["research-history", "Research history and undo"]]],
+  ];
+  return groups.flatMap(([group, entries]) => entries.flatMap(([id, label]) => {
+    const onSelect = actions[id];
+    return onSelect ? [{ label, onSelect }] : [];
+  }).map((item, index) => index === 0 ? { ...item, group } : item));
+}
+
 export function workspacePaletteItems(actions: WorkspaceCommandActions, t: Translator, zh: boolean,
   view: WorkspaceView | null, researchOpen: boolean, theme: ThemeMode, desktopPreferences: boolean): CommandPaletteItem[] {
   const groupWorkspace = zh ? "工作区导航" : "Workspace";
   const groupTools = zh ? "研究与 AI 助手" : "Research & AI";
-  const groupDesktop = zh ? "桌面本地算力" : "Desktop Compute";
+  const groupDesktop = zh ? "本机" : "This computer";
   const groupTheme = zh ? "外观与主题" : "Appearance";
-  const groupStudio = zh ? "学术工作室" : "Scholarly Studio";
+  const groupStudio = zh ? "研究工具" : "Research tools";
   const descriptions = [
     { id: "new-project", group: groupWorkspace, title: zh ? "新建课题" : "New project", keywords: ["create study", "创建课题"] },
     { id: "new-draft", group: groupWorkspace, title: zh ? "新建文稿" : "New draft", keywords: ["new manuscript", "创建稿件"] },
@@ -32,9 +52,9 @@ export function workspacePaletteItems(actions: WorkspaceCommandActions, t: Trans
     { id: "nav-research", group: groupWorkspace, title: zh ? "我的研究" : "My Research",
       subtitle: zh ? "打开课题、相关文献、研究笔记与文稿" : "Open projects, sources, research notes and manuscripts",
       keywords: ["research", "reader", "pdf", "notes", "collections", "阅读", "标注", "专题"] },
-    { id: "nav-inbox", group: groupWorkspace, title: zh ? "研究收件箱" : "Research Inbox",
+    { id: "nav-inbox", group: groupWorkspace, title: zh ? "待整理" : "To organize",
       subtitle: zh ? "整理待入库线索、导入文献并转为证据卡" : "Triage incoming leads and promote to evidence cards",
-      keywords: ["inbox", "leads", "triage", "收件箱", "线索"] },
+      keywords: ["inbox", "leads", "triage", "待整理", "研究收件箱", "收件箱", "线索"] },
     { id: "catalog-batch", group: groupTools, title: t("bulk.batchCatalog"), keywords: ["catalogue", "batch", "编目", "未编目", "批量"] },
     { id: "catalog-history", group: groupTools, title: zh ? "编目记录与撤销" : "Cataloguing history",
       keywords: ["catalogue", "catalog", "batch", "history", "撤销", "编目", "历史", "批次"] },
@@ -56,38 +76,41 @@ export function workspacePaletteItems(actions: WorkspaceCommandActions, t: Trans
     { id: "tool-databases", group: groupTools, title: zh ? "学术数据库导航" : "Database Directory",
       subtitle: zh ? "快速检索外部史料与学术数据库入口" : "Browse curated academic database portals",
       keywords: ["database", "directory", "archive", "数据库", "史料"] },
-    { id: "studio-deep-research", group: groupStudio, title: zh ? "专题检索与技能" : "Saved searches and skills",
-      subtitle: zh ? "检索报告、技能与 MCP 工具" : "Search reports, skills & MCP tools",
-      keywords: ["search", "reports", "skill", "mcp", "检索", "技能", "deep", "research", "深度研究", "专题研究任务"] },
-    { id: "studio-glossary", group: groupStudio, title: zh ? "个人学术术语库与语料库" : "Personal Glossary & Academic Corpus",
-      subtitle: zh ? "简繁异体折叠术语库与多语平行语料检索" : "Variant-aware glossary and parallel multilingual corpus",
+    { id: "studio-deep-research", group: groupStudio, title: zh ? "专题检索" : "Topic searches",
+      subtitle: zh ? "在后台查资料库和公开学术库，得到带出处的报告" : "Search your Library and public databases in the background and get a report",
+      keywords: ["研究方法", "search", "reports", "skill", "mcp", "检索", "技能", "deep", "research", "深度研究", "专题研究任务"] },
+    { id: "studio-glossary", group: groupStudio, title: zh ? "术语与语料" : "Glossary and corpus",
+      subtitle: zh ? "统一术语的写法和译名，在自己的文字里查词" : "Keep terms consistent and look words up in your own texts",
       keywords: ["glossary", "corpus", "term", "术语", "语料"] },
-    { id: "studio-graph", group: groupStudio, title: zh ? "双向链接、知识图谱与引文网络" : "Knowledge Graph, Citation Network & Recommendations",
-      subtitle: zh ? "跨实体知识图谱、学术史引文脉络与语义推荐" : "Bi-directional links, citation historiography & recommendations",
-      keywords: ["graph", "backlink", "citation", "recommend", "图谱", "引文", "推荐"] },
-    { id: "studio-tei", group: groupStudio, title: zh ? "古籍录文、标点校订与 TEI XML" : "Classical Transcription & TEI P5 XML",
-      subtitle: zh ? "直排古籍录文、句读校勘记与 TEI P5 导出导入" : "Classical transcription, apparatus criticus & TEI XML",
+    { id: "studio-graph", group: groupStudio, title: zh ? "材料关联与引用" : "Connections and citations",
+      subtitle: zh ? "看材料之间的关联和引用最多的文献" : "See how material is connected and what is cited most",
+      keywords: ["知识图谱", "graph", "backlink", "citation", "recommend", "图谱", "引文", "推荐"] },
+    { id: "studio-tei", group: groupStudio, title: zh ? "古籍录文与校订" : "Transcriptions",
+      subtitle: zh ? "录原文和句读稿，对勘两份录文，导入导出 TEI" : "Transcribe, punctuate and compare texts, import and export TEI",
       keywords: ["tei", "xml", "classical", "transcription", "古籍", "录文", "校订"] },
-    { id: "studio-integrity", group: groupStudio, title: zh ? "论证矩阵、学术诚信核查与成果包" : "Arguments, Integrity Audit & Research Bundle",
-      subtitle: zh ? "论点反证辨析、引文诚信自查与完整 ZIP 成果包" : "Argument counter-evidence matrix, integrity check & ZIP bundle",
+    { id: "studio-integrity", group: groupStudio, title: zh ? "论证与引文自查" : "Arguments and integrity",
+      subtitle: zh ? "检查脚注、引文和论点的缺口，打包导出课题成果" : "Look for gaps in notes, quotations and claims, export the project",
       keywords: ["argument", "integrity", "bundle", "publish", "论证", "反证", "诚信", "成果包"] },
-    { id: "studio-index", group: groupStudio, title: zh ? "本地检索索引与浏览器采集插件" : "Local Search Index & Browser Clipper",
-      subtitle: zh ? "重建本地检索索引与配置 Edge/Chrome 文献采集插件" : "Rebuild the local search index and set up browser clipper",
+    { id: "studio-index", group: groupStudio, title: zh ? "搜索索引与浏览器采集" : "Search index and clipper",
+      subtitle: zh ? "重新整理本机搜索索引，从浏览器收集文献" : "Maintain the local search index and collect literature from the browser",
       keywords: ["semantic", "vector", "clipper", "extension", "语义", "索引", "插件"] },
-    { id: "tool-assistant-dock", group: groupTools, title: zh ? "打开 AI 学术助手（侧栏停靠）" : "Open AI Research Assistant (Dock)",
-      subtitle: zh ? "结合当前文献或稿件发起问答与检索" : "Ask grounded questions or run tools in docked sidebar",
+    { id: "tool-assistant-dock", group: groupTools, title: zh ? "打开 AI 助手" : "Open the AI assistant",
+      subtitle: zh ? "就正在看的文献或稿件提问" : "Ask about the document or draft in front of you",
       keywords: ["ai", "agent", "assistant", "chat", "助手", "智能体"] },
-    { id: "tool-assistant-expand", group: groupTools, title: zh ? "展开 AI 助手工作区" : "Expand AI assistant workspace",
-      subtitle: zh ? "在宽屏视图中审阅长对话与修改建议" : "Review long synthesis and proposals in expanded panel",
+    { id: "tool-assistant-expand", group: groupTools, title: zh ? "放大 AI 助手" : "Expand the AI assistant",
+      subtitle: zh ? "占满窗口，适合看长对话和修改建议" : "Use the whole window for long conversations and proposals",
       keywords: ["ai", "expand", "assistant", "宽屏", "展开"] },
-    { id: "tool-ai-settings", group: groupTools, title: zh ? "AI 模型与连接设置" : "AI Model & Provider Settings",
-      subtitle: zh ? "管理 DeepSeek 等模型连接与角色配置" : "Configure external model providers and roles",
+    { id: "tool-ai-settings", group: groupTools, title: zh ? "AI 与模型设置" : "AI and models",
+      subtitle: zh ? "连接模型，选平时用哪一个" : "Connect models and choose the one you use",
       keywords: ["settings", "model", "deepseek", "api", "设置", "模型"] },
-    { id: "desktop-docx-to-pdf", group: groupDesktop, title: zh ? "本地 Word (.docx) 转换 PDF" : "Convert Local Word (.docx) to PDF",
-      subtitle: zh ? "在本机转换 PDF，保留页下注" : "Convert to PDF locally with footnotes on their pages.",
+    { id: "desktop-docx-to-pdf", group: groupDesktop, title: zh ? "Word 转 PDF" : "Word to PDF",
+      subtitle: zh ? "在本机转换，脚注留在原来的页" : "Convert on this computer with footnotes on their pages",
       keywords: ["docx", "word", "pdf", "convert", "local", "转换", "排版"] },
-    { id: "desktop-offline", group: groupDesktop, title: zh ? "离线阅读与本地缓存" : "Offline Reading & Local Cache",
-      subtitle: zh ? "查看离线缓存文献与待同步标注" : "Inspect cached documents and pending annotations",
+    { id: "nav-downloads", group: groupDesktop, title: zh ? "已下载的文献" : "Downloaded literature",
+      subtitle: zh ? "断网也能读的文献，点书名打开" : "Documents that open without a connection",
+      keywords: ["download", "cache", "offline", "下载", "缓存", "离线"] },
+    { id: "desktop-offline", group: groupDesktop, title: zh ? "离线工作台" : "Offline workspace",
+      subtitle: zh ? "断网时读已下载的文献，写页注和文稿" : "Read downloaded documents and write without a connection",
       keywords: ["offline", "cache", "sync", "离线", "缓存"] },
     { id: "theme-light", group: groupTheme, title: zh ? "切换到浅色主题" : "Switch to Light Theme",
       subtitle: zh ? "明亮清透的日间纸感界面" : "Bright paper-inspired daytime appearance",

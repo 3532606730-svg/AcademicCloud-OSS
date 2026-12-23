@@ -15,6 +15,7 @@ import { emptyResearchDraft, ResearchTaskList } from "./research-task-list.tsx";
 import { AssistantButton } from "./assistant-button.tsx";
 import { useAssistantBroker, usePublishAssistantContext } from "./assistant-context.tsx";
 import { createPortal } from "react-dom";
+import { lastWritingProject } from "./bibliography-project-target.tsx";
 
 export type ScholarlyStudioTab = "deep_research" | "glossary" | "graph" | "tei" | "integrity" | "index";
 
@@ -24,6 +25,7 @@ interface StudioProps {
   onClose: () => void;
   initialTab?: ScholarlyStudioTab;
   initialProjectId?: string | null;
+  onOpenManuscript?: ((projectId: string, manuscriptId: string) => void) | undefined;
   zh?: boolean;
 }
 
@@ -39,7 +41,7 @@ export function ScholarlyStudioDialog(props: StudioProps) {
   return createPortal(<OpenStudio key={JSON.stringify([props.initialProjectId, props.initialTab])} {...props} />, document.body);
 }
 
-function OpenStudio({ api, onClose, initialTab = "deep_research", initialProjectId, zh = true }: StudioProps) {
+function OpenStudio({ api, onClose, initialTab = "deep_research", initialProjectId, onOpenManuscript, zh = true }: StudioProps) {
   const t = (cn: string, en: string) => (zh ? cn : en);
   const dialogRef = useModalDialog(onClose);
   const [tab, setTab] = useState<ScholarlyStudioTab>(initialTab);
@@ -53,7 +55,12 @@ function OpenStudio({ api, onClose, initialTab = "deep_research", initialProject
     let current = true;
     setDirectoryFailed(false);
     void api.manuscripts.listProjects().then(list => {
-      if (current) setProjects(list.filter(p => p.status !== "archived"));
+      if (!current) return;
+      const open = list.filter(p => p.status !== "archived");
+      setProjects(open);
+      // The check is about one project: begin with the one being written.
+      const recent = initialTab === "integrity" && !initialProjectId ? lastWritingProject() : null;
+      if (recent && open.some(p => p.id === recent)) setSelectedId(recent);
     }).catch(() => { if (current) setDirectoryFailed(true); });
     return () => { current = false; };
   }, [api.manuscripts, retry]);
@@ -73,41 +80,63 @@ function OpenStudio({ api, onClose, initialTab = "deep_research", initialProject
       <div className="studio-layout" ref={assistant?.available ? assistant.setDialogHost : undefined} data-assistant={assistant?.presentation}>
       <section className="studio-main" inert={assistant?.presentation==="expanded"}>
         <header className="studio-header">
-          <label>{t("研究工具", "Research tools")}
-            <select value={tab} onChange={e => setTab(e.target.value as ScholarlyStudioTab)}>
+          <div className="studio-title">
+            <select aria-label={t("研究工具", "Research tools")} value={tab} onChange={e => setTab(e.target.value as ScholarlyStudioTab)}>
               {navItems.map(([id, cn, en]) => <option key={id} value={id}>{t(cn, en)}</option>)}
             </select>
-          </label>
-          {!!projects?.length && <label>{t("当前研究课题", "Active Project")}
+            <p>{t(...purposes[tab])}</p>
+          </div>
+          <AssistantButton zh={zh} className="button button--quiet studio-ask"/>
+          <button type="button" className="button button--quiet" onClick={onClose}>{t("关闭", "Close")}</button>
+          {!!projects?.length && <label className="studio-scope"><span>{t("课题", "Active Project")}</span>
             <select value={missingProject ? selectedId : projectId} onChange={e => setSelectedId(e.target.value)}>
               {missingProject && <option value={selectedId} disabled>{t("请选择课题", "Select a project")}</option>}
-              <option value="">{t("整个工作区", "Entire workspace")}</option>
+              <option value="">{t("不限课题", "Entire workspace")}</option>
               {projects.map(p => <option key={p.id} value={p.id}>{p.title}</option>)}
             </select>
           </label>}
-          <AssistantButton zh={zh} className="button button--quiet studio-ask"/>
-          <button type="button" className="button button--quiet" onClick={onClose}>{t("关闭", "Close")}</button>
         </header>
-        {missingProject ? <p role="status">{t("原课题现已不可用。请重新选择课题。", "The previous project is unavailable. Choose a project to continue.")}</p>
-          : projects ? <StudioTabContent key={scope} v2={api.scholarlyV2!} tab={tab} projectId={projectId} zh={zh} scope={scope} drafts={drafts.current} onClose={onClose} />
-          : directoryFailed ? <div role="alert">{t("无法加载课题列表。", "Could not load projects.")} <button onClick={() => setRetry(n => n + 1)}>{t("重试", "Retry")}</button></div>
-          : <p role="status">{t("正在加载课题…", "Loading projects…")}</p>}
+        {missingProject ? <p className="studio-empty" role="status">{t("原课题现已不可用。请重新选择课题。", "The previous project is unavailable. Choose a project to continue.")}</p>
+          : projects ? <StudioTabContent key={scope} v2={api.scholarlyV2!} tab={tab} projectId={projectId} projects={projects} onProject={setSelectedId} zh={zh} scope={scope} drafts={drafts.current} onClose={onClose}
+              openManuscript={onOpenManuscript && projectId ? id => { onClose(); onOpenManuscript(projectId, id); } : undefined} />
+          : directoryFailed ? <div className="studio-body" role="alert"><p>{t("无法加载课题列表。", "Could not load projects.")} <button type="button" className="button button--small" onClick={() => setRetry(n => n + 1)}>{t("重试", "Retry")}</button></p></div>
+          : <p className="studio-empty" role="status">{t("正在加载课题…", "Loading projects…")}</p>}
       </section>
       </div>
   </dialog>;
 }
 
 const navItems: Array<[ScholarlyStudioTab, string, string]> = [
-  ["deep_research", "专题检索与技能", "Saved searches and skills"],
-  ["glossary", "术语库与语料库", "Glossary & Corpus"],
-  ["graph", "知识图谱与引文网络", "Graph & Citations"],
-  ["tei", "古籍录文与 TEI XML", "Classical TEI"],
-  ["integrity", "论证、诚信与成果包", "Arguments & Bundles"],
-  ["index", "检索索引与采集插件", "Search Index & Clipper"],
+  ["deep_research", "专题检索", "Topic searches"],
+  ["glossary", "术语与语料", "Glossary and corpus"],
+  ["graph", "材料关联与引用", "Connections and citations"],
+  ["tei", "古籍录文与校订", "Transcriptions"],
+  ["integrity", "论证与引文自查", "Arguments and integrity"],
+  ["index", "搜索索引与浏览器采集", "Search index and clipper"],
+];
+const purposes: Record<ScholarlyStudioTab, [string, string]> = {
+  deep_research: ["写下一个主题，在后台查你的资料库，也可以加上公开学术库，最后得到一份带出处的检索报告。", "Write down a topic. It is searched in the background in your Library and, if you like, in public databases, and ends in a report with sources."],
+  glossary: ["统一术语的写法和译名，也可以在录文、译文和证据卡里查一个词。", "Keep terms and their translations consistent, or look a word up in transcriptions, translations and evidence cards."],
+  graph: ["看材料之间的关联，以及课题里被引用最多的文献。", "See how your material is connected and which works a project cites most."],
+  tei: ["把古籍的一页录成文字，原文和句读稿分开保存，两份录文可以逐字对勘。", "Transcribe a page, keep the source text and the punctuated text apart, and compare two transcriptions."],
+  integrity: ["检查课题里的脚注、引文和论点有没有缺口。", "Look for gaps in the notes, quotations and claims of a project."],
+  index: ["维护本机的搜索索引，或从浏览器收集文献。", "Maintain the local search index or collect literature from the browser."],
+};
+const entityNames: Record<string, [string, string]> = {
+  holding: ["文献", "Document"], page_note: ["页注", "Page note"], evidence_card: ["证据卡", "Evidence card"], manuscript: ["文稿", "Draft"],
+  glossary_term: ["术语", "Term"], project_memory: ["课题笔记", "Project note"], transcription: ["录文", "Transcription"],
+  history_entity: ["人物地名", "Person or place"], argument_claim: ["论点", "Claim"],
+};
+const claimStates: Record<string, [string, string]> = {
+  draft: ["待论证", "Draft"], supported: ["有证据支持", "Supported"], contested: ["有争议", "Contested"], revised: ["已修正", "Revised"],
+};
+const findingGroups: Array<["error" | "warning" | "info", string, string]> = [
+  ["error", "要处理", "To be resolved"], ["warning", "建议看一下", "Worth a look"], ["info", "供参考", "For information"],
 ];
 
-function StudioTabContent({ v2, tab, projectId, zh, scope, drafts, onClose }: {
+function StudioTabContent({ v2, tab, projectId, projects, onProject, openManuscript, zh, scope, drafts, onClose }: {
   v2: NonNullable<AcademicCloudApi["scholarlyV2"]>; tab: ScholarlyStudioTab; projectId: string; zh: boolean;
+  projects: Array<{ id: string; title: string }>; onProject: (id: string) => void; openManuscript: ((id: string) => void) | undefined;
   scope: string; drafts: Map<string, StudioDraft>; onClose: () => void;
 }) {
   const t = (cn: string, en: string) => (zh ? cn : en);
@@ -174,6 +203,7 @@ function StudioTabContent({ v2, tab, projectId, zh, scope, drafts, onClose }: {
   const [integrity, setIntegrity] = useState<AcademicIntegrityReport | null>(null);
   const [semStats, setSemStats] = useState<SemanticIndexStats | null>(null);
   const appliedQuery = useRef("");
+  const [loaded, setLoaded] = useState(false);
   const saving = useRef(false);
 
   async function loadTab() {
@@ -207,8 +237,9 @@ function StudioTabContent({ v2, tab, projectId, zh, scope, drafts, onClose }: {
         const stats = await v2.semanticStats();
         if (current()) setSemStats(stats);
       }
+      if (current()) setLoaded(true);
     } catch {
-      if (current()) setError(t("加载研究数据失败，请重试。", "Could not load scholarly data."));
+      if (current()) setError(t("暂时读不到这些记录，请重试。", "Could not load scholarly data."));
     }
   }
 
@@ -324,7 +355,7 @@ function StudioTabContent({ v2, tab, projectId, zh, scope, drafts, onClose }: {
       const a = document.createElement("a");
       try { a.href = url; a.download = out.filename; a.click(); }
       finally { URL.revokeObjectURL(url); }
-      setNotice(t(`已导出研究成果包：${out.filename}（SHA-256: ${out.sha256.slice(0, 12)}…）`, `Exported bundle ${out.filename}`));
+      setNotice(t(`已导出：${out.filename}`, `Exported bundle ${out.filename}`));
     }, t("成果包导出失败。", "Bundle export failed."), false);
   }
 
@@ -342,298 +373,304 @@ function StudioTabContent({ v2, tab, projectId, zh, scope, drafts, onClose }: {
     }
   }
 
+  const ask = broker?.available ? (message: string) => broker.ask({ message, scope: projectId ? "auto" : "general", send: false }) : undefined;
+  const chooseProject = (why: string) => <div className="studio-empty">
+    <p>{why}</p>
+    {projects.length ? <div className="studio-choices">{projects.slice(0, 12).map(p => <button key={p.id} type="button" className="button button--small" onClick={() => onProject(p.id)}>{p.title}</button>)}</div>
+      : <p>{t("还没有课题，可以先在「我的研究」里新建一个。", "There is no project yet. Create one under My research.")}</p>}
+  </div>;
+
   return (
-          <div className="studio-body">
-            {notice && <p className="studio-notice" role="status">{notice}</p>}
-            {error && <p className="studio-error" role="alert">{error}</p>}
+    <div className="studio-body">
+      {notice && <p className="studio-notice" role="status">{notice}</p>}
+      {error && <p className="studio-error" role="alert">{error}</p>}
 
-            {tab === "deep_research" && (
-              <>
-                <div className="studio-section">
-                  <h3>{t("研究资料检索与核查", "Search and review research materials")}</h3>
-                  <ResearchTaskList v2={v2} projectId={projectId || undefined} zh={zh} draft={research} onClose={onClose}
-                    onDraft={next => next === emptyResearchDraft ? clearSubmittedFields("research") : updateDraft({ research: next })}/>
-                </div>
+      {tab === "deep_research" && <>
+        <section className="studio-section">
+          <ResearchTaskList v2={v2} projectId={projectId || undefined} zh={zh} draft={research} onClose={onClose}
+            onDraft={next => next === emptyResearchDraft ? clearSubmittedFields("research") : updateDraft({ research: next })}/>
+        </section>
+        {!!skills.length && <section className="studio-section">
+          <h3>{t("现成的研究方法", "Ready-made methods")}</h3>
+          <p className="studio-hint">{t("选一种方法，助手会按它的步骤来做。问题可以先改再发送。", "Choose a method and the assistant follows its steps. You can edit the question before sending it.")}</p>
+          <div className="studio-list">
+            {skills.map(s => <div key={s.id} className="studio-row">
+              <div><div className="studio-row-title">{s.title}</div><div className="studio-row-body">{s.description}</div></div>
+              {ask && <button type="button" className="button button--small" onClick={() => ask(t(`请用「${s.title}」的研究方法，处理下面这个问题：\n`, `Use the research method "${s.title}" for this question:\n`))}>{t("用它提问", "Use it")}</button>}
+            </div>)}
+          </div>
+        </section>}
+        <details className="studio-section studio-advanced" open={!!(mcpName || mcpTarget || mcpTools) || undefined}>
+          <summary>{t("高级：让助手使用外部工具服务（MCP）", "Advanced: let the assistant use an external tool service (MCP)")}{mcpServers.length > 0 && ` · ${mcpServers.length}`}</summary>
+          <p className="studio-hint">{!desktopHost()?.localCore ? t("请在桌面应用中连接工具服务。", "Open the desktop app to connect a tool service.")
+            : t("一般用不到。填好服务地址，再写明允许助手调用哪些工具；每次调用前都会先问你。", "Most people do not need this. Enter the address and the tools the assistant may call. You are asked before every call.")}</p>
+          {desktopHost()?.localCore && <form className="studio-form" onSubmit={async (e) => {
+            e.preventDefault();
+            if (!mcpName.trim() || !mcpTarget.trim()) return;
+            await perform(() => v2.upsertMcpServer({ name: mcpName.trim(), transport: "http", endpointOrCommand: mcpTarget.trim(), allowedTools:mcpTools.split(",").map(tool=>tool.trim()).filter(Boolean), enabled: true, approvalPolicy: "always_ask" }), () => {
+              clearSubmittedFields("mcpName", "mcpTarget", "mcpTools"); setNotice(t("已保存连接。查询或调用前会先问你。", "Connection saved. The desktop app will ask before each request."));
+            }, t("无法保存，请核对服务地址和工具名。", "Could not save. Check the endpoint and tool names."));
+          }}>
+            <input placeholder={t("服务名称", "Server name")} value={mcpName} onChange={(e) => updateDraft({ mcpName: e.target.value })} />
+            <input className="studio-wide" aria-label={t("服务地址", "Endpoint")} placeholder="https://…/mcp · http://127.0.0.1:…/mcp" value={mcpTarget} onChange={e=>updateDraft({mcpTarget:e.target.value})}/>
+            <input className="studio-wide" aria-label={t("允许调用的工具", "Allowed tools")} placeholder={t("允许调用的工具名，用逗号分隔；留空只能查看", "Tool names separated by commas; empty allows discovery only")} value={mcpTools} onChange={e=>updateDraft({mcpTools:e.target.value})}/>
+            <button type="submit" disabled={busy || !mcpName.trim() || !mcpTarget.trim()} className="button">{t("保存并启用", "Save and enable")}</button>
+          </form>}
+          <div className="studio-list">
+            {mcpServers.map((s) => (
+              <McpServerActions key={s.id + s.updatedAt} server={s} v2={v2} zh={zh} desktop={!!desktopHost()?.localCore} busy={busy}
+                toggle={() => void perform(() => v2.upsertMcpServer({name:s.name, transport:"http", endpointOrCommand:s.endpointOrCommand,
+                  allowedTools:[...s.allowedTools], enabled:!s.enabled, approvalPolicy:"always_ask"}), () => {}, t("无法更新连接。","Could not update the connection."))}
+                remove={() => void perform(() => v2.deleteMcpServer(s.id), () => {}, t("移除服务失败。", "Could not remove server."))}/>
+            ))}
+          </div>
+        </details>
+      </>}
 
-                <div className="studio-section">
-                  <h3>{t("可复用研究技能（Research Skills）", "Reusable Research Skills")} ({skills.length})</h3>
-                  <div className="studio-list">
-                    {skills.map((s) => (
-                      <div key={s.id} className="studio-row">
-                        <div>
-                          <div className="studio-row-title">{s.title} <span className="studio-pill">/{s.slug}</span></div>
-                          <div className="studio-row-body">{s.description}</div>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="studio-section">
-                  <h3>{t("MCP 工具服务接入", "MCP Server Integrations")} ({mcpServers.length})</h3>
-                  {!desktopHost()?.localCore && <p>{t("请在桌面应用中连接工具服务。", "Open the desktop app to connect a tool service.")}</p>}
-                  {desktopHost()?.localCore && <form className="studio-form" onSubmit={async (e) => {
-                    e.preventDefault();
-                    if (!mcpName.trim() || !mcpTarget.trim()) return;
-                    await perform(() => v2.upsertMcpServer({ name: mcpName.trim(), transport: "http", endpointOrCommand: mcpTarget.trim(), allowedTools:mcpTools.split(",").map(tool=>tool.trim()).filter(Boolean), enabled: true, approvalPolicy: "always_ask" }), () => {
-                      clearSubmittedFields("mcpName", "mcpTarget", "mcpTools"); setNotice(t("已保存连接。查询或调用前会请求确认。", "Connection saved. The desktop app will ask before each request."));
-                    }, t("无法保存，请核对 HTTP 服务地址和工具名。", "Could not save. Check the endpoint and tool names."));
-                  }}>
-                    <input placeholder={t("服务名称", "Server name")} value={mcpName} onChange={(e) => updateDraft({ mcpName: e.target.value })} />
-                    <input aria-label={t("服务地址", "Endpoint")} placeholder="https://…/mcp · http://127.0.0.1:…/mcp" style={{flex:1,minWidth:200}} value={mcpTarget} onChange={e=>updateDraft({mcpTarget:e.target.value})}/>
-                    <input aria-label={t("允许调用的工具", "Allowed tools")} placeholder={t("工具名用逗号分隔；留空仅可查询", "Tool names separated by commas; empty allows discovery only")} value={mcpTools} onChange={e=>updateDraft({mcpTools:e.target.value})}/>
-                    <button type="submit" disabled={busy} className="button">{t("保存并启用连接", "Save and enable")}</button>
-                  </form>}
-                  <div className="studio-list">
-                    {mcpServers.map((s) => (
-                      <McpServerActions key={s.id + s.updatedAt} server={s} v2={v2} zh={zh} desktop={!!desktopHost()?.localCore} busy={busy}
-                        toggle={() => void perform(() => v2.upsertMcpServer({name:s.name, transport:"http", endpointOrCommand:s.endpointOrCommand,
-                          allowedTools:[...s.allowedTools], enabled:!s.enabled, approvalPolicy:"always_ask"}), () => {}, t("无法更新连接。","Could not update the connection."))}
-                        remove={() => void perform(() => v2.deleteMcpServer(s.id), () => {}, t("移除服务失败。", "Could not remove server."))}/>
-                    ))}
-                  </div>
-                </div>
-              </>
-            )}
-
-            {tab === "glossary" && (
-              <>
-                <div className="studio-section">
-                  <h3>{t("个人学术术语库（支持简繁异体折叠）", "Personal Scholarly Glossary")}</h3>
-                  <form className="studio-form" onSubmit={async (e) => {
-                    e.preventDefault();
-                    if (!newTerm.trim()) return;
-                    await perform(() => v2.createGlossaryTerm({ ...(projectId ? { projectId } : {}), term: newTerm.trim(), variants: newTermVariants.split(/[,，]/).map((s) => s.trim()).filter(Boolean), definition: newTermDef.trim() }), () => {
-                      clearSubmittedFields("newTerm", "newTermVariants", "newTermDef"); setNotice(t("术语已入库。", "Term saved."));
-                    }, t("术语保存失败。", "Could not save term."));
-                  }}>
-                    <input placeholder={t("术语词头（如：漕運）", "Term")} value={newTerm} onChange={(e) => updateDraft({ newTerm: e.target.value })} />
-                    <input placeholder={t("异写/译名（逗号分隔）", "Variants (comma-separated)")} value={newTermVariants} onChange={(e) => updateDraft({ newTermVariants: e.target.value })} />
-                    <input style={{ flex: 1, minWidth: 180 }} placeholder={t("学术释义与用法", "Definition & usage")} value={newTermDef} onChange={(e) => updateDraft({ newTermDef: e.target.value })} />
-                    <button type="submit" className="button button--primary" disabled={busy}>{t("添加术语", "Add Term")}</button>
-                  </form>
-                  <div className="studio-form">
-                    <input style={{ flex: 1 }} placeholder={t("按词头、异体或释义筛选…", "Filter glossary…")} value={termQuery} onChange={(e) => updateDraft({ termQuery: e.target.value })} />
-                    <button type="button" className="button" onClick={() => { appliedQuery.current = termQuery.trim(); void loadTab(); }}>{t("筛选", "Filter")}</button>
-                  </div>
-                  <div className="studio-list">
-                    {terms.map((item) => (
-                      <div key={item.id} className="studio-row">
-                        <div><div className="studio-row-title">{item.term} {item.variants.length > 0 && <span className="studio-pill">{item.variants.join(" / ")}</span>}</div><div className="studio-row-body">{item.definition}</div></div>
-                        <button type="button" className="button button--quiet" disabled={busy} onClick={() => void perform(() => v2.archiveGlossaryTerm(item.id), () => {}, t("术语归档失败。", "Could not archive term."))}>{t("归档", "Archive")}</button>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-                <div className="studio-section">
-                  <h3>{t("多语种与古籍平行语料库检索", "Multilingual & Classical Corpus Search")}</h3>
-                  <form className="studio-form" onSubmit={e => { e.preventDefault(); void searchCorpus(); }}>
-                    <input type="search" style={{ flex: 1 }} placeholder={t("输入关键词检索录文、双语译文与证据卡…", "Search transcriptions, translations & primary evidence…")} value={corpusQuery} onChange={(e) => {
-                      searchNumber.current++; setCorpusMatches([]); setCorpusState("idle"); setError(""); updateDraft({ corpusQuery: e.target.value });
-                    }} />
-                    <button type="submit" className="button">{t("检索语料", "Search Corpus")}</button>
-                  </form>
-                  <div className="studio-list">
-                    {corpusState === "searching" && <p role="status">{t("正在检索语料…", "Searching the corpus…")}</p>}
-                    {corpusState === "complete" && !corpusMatches.length && <p role="status">{t("当前范围内没有匹配的录文、译文或证据卡。", "No matching transcriptions, translations or evidence cards in this scope.")}</p>}
-                    {corpusMatches.map((m) => (
-                      <div key={`${m.kind}:${m.id}`} className="studio-row">
-                        <div>
-                          <div className="studio-row-title">{m.title} <span className="studio-pill">{m.kind === "transcription" ? t("录文", "Transcription") : m.kind === "translation" ? t("译文", "Translation") : t("证据卡", "Evidence card")}</span></div>
-                          <div className="studio-row-body">{m.snippet}</div>
-                          {m.parallelText && <div className="studio-row-meta" style={{ marginTop: 4 }}>{t("平行文本：", "Parallel: ")}{m.parallelText}</div>}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </>
-            )}
-
-            {tab === "graph" && (
-              <>
-                <div className="studio-section">
-                  <h3>{t("双向链接与学术知识图谱", "Bi-Directional Links & Knowledge Graph")} ({graphNodes.length} {t("节点", "nodes")} · {graphEdges.length} {t("关联", "links")})</h3>
-                  <div className="studio-list">
-                    {graphNodes.slice(0, 15).map((n) => (
-                      <div key={n.key} className="studio-row">
-                        <div><span className="studio-row-title">{n.label}</span> <span className="studio-pill">{n.kind}</span></div>
-                        <span className="studio-row-meta">{t(`关联度 ${n.degree}`, `Degree ${n.degree}`)}</span>
-                      </div>
-                    ))}
-                    {graphNodes.length === 0 && <p className="studio-row-meta">{t("暂无链接。可请 AI 助手关联文献、证据卡、术语和文稿。", "No links yet. Ask the AI assistant to connect sources, evidence, glossary terms, and manuscripts.")}</p>}
-                  </div>
-                </div>
-                <div className="studio-section">
-                  <h3>{t("引用关系网络与高引核心文献", "Citation Network & Core Historiography")}</h3>
-                  <div className="studio-list">
-                    {citeTop.map((c) => <div key={c.key} className="studio-row"><span className="studio-row-title">{c.title}</span><span className="studio-pill">{c.citations} {t("次引用", "cites")}</span></div>)}
-                  </div>
-                </div>
-                <div className="studio-section">
-                  <h3>{t("与课题用词相近的馆藏", "Holdings with related terms")}</h3>
-                  <div className="studio-list">
-                    {recs.map((r) => (
-                      <div key={r.fileId} className="studio-row">
-                        <div><div className="studio-row-title">{r.title} <span className="studio-pill studio-pill--ok">{(r.score * 100).toFixed(0)}%</span></div><div className="studio-row-body">{r.reasons[0]}</div></div>
-                      </div>
-                    ))}
-                    {recs.length === 0 && <p className="studio-row-meta">{t("暂无匹配馆藏。可在「检索索引与采集插件」中更新索引。", "No matching holdings. You can update the index in Search Index & Clipper.")}</p>}
-                  </div>
-                </div>
-              </>
-            )}
-
-            {tab === "tei" && (
-              <div className="studio-section">
-                <div className="studio-form">
-                  <button type="button" className="button" disabled={busy} onClick={() => editionInput.current?.click()}>{t("导入 TEI XML", "Import TEI XML")}</button>
-                  <input ref={editionInput} type="file" hidden aria-label={t("导入 TEI XML", "Import TEI XML")} accept=".xml,.tei,application/tei+xml,application/xml,text/xml" disabled={busy} onChange={e => {
-                    const file = e.currentTarget.files?.[0];
-                    e.currentTarget.value = "";
-                    if (file) importEdition(file);
-                  }} />
-                  <button type="button" className="button button--quiet" aria-expanded={writingEdition} aria-controls="studio-new-edition" onClick={() => setWritingEdition(open => !open)}>{t("新建录文", "New transcription")}</button>
-                </div>
-                {writingEdition && <form id="studio-new-edition" className="studio-form" onSubmit={async (e) => {
-                  e.preventDefault();
-                  if (!trTitle.trim()) return;
-                  await perform(() => v2.createTranscription({ ...(projectId ? { projectId } : {}), ...attachedPage?.page, title: trTitle.trim(), baseText: trBase, punctuatedText: trPunct, layoutDirection: trLayout, status: "draft" }), () => {
-                    setAttachedPage(null);
-                    clearSubmittedFields("trTitle", "trBase", "trPunct"); setNotice(t("录文已保存。", "Transcription saved."));
-                  }, attachedPage ? t("无法保存。请确认当前版本的原件仍有阅读权限，离线时需先缓存原件。", "Could not save. Check access to this version and cache the original before working offline.") : t("录文保存失败。", "Could not save transcription."));
-                }}>
-                  <input style={{ flex: 1 }} placeholder={t("篇目题名（如：《元史·食货志》海运条）", "Transcription title")} value={trTitle} onChange={(e) => updateDraft({ trTitle: e.target.value })} />
-                  {referencePage && <label><input type="checkbox" checked={!!attachedPage} onChange={e => setAttachedPage(e.target.checked && readerPage ? {page:readerPage,title:referenceTitle} : null)} />
-                    {t(`关联阅读页 · ${referenceTitle} · 第 ${referencePage.physicalPage} 页`, `Link reader page · ${referenceTitle} · p. ${referencePage.physicalPage}`)}</label>}
-                  {attachedPage && desktopHost()?.originals && <small>{t("保存时会核对原件，必要时下载到本机。", "Saving checks the original and downloads it to this device if needed.")}</small>}
-                  <select value={trLayout} onChange={(e) => updateDraft({ trLayout: e.target.value as "vertical" | "horizontal" })}><option value="vertical">{t("直排古籍版式", "Vertical")}</option><option value="horizontal">{t("横排现代版式", "Horizontal")}</option></select>
-                  <textarea placeholder={t("原始底本录文（无标点）…", "Base diplomatic transcription…")} value={trBase} onChange={(e) => updateDraft({ trBase: e.target.value })} />
-                  <textarea placeholder={t("句读标点校订稿…", "Punctuated scholarly edition…")} value={trPunct} onChange={(e) => updateDraft({ trPunct: e.target.value })} />
-                  <button type="submit" className="button button--primary" disabled={busy || !trTitle.trim()}>{t("保存录文", "Save transcription")}</button>
-                </form>}
-                {runtime && transcriptions.length > 1 && <div className="studio-section" style={{ overflowWrap: "anywhere" }}>
-                  <div className="studio-form">
-                    {pair.map((_, index) => <select key={index} disabled={busy} style={{ maxWidth: "100%" }}
-                      aria-label={index ? t("校本", "Witness") : t("底本", "Base")} value={selected[index]?.id ?? ""}
-                      onChange={event => {
-                        setPair(pair.map((old, i) => i === index ? event.target.value : old));
-                        setComparison(null);
-                      }}>
-                      <option value="">{index ? t("选择校本", "Choose witness") : t("选择底本", "Choose base")}</option>
-                      {transcriptions.map((row, n) => <option key={row.id} value={row.id} disabled={row.id === pair[1 - index] || !editionText(row).trim()}>
-                        {n + 1}. {editionLabel(row)}{row.physicalPage ? t(` · 第 ${row.physicalPage} 页`, ` · p. ${row.physicalPage}`) : ""}
-                      </option>)}
-                    </select>)}
-                    <button type="button" className="button" disabled={busy || tooLong || !selected.every(Boolean)} onClick={compareEditions}>{t("对勘录文", "Compare transcriptions")}</button>
-                  </div>
-                  <small>{tooLong ? t("录文过长，请选较短的篇目。", "Select shorter transcriptions.")
-                    : t("优先比较底本录文，缺失时使用句读稿。忽略标点，保留繁简异体差异。", "Uses diplomatic text or, if absent, punctuated text. Ignores punctuation and preserves Han variants.")}</small>
-                  {comparison?.ok && reader?.openSource && <div className="studio-form">
-                    {selected.map((row, index) => row?.fileId && row.sourceId && !!row.physicalPage &&
-                      <button key={row.id} type="button" className="button button--quiet" disabled={busy} onClick={() => openEdition(row)}>
-                        {index ? t("校本", "Witness") : t("底本", "Base")}{t(`原件 · 第 ${row.physicalPage} 页`, ` original · p. ${row.physicalPage}`)}{originalName(row) && ` · ${originalName(row)}`}
-                      </button>)}
-                  </div>}
-                  {comparison && <ResearchResult answer={comparison} zh={zh} />}
-                </div>}
-                <div className="studio-list">
-                  {transcriptions.map((tr) => (
-                    <div key={tr.id} className="studio-row" style={{ flexDirection: "column" }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", width: "100%" }}>
-                        <span className="studio-row-title">{editionLabel(tr)} <span className="studio-pill">{tr.status === "draft" ? t("草稿", "Draft") : tr.status === "verified" ? t("已核定", "Verified") : t("已校对", "Proofread")}</span></span>
-                        <span className="studio-row-meta">{tr.layoutDirection === "vertical" ? t("直排", "Vertical") : t("横排", "Horizontal")}</span>
-                      </div>
-                      {(tr.punctuatedText || tr.baseText) && <div role="region" aria-label={t("录文正文", "Transcription text")} tabIndex={0} className={tr.layoutDirection === "vertical" ? "studio-vertical-preview" : "studio-text-preview"}>{tr.punctuatedText || tr.baseText}</div>}
-                      {!!tr.collationNotes.length && <details><summary>{t(`异读（${tr.collationNotes.length}）`, `Variant readings (${tr.collationNotes.length})`)}</summary>
-                        <ul>{tr.collationNotes.map((entry, i) => <li key={i}><b>{entry.lemma || t("空", "∅")}</b> → {entry.reading || t("无此字", "omitted")} {entry.witness}
-                          {entry.startLine && <small className="studio-line-reference"> {t("起行", "Line")} {[entry.startLine.edition, entry.startLine.label].filter(Boolean).join(" ")}</small>} {entry.note}</li>)}</ul>
-                      </details>}
-                      {reader?.openSource && tr.fileId && tr.sourceId && !!tr.physicalPage && <button type="button" className="button button--quiet" disabled={busy}
-                        onClick={() => openEdition(tr)}>{t(`打开原件第 ${tr.physicalPage} 页`, `Open original at p. ${tr.physicalPage}`)}</button>}
-                      <button type="button" className="button button--quiet" disabled={busy} onClick={() => exportEdition(tr.id)}>{t("导出 TEI XML", "Export TEI XML")}</button>
-                      <button type="button" className="button button--quiet" disabled={busy} aria-expanded={inspectedXml?.id === tr.id} onClick={() => {
-                        if (inspectedXml?.id === tr.id) { setInspectedXml(null); return; }
-                        void perform(() => readEdition(tr.id), edition => setInspectedXml({ id: edition.id, xml: edition.teiXml }),
-                          t("无法读取这份录文的当前版本。", "Could not read the current edition."), false);
-                      }}>{t("查看标准 TEI P5 XML", "Inspect TEI P5 XML")}</button>
-                      {inspectedXml?.id === tr.id && <pre className="studio-code">{inspectedXml.xml}</pre>}
-                    </div>
-                  ))}
+      {tab === "glossary" && <>
+        <section className="studio-section">
+          <h3>{t("术语表", "Glossary")}</h3>
+          <form className="studio-form" onSubmit={async (e) => {
+            e.preventDefault();
+            if (!newTerm.trim()) return;
+            await perform(() => v2.createGlossaryTerm({ ...(projectId ? { projectId } : {}), term: newTerm.trim(), variants: newTermVariants.split(/[,，、]/).map((s) => s.trim()).filter(Boolean), definition: newTermDef.trim() }), () => {
+              clearSubmittedFields("newTerm", "newTermVariants", "newTermDef"); setNotice(t("术语已保存。", "Term saved."));
+            }, t("术语保存失败。", "Could not save term."));
+          }}>
+            <input placeholder={t("术语，如「漕運」", "Term")} value={newTerm} onChange={(e) => updateDraft({ newTerm: e.target.value })} />
+            <input placeholder={t("其他写法或译名，用逗号隔开", "Variants (comma-separated)")} value={newTermVariants} onChange={(e) => updateDraft({ newTermVariants: e.target.value })} />
+            <input className="studio-wide" placeholder={t("释义和用法（可不填）", "Definition & usage")} value={newTermDef} onChange={(e) => updateDraft({ newTermDef: e.target.value })} />
+            <button type="submit" className="button button--primary" disabled={busy}>{t("添加", "Add Term")}</button>
+          </form>
+          {(terms.length > 0 || !!appliedQuery.current || !!termQuery) && <form className="studio-form" onSubmit={e => { e.preventDefault(); appliedQuery.current = termQuery.trim(); void loadTab(); }}>
+            <input type="search" className="studio-wide" placeholder={t("在术语表里查找…", "Filter glossary…")} value={termQuery} onChange={(e) => updateDraft({ termQuery: e.target.value })} />
+            <button type="submit" className="button">{t("查找", "Filter")}</button>
+          </form>}
+          <div className="studio-list">
+            {terms.map((item) => (
+              <div key={item.id} className="studio-row">
+                <div><div className="studio-row-title">{item.term}{item.variants.length > 0 && <span className="studio-row-variants">{item.variants.join(" / ")}</span>}</div>{item.definition && <div className="studio-row-body">{item.definition}</div>}</div>
+                <button type="button" className="button button--quiet button--small" disabled={busy} onClick={() => void perform(() => v2.archiveGlossaryTerm(item.id), () => {}, t("术语归档失败。", "Could not archive term."))}>{t("归档", "Archive")}</button>
+              </div>
+            ))}
+            {loaded && !terms.length && <p className="studio-empty">{appliedQuery.current ? t("没有找到这个术语。", "No such term.")
+              : t("还没有术语。添加后，助手翻译和校订时可以查到你定的写法。", "No terms yet. Once added, the assistant can look up your wording when it translates.")}</p>}
+          </div>
+        </section>
+        <section className="studio-section">
+          <h3>{t("在录文、译文和证据卡里查词", "Look a word up in your texts")}</h3>
+          <form className="studio-form" onSubmit={e => { e.preventDefault(); void searchCorpus(); }}>
+            <input type="search" className="studio-wide" placeholder={t("输入一个词，如「無長短」", "Search transcriptions, translations & primary evidence…")} value={corpusQuery} onChange={(e) => {
+              searchNumber.current++; setCorpusMatches([]); setCorpusState("idle"); setError(""); updateDraft({ corpusQuery: e.target.value });
+            }} />
+            <button type="submit" className="button">{t("查找", "Search Corpus")}</button>
+          </form>
+          <div className="studio-list">
+            {corpusState === "searching" && <p className="studio-empty" role="status">{t("正在查找…", "Searching the corpus…")}</p>}
+            {corpusState === "complete" && !corpusMatches.length && <p className="studio-empty" role="status">{t("录文、译文和证据卡里都没有这个词。", "No matching transcriptions, translations or evidence cards in this scope.")}</p>}
+            {corpusMatches.map((m) => (
+              <div key={`${m.kind}:${m.id}`} className="studio-row">
+                <div>
+                  <div className="studio-row-title">{m.title} <span className="studio-pill">{m.kind === "transcription" ? t("录文", "Transcription") : m.kind === "translation" ? t("译文", "Translation") : t("证据卡", "Evidence card")}</span></div>
+                  <div className="studio-row-body">{m.snippet}</div>
+                  {m.parallelText && <div className="studio-row-meta">{t("对应文字：", "Parallel: ")}{m.parallelText}</div>}
                 </div>
               </div>
-            )}
-
-            {tab === "integrity" && (
-              <>
-                <div className="studio-section">
-                  <h3>{t("学术诚信核查与数字出版成果包", "Academic Integrity Audit & Deliverable Bundle")}</h3>
-                  <div className="studio-form">
-                    <button type="button" className="button button--primary" disabled={busy || !projectId} onClick={() => void loadTab()}>{t("重新核查诚信", "Re-run Integrity Check")}</button>
-                    <button type="button" className="button" disabled={busy || !projectId} onClick={() => void downloadBundle()}>{t("导出完整研究成果包 (.zip)", "Export Research Bundle (.zip)")}</button>
-                  </div>
-                  {integrity && (
-                    <div className="studio-row" style={{ flexDirection: "column" }}>
-                      <div className="studio-row-title">{t(`学术规范评分：${integrity.score}/100`, `Integrity Score: ${integrity.score}/100`)} <span className={`studio-pill ${integrity.summary.errors > 0 ? "studio-pill--err" : "studio-pill--ok"}`}>{t(`错误 ${integrity.summary.errors} · 警告 ${integrity.summary.warnings} · 已核脚注 ${integrity.summary.verifiedFootnotes}/${integrity.summary.totalFootnotes}`, `Errors ${integrity.summary.errors} · Warnings ${integrity.summary.warnings}`)}</span></div>
-                      <div className="studio-row-meta">{integrity.disclosure}</div>
-                      {integrity.findings.map((f, i) => (
-                        <div key={i} className="studio-row-body">• [{f.severity}] {f.message} — {f.suggestion}</div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-                <div className="studio-section">
-                  <h3>{t("论证与反证矩阵", "Argument & Counter-Evidence Matrix")} ({claims.length})</h3>
-                  <form className="studio-form" onSubmit={async (e) => {
-                    e.preventDefault();
-                    if (!projectId || !claimText.trim()) return;
-                    await perform(() => v2.createArgument(projectId, { claimText: claimText.trim(), claimKind: "sub_claim", status: "draft" }), () => {
-                      clearSubmittedFields("claimText"); setNotice(t("论点已登记。", "Claim recorded."));
-                    }, t("论点登记失败。", "Could not record claim."));
-                  }}>
-                    <input style={{ flex: 1 }} placeholder={t("登记核心论点或假说…", "Record a thesis or sub-claim…")} value={claimText} onChange={(e) => updateDraft({ claimText: e.target.value })} />
-                    <button type="submit" disabled={busy} className="button">{t("登记论点", "Add Claim")}</button>
-                  </form>
-                  <div className="studio-list">
-                    {claims.map((c) => (
-                      <div key={c.id} className="studio-row">
-                        <div>
-                          <div className="studio-row-title">{c.claimText} <span className={`studio-pill ${c.counterEvidenceIds.length > 0 ? "studio-pill--warn" : ""}`}>{c.status}</span></div>
-                          <div className="studio-row-meta">{t(`支撑证据 ${c.supportingEvidenceIds.length} · 反证 ${c.counterEvidenceIds.length}`, `Support ${c.supportingEvidenceIds.length} · Counter ${c.counterEvidenceIds.length}`)}</div>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </>
-            )}
-
-            {tab === "index" && (
-              <>
-                <div className="studio-section">
-                  <h3>{t("本地词形检索索引", "Local term similarity index")}</h3>
-                  {semStats && (
-                    <div className="studio-row">
-                      <div>
-                        <div className="studio-row-title">{t(`已索引 ${semStats.indexedCount} 条研究记录`, `${semStats.indexedCount} Indexed Scholarly Entities`)}</div>
-                        <div className="studio-row-meta">{t(`馆藏 ${semStats.countsByType.library_holding} · 笔记 ${semStats.countsByType.page_note} · 证据 ${semStats.countsByType.evidence_card} · 记忆 ${semStats.countsByType.project_memory} · 文稿 ${semStats.countsByType.manuscript} · 译文 ${semStats.countsByType.translation}`, `Holdings ${semStats.countsByType.library_holding} · Notes ${semStats.countsByType.page_note} · Evidence ${semStats.countsByType.evidence_card} · Memories ${semStats.countsByType.project_memory} · Manuscripts ${semStats.countsByType.manuscript} · Translations ${semStats.countsByType.translation}`)}</div>
-                      </div>
-                      <button type="button" className="button button--primary" disabled={busy} onClick={async () => {
-                        await perform(() => v2.rebuildSemanticIndex(), stats => {
-                          setSemStats(stats); setNotice(t("本地检索索引已更新。", "Local search index updated."));
-                        }, t("检索索引更新失败。", "Could not rebuild index."), false);
-                      }}>{t("重建检索索引", "Rebuild Index")}</button>
-                    </div>
-                  )}
-                </div>
-                <div className="studio-section">
-                  <h3>{t("浏览器文献采集扩展（Edge / Chrome Manifest V3）", "Browser Literature Clipper Extension")}</h3>
-                  <div className="studio-row" style={{ flexDirection: "column" }}>
-                    <div className="studio-row-body">{t("在浏览器中用采集扩展保存书目文件，再打开目标课题的「书目导入」，选择文件并确认导入。选区摘录随书目保存为来源笔记。", "Save a reference file with the browser clipper, then choose it in your project’s Bibliography Import and confirm. The selected excerpt is saved in the source note.")}</div>
-                  </div>
-                </div>
-              </>
-            )}
+            ))}
           </div>
+        </section>
+      </>}
+
+      {tab === "graph" && <>
+        <section className="studio-section">
+          <h3>{t("彼此关联的材料", "Connected material")}{!!graphNodes.length && <small>{t(`${graphNodes.length} 项 · ${graphEdges.length} 处关联`, `${graphNodes.length} items · ${graphEdges.length} links`)}</small>}</h3>
+          <div className="studio-list">
+            {graphNodes.slice(0, 30).map((n) => (
+              <div key={n.key} className="studio-row">
+                <div className="studio-row-title">{n.label} <span className="studio-pill">{t(...(entityNames[n.kind] ?? [n.kind, n.kind]))}</span></div>
+                <span className="studio-row-meta">{t(`${n.degree} 处关联`, `${n.degree} ${n.degree === 1 ? "link" : "links"}`)}</span>
+              </div>
+            ))}
+            {graphNodes.length > 30 && <p className="studio-hint">{t("这里列出关联最多的 30 项。", "The 30 items with the most links are shown.")}</p>}
+            {loaded && !graphNodes.length && <div className="studio-empty">
+              <p>{t("还没有关联。可以请助手把文献、证据卡、术语和文稿按内容连起来，建立前会先让你确认。", "No links yet. The assistant can connect sources, evidence, terms and drafts. You confirm each change.")}</p>
+              {ask && <button type="button" className="button button--small" onClick={() => ask(t("请看一遍我的文献、证据卡、术语和文稿，按内容把相关的连起来。先列出打算建立的关联，再让我确认。", "Go through my sources, evidence cards, terms and drafts and connect what belongs together. List the links first and let me confirm them."))}>{t("请助手来连", "Ask the assistant")}</button>}
+            </div>}
+          </div>
+        </section>
+        {!projectId ? <section className="studio-section">
+          <h3>{t("引用最多的文献和相近的馆藏", "Most cited works and related holdings")}</h3>
+          {chooseProject(t("这部分按课题统计，先选一个课题。", "This is counted per project. Choose a project first."))}
+        </section> : <>
+          <section className="studio-section">
+            <h3>{t("引用最多的文献", "Most cited works")}</h3>
+            <div className="studio-list">
+              {citeTop.map((c) => <div key={c.key} className="studio-row"><span className="studio-row-title">{c.title}</span><span className="studio-row-meta">{t(`引用 ${c.citations} 次`, `${c.citations} cites`)}</span></div>)}
+              {loaded && !citeTop.length && <p className="studio-empty">{t("这个课题的文稿里还没有关联到文献的引用。", "The drafts of this project have no linked citations yet.")}</p>}
+            </div>
+          </section>
+          <section className="studio-section">
+            <h3>{t("馆藏里可能相关的文献", "Holdings with related terms")}</h3>
+            <div className="studio-list">
+              {recs.map((r) => (
+                <div key={r.fileId} className="studio-row"><div><div className="studio-row-title">{r.title}</div>{r.reasons[0] && <div className="studio-row-body">{r.reasons[0]}</div>}</div></div>
+              ))}
+              {loaded && !recs.length && <p className="studio-empty">{t("暂时没有用词相近的馆藏。", "No matching holdings.")}</p>}
+            </div>
+          </section>
+        </>}
+      </>}
+
+      {tab === "tei" && <section className="studio-section">
+        <div className="studio-form">
+          <button type="button" className={writingEdition ? "button" : "button button--primary"} aria-expanded={writingEdition} aria-controls="studio-new-edition" onClick={() => setWritingEdition(open => !open)}>{writingEdition ? t("收起", "New transcription") : t("新建录文", "New transcription")}</button>
+          <button type="button" className="button" disabled={busy} onClick={() => editionInput.current?.click()}>{t("导入录文文件（TEI）", "Import TEI XML")}</button>
+          <input ref={editionInput} type="file" hidden aria-label={t("导入录文文件（TEI）", "Import TEI XML")} accept=".xml,.tei,application/tei+xml,application/xml,text/xml" disabled={busy} onChange={e => {
+            const file = e.currentTarget.files?.[0];
+            e.currentTarget.value = "";
+            if (file) importEdition(file);
+          }} />
+        </div>
+        {writingEdition && <form id="studio-new-edition" className="studio-form" onSubmit={async (e) => {
+          e.preventDefault();
+          if (!trTitle.trim()) return;
+          await perform(() => v2.createTranscription({ ...(projectId ? { projectId } : {}), ...attachedPage?.page, title: trTitle.trim(), baseText: trBase, punctuatedText: trPunct, layoutDirection: trLayout, status: "draft" }), () => {
+            setAttachedPage(null);
+            clearSubmittedFields("trTitle", "trBase", "trPunct"); setNotice(t("录文已保存。", "Transcription saved."));
+          }, attachedPage ? t("无法保存。请确认当前版本的原件仍有阅读权限，离线时需先下载原件。", "Could not save. Check access to this version and cache the original before working offline.") : t("录文保存失败。", "Could not save transcription."));
+        }}>
+          <input className="studio-wide" placeholder={t("题名，如《元史·食货志》海运条", "Transcription title")} value={trTitle} onChange={(e) => updateDraft({ trTitle: e.target.value })} />
+          <select aria-label={t("排版方向", "Layout")} value={trLayout} onChange={(e) => updateDraft({ trLayout: e.target.value as "vertical" | "horizontal" })}><option value="vertical">{t("竖排", "Vertical")}</option><option value="horizontal">{t("横排", "Horizontal")}</option></select>
+          {referencePage && <label className="studio-check"><input type="checkbox" checked={!!attachedPage} onChange={e => setAttachedPage(e.target.checked && readerPage ? {page:readerPage,title:referenceTitle} : null)} />
+            {t(`关联正在读的这一页：${referenceTitle}，第 ${referencePage.physicalPage} 页`, `Link reader page · ${referenceTitle} · p. ${referencePage.physicalPage}`)}</label>}
+          {attachedPage && desktopHost()?.originals && <small className="studio-hint">{t("保存时会核对原件，必要时下载到本机。", "Saving checks the original and downloads it to this device if needed.")}</small>}
+          <textarea placeholder={t("原文，照录底本，不加标点", "Base diplomatic transcription…")} value={trBase} onChange={(e) => updateDraft({ trBase: e.target.value })} />
+          <textarea placeholder={t("句读稿，加标点后的文字", "Punctuated scholarly edition…")} value={trPunct} onChange={(e) => updateDraft({ trPunct: e.target.value })} />
+          <button type="submit" className="button button--primary" disabled={busy || !trTitle.trim()}>{t("保存录文", "Save transcription")}</button>
+        </form>}
+        {runtime && transcriptions.length > 1 && <div className="studio-compare">
+          <h3>{t("对勘两份录文", "Compare two transcriptions")}</h3>
+          <div className="studio-form">
+            {pair.map((_, index) => <select key={index} disabled={busy}
+              aria-label={index ? t("校本", "Witness") : t("底本", "Base")} value={selected[index]?.id ?? ""}
+              onChange={event => {
+                setPair(pair.map((old, i) => i === index ? event.target.value : old));
+                setComparison(null);
+              }}>
+              <option value="">{index ? t("选择校本", "Choose witness") : t("选择底本", "Choose base")}</option>
+              {transcriptions.map((row, n) => <option key={row.id} value={row.id} disabled={row.id === pair[1 - index] || !editionText(row).trim()}>
+                {n + 1}. {editionLabel(row)}{row.physicalPage ? t(` · 第 ${row.physicalPage} 页`, ` · p. ${row.physicalPage}`) : ""}
+              </option>)}
+            </select>)}
+            <button type="button" className="button" disabled={busy || tooLong || !selected.every(Boolean)} onClick={compareEditions}>{t("对勘录文", "Compare transcriptions")}</button>
+          </div>
+          <small className="studio-hint">{tooLong ? t("录文过长，请选较短的篇目。", "Select shorter transcriptions.")
+            : t("比较原文；没有原文时用句读稿。标点不计，繁简和异体字的差别会列出。", "Uses diplomatic text or, if absent, punctuated text. Ignores punctuation and preserves Han variants.")}</small>
+          {comparison?.ok && reader?.openSource && <div className="studio-form">
+            {selected.map((row, index) => row?.fileId && row.sourceId && !!row.physicalPage &&
+              <button key={row.id} type="button" className="button button--small" disabled={busy} onClick={() => openEdition(row)}>
+                {index ? t("校本", "Witness") : t("底本", "Base")}{t(`原件 · 第 ${row.physicalPage} 页`, ` original · p. ${row.physicalPage}`)}{originalName(row) && ` · ${originalName(row)}`}
+              </button>)}
+          </div>}
+          {comparison && <ResearchResult answer={comparison} zh={zh} />}
+        </div>}
+        <div className="studio-list">
+          {transcriptions.map((tr) => (
+            <article key={tr.id} className="studio-row studio-row--stacked">
+              <div className="studio-row-title">{editionLabel(tr)} <span className="studio-pill">{tr.status === "draft" ? t("草稿", "Draft") : tr.status === "verified" ? t("已核定", "Verified") : t("已校对", "Proofread")}</span></div>
+              {(tr.punctuatedText || tr.baseText) && <div role="region" aria-label={t("录文正文", "Transcription text")} tabIndex={0} className={tr.layoutDirection === "vertical" ? "studio-vertical-preview" : "studio-text-preview"}>{tr.punctuatedText || tr.baseText}</div>}
+              {!!tr.collationNotes.length && <details><summary>{t(`异读 ${tr.collationNotes.length} 处`, `Variant readings (${tr.collationNotes.length})`)}</summary>
+                <ul>{tr.collationNotes.map((entry, i) => <li key={i}><b>{entry.lemma || t("空", "∅")}</b> → {entry.reading || t("无此字", "omitted")} {entry.witness}
+                  {entry.startLine && <small className="studio-line-reference"> {t("起行", "Line")} {[entry.startLine.edition, entry.startLine.label].filter(Boolean).join(" ")}</small>} {entry.note}</li>)}</ul>
+              </details>}
+              <div className="studio-row-actions">
+                {reader?.openSource && tr.fileId && tr.sourceId && !!tr.physicalPage && <button type="button" className="button button--small" disabled={busy}
+                  onClick={() => openEdition(tr)}>{t(`打开原件第 ${tr.physicalPage} 页`, `Open original at p. ${tr.physicalPage}`)}</button>}
+                <button type="button" className="button button--quiet button--small" disabled={busy} onClick={() => exportEdition(tr.id)}>{t("导出 TEI", "Export TEI XML")}</button>
+                <button type="button" className="button button--quiet button--small" disabled={busy} aria-expanded={inspectedXml?.id === tr.id} onClick={() => {
+                  if (inspectedXml?.id === tr.id) { setInspectedXml(null); return; }
+                  void perform(() => readEdition(tr.id), edition => setInspectedXml({ id: edition.id, xml: edition.teiXml }),
+                    t("无法读取这份录文的当前版本。", "Could not read the current edition."), false);
+                }}>{t("查看 TEI 代码", "Inspect TEI P5 XML")}</button>
+              </div>
+              {inspectedXml?.id === tr.id && <pre className="studio-code">{inspectedXml.xml}</pre>}
+            </article>
+          ))}
+          {loaded && !transcriptions.length && !writingEdition && <p className="studio-empty">{t("还没有录文。先在阅读器里打开那一页，再点「新建录文」，就能把录文和原页连在一起。", "No transcriptions yet. Open the page in the reader first, then create a transcription to keep the two together.")}</p>}
+        </div>
+      </section>}
+
+      {tab === "integrity" && (!projectId ? chooseProject(t("自查按课题进行，先选一个课题。", "The check covers one project. Choose a project first.")) : <>
+        <section className="studio-section">
+          <h3>{t("脚注和引文", "Notes and quotations")}{integrity && <small>{t(`脚注 ${integrity.summary.totalFootnotes} 条，${integrity.summary.verifiedFootnotes} 条已核到原件`, `${integrity.summary.verifiedFootnotes} of ${integrity.summary.totalFootnotes} notes verified against an original`)}</small>}</h3>
+          <div className="studio-form">
+            <button type="button" className="button" disabled={busy} onClick={() => void perform(loadTab, () => {}, "", false)}>{t("重新检查", "Re-run Integrity Check")}</button>
+            <button type="button" className="button button--quiet" disabled={busy} onClick={() => void downloadBundle()}>{t("把课题成果打包导出（ZIP）", "Export Research Bundle (.zip)")}</button>
+          </div>
+          {!loaded && !error && <p className="studio-empty" role="status">{t("正在检查…", "Checking…")}</p>}
+          {integrity && !integrity.findings.length && <p className="studio-empty" role="status">{t("没有发现缺口。", "No gaps found.")}</p>}
+          {integrity && findingGroups.map(([severity, cn, en]) => {
+            const found = integrity.findings.filter(f => f.severity === severity);
+            return found.length > 0 && <div key={severity} className="studio-findings" data-severity={severity}>
+              <h4>{t(cn, en)} · {found.length}</h4>
+              <div className="studio-list">{found.map((f, i) => {
+                const draftId = f.area === "footnote" || f.area === "quotation" ? f.targetId?.split(":")[0] : undefined;
+                return <div key={i} className="studio-row">
+                  <div><div className="studio-row-title">{f.message}</div><div className="studio-row-body">{f.suggestion}</div></div>
+                  {draftId && openManuscript && <button type="button" className="button button--small" onClick={() => openManuscript(draftId)}>{t("打开文稿", "Open draft")}</button>}
+                </div>;
+              })}</div>
+            </div>;
+          })}
+          {integrity && <p className="studio-hint">{integrity.disclosure}</p>}
+        </section>
+        <section className="studio-section">
+          <h3>{t("论点和反证", "Claims and counter-evidence")}{!!claims.length && <small>{claims.length}</small>}</h3>
+          <form className="studio-form" onSubmit={async (e) => {
+            e.preventDefault();
+            if (!projectId || !claimText.trim()) return;
+            await perform(() => v2.createArgument(projectId, { claimText: claimText.trim(), claimKind: "sub_claim", status: "draft" }), () => {
+              clearSubmittedFields("claimText"); setNotice(t("论点已记下。", "Claim recorded."));
+            }, t("论点没有保存成功。", "Could not record claim."));
+          }}>
+            <input className="studio-wide" placeholder={t("写下一个论点或假说…", "Record a thesis or sub-claim…")} value={claimText} onChange={(e) => updateDraft({ claimText: e.target.value })} />
+            <button type="submit" disabled={busy} className="button">{t("添加", "Add Claim")}</button>
+          </form>
+          <div className="studio-list">
+            {claims.map((c) => (
+              <div key={c.id} className="studio-row">
+                <div>
+                  <div className="studio-row-title">{c.claimText} <span className={`studio-pill ${c.counterEvidenceIds.length > 0 ? "studio-pill--warn" : ""}`}>{t(...(claimStates[c.status] ?? [c.status, c.status]))}</span></div>
+                  <div className="studio-row-meta">{t(`支持的证据 ${c.supportingEvidenceIds.length} 条，反证 ${c.counterEvidenceIds.length} 条`, `Support ${c.supportingEvidenceIds.length} · Counter ${c.counterEvidenceIds.length}`)}</div>
+                </div>
+              </div>
+            ))}
+            {loaded && !claims.length && <p className="studio-empty">{t("把要论证的话写下来，再请助手找支持它的证据和反证。", "Write down what you want to argue, then ask the assistant for supporting and counter-evidence.")}</p>}
+          </div>
+        </section>
+      </>)}
+
+      {tab === "index" && <>
+        <section className="studio-section">
+          <h3>{t("搜索索引", "Search index")}</h3>
+          {semStats && <div className="studio-row">
+            <div>
+              <div className="studio-row-title">{t(`已收录 ${semStats.indexedCount} 条`, `${semStats.indexedCount} indexed records`)}</div>
+              <div className="studio-row-meta">{t(`馆藏 ${semStats.countsByType.library_holding} · 笔记 ${semStats.countsByType.page_note} · 证据卡 ${semStats.countsByType.evidence_card} · 课题笔记 ${semStats.countsByType.project_memory} · 文稿 ${semStats.countsByType.manuscript} · 译文 ${semStats.countsByType.translation}`,
+                `Holdings ${semStats.countsByType.library_holding} · Notes ${semStats.countsByType.page_note} · Evidence ${semStats.countsByType.evidence_card} · Project notes ${semStats.countsByType.project_memory} · Drafts ${semStats.countsByType.manuscript} · Translations ${semStats.countsByType.translation}`)}</div>
+            </div>
+            <button type="button" className="button" disabled={busy} onClick={async () => {
+              await perform(() => v2.rebuildSemanticIndex(), stats => {
+                setSemStats(stats); setNotice(t("索引已重新整理。", "Local search index updated."));
+              }, t("索引没有整理成功。", "Could not rebuild index."), false);
+            }}>{t("重新整理", "Rebuild Index")}</button>
+          </div>}
+        </section>
+        <section className="studio-section">
+          <h3>{t("从浏览器收集文献", "Collect literature from the browser")}</h3>
+          <p className="studio-hint">{t("在 Edge 或 Chrome 里用采集扩展保存书目文件，再打开课题的「书目导入」，选择文件并确认。网页上选中的摘录会随书目存为来源笔记。", "Save a reference file with the Edge or Chrome extension, open the project's bibliography import and confirm the file. A selected passage is kept as a source note.")}</p>
+        </section>
+      </>}
+    </div>
   );
 }

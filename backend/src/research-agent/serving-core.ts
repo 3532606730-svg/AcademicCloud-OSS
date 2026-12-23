@@ -84,6 +84,8 @@ export interface ResearchAgentCompositionOptions {
   deviceFontCheck?: DeviceFontCheck;
   deviceReview?: import("./device-shared-review.js").DeviceSharedReview;
   deviceProjectRead?: import("./manuscript-tools.js").DeviceProjectRead;
+  /** Asks the Library about the documents cited in a project before its notes are judged. */
+  deviceCitationRead?: import("./manuscript-tools.js").DeviceProjectRead;
   deviceCoverage?: import("./coverage-and-ocr-tools.js").DeviceCoverageAccess;
   deviceProjectLinks?: import("./project-scope.js").DeviceCollectionRead;
   deviceCollections?: import("./project-scope.js").DeviceCollectionRead;
@@ -108,7 +110,6 @@ export interface ResearchAgentCompositionOptions {
   codecRules?: readonly QualifiedResearchAccountingRule[];
   egress?: AiAgentEgressPort;
   transport?: AiAgentTransport;
-  retryBeforeRequest?: boolean;
   /**
    * The runtime that executes claimed runs, built from this Core's own services. The application composes the AI SDK tool loop
    * (ADR-070, runtime/executor.ts); the AR0 fixture may pass an evaluation factory; absent or null, runs stay queued (ADR-066).
@@ -263,6 +264,7 @@ export function createResearchAgentCore(services: ResearchAgentCoreServices, opt
         ...(services.researchInbox ? { researchInbox: services.researchInbox } : {}),
       })];
   const workstationTools = createScholarlyV2Tools(services.scholarlyV2 ?? {}, { store, operations,
+    ...(options.deviceCitationRead && {readCitations:options.deviceCitationRead}),
     locateSource,
     ...(options.deviceReview && {deviceReview:options.deviceReview}),
     includeDevice: (ctx, searchId) => {
@@ -378,7 +380,6 @@ export function createResearchAgentCore(services: ResearchAgentCoreServices, opt
     ...(memory ? { projectMemory: memory.buildAgentContextSummary.bind(memory), findActiveManuscript: memory.findActiveManuscript.bind(memory) } : {}),
     ...(options.egress ? { egress:options.egress } : {}),
     ...(options.transport ? { transport:options.transport } : {}),
-    ...(options.retryBeforeRequest === false ? { retryBeforeRequest:false } : {}),
   } satisfies ResearchProviderServicePorts;
   const provider = new ResearchProviderService(providerPorts);
   const locateSelection = (reader: NonNullable<import("./contracts.js").WorkspaceContext["reader"]>, libraryId: string, text: string, accountId:string) =>

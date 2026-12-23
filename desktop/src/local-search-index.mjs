@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import { deflateSync, inflateSync } from "node:zlib";
 import { DatabaseSync } from "node:sqlite";
 
+import { pageReading } from "./page-reading.mjs";
 import { ocrContract } from "./windows-ocr.mjs";
 
 const { hasMachinePageText } = await ocrContract();
@@ -240,15 +241,21 @@ export class LocalSearchIndex {
     // A single-use batch is discarded immediately after projecting its hits.
     // Building both full-text indexes here would cost more than scanning once.
     if (scanOnly) return;
-    // OCR may replace native text for personal search. Keep the original layer
-    // independently addressable, including when a correction hides it.
-    this.#complete = new Set(books.filter(book => !book.nativeScanPending &&
-      book.processedPages === book.pageCount && book.pages.length === book.pageCount &&
-      !book.truncatedPages && book.pages.every((p,i) => p.page === i+1 && !p.truncated && p.text.length<=pageWindowLimit && p.text.trim())).map(book=>book.key));
-    this.#native = books.flatMap(book => book.pages.filter(p => p.text.trim()).map(p => ({
-      key:book.key, page:p.page,
-      text:pageWindowText(p.text),
-    }))).sort((a,b)=>a.key < b.key ? -1 : a.key > b.key ? 1 : a.page-b.page);
+    // The assistant finds a page by the same text it then reads (see page-reading.mjs).
+    // A page without any counts as known once it was recognised as empty.
+    this.#complete = new Set();
+    this.#native = books.flatMap(book => {
+      const layers = new Map(book.pages.map(item => [item.page,item])), saved = new Map((book.ocrPages ?? []).map(item => [item.page,item]));
+      const rows = [];
+      let known = 0;
+      for (const page of new Set([...layers.keys(),...saved.keys()])) {
+        const reading = pageReading(layers.get(page),saved.get(page));
+        if (reading ? !reading.truncated : saved.has(page)) known++;
+        if (reading) rows.push({key:book.key,page,text:reading.text});
+      }
+      if (!book.nativeScanPending && book.processedPages === book.pageCount && known === book.pageCount) this.#complete.add(book.key);
+      return rows;
+    }).sort((a,b)=>a.key < b.key ? -1 : a.key > b.key ? 1 : a.page-b.page);
     if (!nativeOnly) this.#folded = "pending";
   }
 

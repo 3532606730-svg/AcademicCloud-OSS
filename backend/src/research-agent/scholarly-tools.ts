@@ -465,7 +465,8 @@ export function createScholarlyResearchTools(services: ScholarlyResearchToolServ
       definition: makeDefinition(
         FORMAT_SCHOLARLY_CITATION_TOOL,
         "Deterministically format an authoritative scholarly citation (fullNote, shortNote, bibliography, citation) for a Library holding using Core's CSL processor "
-          + "(chicago-notes-bibliography, lishi-yanjiu, wenshizhe, gb-t-7714-2025) and optional structured locators (page, page_range, volume, juan, folio, etc.).",
+          + "(chicago-notes-bibliography, lishi-yanjiu, wenshizhe, gb-t-7714-2025) and optional structured locators (page, page_range, volume, juan, folio, etc.). "
+          + "Give each locator as type and bare value, for example {type:\"juan\",value:\"一\"} or {type:\"folio\",value:\"2\",side:\"verso\"}; the style adds the words. label belongs only to type custom.",
         {
           type: "object",
           additionalProperties: false,

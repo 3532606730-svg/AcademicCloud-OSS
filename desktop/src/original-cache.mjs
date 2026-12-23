@@ -5,7 +5,7 @@ import { lstat, mkdir, open, readdir, realpath, rename, statfs, unlink } from "n
 import { join } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { coreUnavailable, originalCacheKey } from "./offline-access.mjs";
+import { coreAbsent, coreUnavailable, originalCacheKey } from "./offline-access.mjs";
 
 const MiB = 1024 * 1024;
 const maxOriginalBytes = 512 * MiB;
@@ -44,6 +44,10 @@ export function sameOriginalFile(first, second) {
   return first.ino === second.ino && first.dev === second.dev && first.size === second.size &&
     first.mtimeMs === second.mtimeMs && first.ctimeMs === second.ctimeMs;
 }
+
+/** Cached originals that readers hold open, and how many are opened at the same time. */
+const openOriginals = 64;
+const preparedAtOnce = 16;
 
 async function verifiedFile(path, size, checksum, signal) {
   let file;
@@ -97,6 +101,7 @@ export class DesktopOriginalCache {
   #entries = new Map();
   #preparing = 0;
   #writing = false;
+  #writes = Promise.resolve();
   #checkingIntegrity = false;
   #nativePages = new Map();
   #directory;
@@ -317,6 +322,7 @@ export class DesktopOriginalCache {
     if (!await this.offline.isCurrentBinding(binding.key)) { await result.body?.cancel(); return null; }
     if (!result.ok) {
       await result.body?.cancel();
+      if (coreAbsent(result.status)) return this.#offlineReader(authority,target);
       if (result.status === 401) await this.offline.revoke(binding.key);
       if (result.status === 403) await this.offline.observeAccountConnection();
       if ([403,404,409].includes(result.status)) await this.#retireReaderReceipts(binding,target.resourceId);
@@ -363,33 +369,63 @@ export class DesktopOriginalCache {
     try {
       const current = await lstat(path);
       if (!current.isFile() || current.size !== entry.size) return false;
-      let identity = this.#deviceIdentities.get(entry.key);
-      if (!identity || identity.checksum !== entry.checksum || !sameOriginalFile(identity, current)) {
-        const opened = await verifiedFile(path, entry.size, entry.checksum, signal);
+      const known = this.#deviceIdentities.get(entry.key);
+      if (known?.checksum === entry.checksum && sameOriginalFile(known, current)) {
+        this.#rememberIdentity(entry.key, known);
+      } else {
+        const opened = await this.#openVerified(entry, signal);
         if (!opened) return false;
         await opened.file.close();
-        if (signal.aborted) return false;
-        identity = { ...originalFileIdentity(opened.stats), checksum: entry.checksum };
       }
-      // Retain file metadata only, up to one full 10,000-resource query.
-      this.#deviceIdentities.delete(entry.key);
-      if (this.#deviceIdentities.size >= 10_000) this.#deviceIdentities.delete(this.#deviceIdentities.keys().next().value);
-      this.#deviceIdentities.set(entry.key, identity);
-      const latest = await lstat(path);
-      return !signal.aborted && sameOriginalFile(identity, latest);
+      return !signal.aborted && sameOriginalFile(this.#deviceIdentities.get(entry.key), await lstat(path));
     } catch { return false; }
   }
 
+  // Retain file metadata only, up to one full 10,000-resource query.
+  #rememberIdentity(key, identity) {
+    this.#deviceIdentities.delete(key);
+    if (this.#deviceIdentities.size >= 10_000) this.#deviceIdentities.delete(this.#deviceIdentities.keys().next().value);
+    this.#deviceIdentities.set(key, identity);
+  }
+
+  /** Opens a cached original. All of its bytes are compared with the checksum once. After that the unchanged identity of the file vouches for them. */
+  async #openVerified({ key, size, checksum }, signal) {
+    const path = join(await this.directory(), key + ".pdf");
+    const known = this.#deviceIdentities.get(key);
+    let opened;
+    if (known && known.checksum === checksum && known.size === size) {
+      const leaf = await lstat(path).catch(error => { if (error?.code !== "ENOENT") throw error; });
+      if (!leaf) return null;
+      if (leaf.isFile() && sameOriginalFile(known, leaf)) {
+        const file = await open(path, "r"), stats = await file.stat().catch(() => null);
+        if (stats && sameOriginalFile(known, stats)) opened = { file, stats };
+        else await file.close();
+      }
+    }
+    opened ??= await verifiedFile(path, size, checksum, signal);
+    if (opened) this.#rememberIdentity(key, { ...originalFileIdentity(opened.stats), checksum });
+    else this.#deviceIdentities.delete(key);
+    return opened;
+  }
+
+  /** One change of the cache at a time. The next one waits for its turn and gets the function that ends it. */
+  #writeTurn() {
+    const before = this.#writes;
+    let end;
+    this.#writes = new Promise(resolve => { end = () => { this.#writing = false; resolve(); }; });
+    return before.then(() => { this.#writing = true; return end; });
+  }
+
   async openDeviceOriginal(entry, binding, requestSignal) {
-    if (this.#writing || this.#preparing >= 4 || this.#entries.size >= 8) return {kind:"busy"};
+    if (this.#preparing >= preparedAtOnce || this.#entries.size >= openOriginals) return {kind:"busy"};
     const signal=this.#sourceSignal(requestSignal);
     this.#preparing++;
     let opened;
     try {
       if (entry.binding!==binding || !await this.offline.isCurrentBinding(binding)) return {kind:"failed"};
-      opened=await verifiedFile(join(await this.directory(),entry.key+".pdf"),entry.size,entry.checksum,signal);
+      opened=await this.#openVerified(entry,signal);
       if (!opened) return {kind:"missing"};
-      if (!(await this.validateSearchGrants(binding,[entry.key],{signal})).includes(entry.key) || signal.aborted || this.#entries.size>=8) return {kind:"failed"};
+      if (!(await this.validateSearchGrants(binding,[entry.key],{signal})).includes(entry.key) || signal.aborted || this.#entries.size>=openOriginals) return {kind:"failed"};
       const handle=randomUUID();
       this.#entries.set(handle,{...opened,key:entry.key,checksum:entry.checksum,source:entry.source,accountId:entry.accountId,
         binding,title:entry.title,expiry:entry.expiresAt,deviceOriginal:true});
@@ -530,13 +566,12 @@ export class DesktopOriginalCache {
   get writing() { return this.#writing; }
 
   async prepare(source, store, title, checkedSession) {
-    if (!source || this.#preparing >= 4 || this.#entries.size >= 8) return { kind: "busy" };
+    if (!source || this.#preparing >= preparedAtOnce || this.#entries.size >= openOriginals) return { kind: "busy" };
     const savedTitle = typeof title === "string" && title.length <= 500 ? title.trim() : "";
     if (store && (!savedTitle || !this.offline)) return { kind: "failed" };
-    if (this.#writing) return { kind: "busy" };
-    if (store) this.#writing = true;
-    this.#preparing++;
     const signal = this.#lifetime.signal;
+    const endWriting = store && await this.#writeTurn();
+    this.#preparing++;
     let opened, unpublished;
     try {
       let receipt = await this.authorize(source, signal, checkedSession, store);
@@ -544,18 +579,18 @@ export class DesktopOriginalCache {
       if (store && !receipt.session) return { kind: "failed" };
       const root = await this.directory();
       const path = join(root, receipt.key + ".pdf");
-      opened = await verifiedFile(path, receipt.size, receipt.checksum, signal);
+      opened = await this.#openVerified(receipt, signal);
       if (!opened && store) {
         const result = await this.download(root, path, receipt, source, signal);
         if (result.kind !== "saved") return result;
         receipt = result.receipt;
         unpublished = path;
-        opened = await verifiedFile(path, receipt.size, receipt.checksum, signal);
+        opened = await this.#openVerified(receipt, signal);
       }
       if (!opened) return { kind: "missing" };
       signal.throwIfAborted();
       if (receipt.expiresAt <= Date.now()) return { kind: "failed" };
-      if (this.#entries.size >= 8) return { kind: "busy" };
+      if (this.#entries.size >= openOriginals) return { kind: "busy" };
       if (store) {
         if (!(await this.offline.grant(receipt, source, savedTitle))) return { kind: "failed" };
         unpublished = undefined;
@@ -572,7 +607,7 @@ export class DesktopOriginalCache {
       this.#preparing--;
       await opened?.file.close().catch(() => {});
       if (unpublished) await unlink(unpublished).catch(() => {});
-      if (store) this.#writing = false;
+      if (endWriting) endWriting();
     }
   }
 
@@ -593,7 +628,7 @@ export class DesktopOriginalCache {
 
   async prepareOffline(key) {
     if (typeof key !== "string" || !/^[a-f0-9]{64}$/u.test(key)) return { kind: "failed" };
-    if (this.#writing || this.#preparing >= 4 || this.#entries.size >= 8) return { kind: "busy" };
+    if (this.#preparing >= preparedAtOnce || this.#entries.size >= openOriginals) return { kind: "busy" };
     this.#preparing++;
     const signal = AbortSignal.any([this.#lifetime.signal, this.#offlineLifetime.signal]);
     let opened;
@@ -602,12 +637,12 @@ export class DesktopOriginalCache {
       const grant = entries.find(entry => entry.key === key);
       if (!grant || !Number.isSafeInteger(grant.size) || grant.size <= 0 || grant.size > maxOriginalBytes
         || !/^[A-Za-z0-9+/]{22}==$/u.test(grant.checksum)) return { kind: "failed" };
-      opened = await verifiedFile(join(await this.directory(), key + ".pdf"), grant.size, grant.checksum, signal);
+      opened = await this.#openVerified(grant, signal);
       if (!opened) return { kind: "missing" };
       signal.throwIfAborted();
       if (grant.expiresAt <= Date.now() || (await this.offline.sessionKey())?.key !== grant.binding) return { kind: "failed" };
       signal.throwIfAborted();
-      if (this.#entries.size >= 8) return { kind: "busy" };
+      if (this.#entries.size >= openOriginals) return { kind: "busy" };
       const handle = randomUUID();
       this.#entries.set(handle, { ...opened, expiry: grant.expiresAt, source: grant.source, offline: true,
         accountId: grant.accountId, binding: grant.binding, title: grant.title, key: grant.key, checksum: grant.checksum });
@@ -764,14 +799,14 @@ export class DesktopOriginalCache {
   }
 
   async removeCached(key) {
-    if (!this.offline || this.#writing || typeof key !== "string" || !/^[a-f0-9]{64}$/u.test(key)) return false;
-    this.#writing = true;
+    if (!this.offline || typeof key !== "string" || !/^[a-f0-9]{64}$/u.test(key)) return false;
+    const endWriting = await this.#writeTurn();
     try {
       const { binding, entries } = await this.offline.manage([key]);
       const target = entries.find(entry => entry.key === key);
       return binding && target ? await this.#removeManaged(binding, target) : false;
     } catch { return false; }
-    finally { this.#writing = false; }
+    finally { endWriting(); }
   }
 
   async #removeManaged(binding, target) {
@@ -788,8 +823,8 @@ export class DesktopOriginalCache {
   async clearCached() {
     const keys = [];
     let failed = 0;
-    if (!this.offline || this.#writing) return null;
-    this.#writing = true;
+    if (!this.offline) return null;
+    const endWriting = await this.#writeTurn();
     try {
       const { binding, entries } = await this.offline.manage();
       if (!binding) return null;
@@ -798,13 +833,37 @@ export class DesktopOriginalCache {
         else failed++;
       }
     } catch { return null; }
-    finally { this.#writing = false; }
+    finally { endWriting(); }
     return { removed: keys.length, failed, keys };
   }
 
+  #renewing;
+
+  /** While the Library can be reached, downloaded originals keep their whole offline period without being opened again. */
+  renewLeases() {
+    return this.#renewing ??= this.#renewLeases().catch(() => 0).finally(() => { this.#renewing = undefined; });
+  }
+
+  async #renewLeases() {
+    if (!this.offline) return 0;
+    const signal = AbortSignal.any([this.#lifetime.signal, this.#accountLifetime.signal]);
+    const { state, binding, entries } = await this.offline.manage();
+    if (state !== "online") return 0;
+    const due = this.offline.renewable(entries, binding);
+    let renewed = 0;
+    for (let start = 0; start < due.length; start += 100) {
+      const batch = due.slice(start, start + 100), checks = await this.#checkCopies(batch, binding.key, signal);
+      if (!checks) break;
+      const current = batch.filter((entry, index) => checks[index].status === "current" && entry.checksum === checks[index].checksum &&
+        entry.size === checks[index].sizeBytes && (!entry.sourceVersion || sameSourceVersion(entry.sourceVersion, checks[index])));
+      if (current.length && await this.offline.renew(current.map(entry => entry.key), binding, current[0].accountId)) renewed += current.length;
+    }
+    return renewed;
+  }
+
   async renewCached(key) {
-    if (!this.offline || this.#writing || typeof key !== "string" || !/^[a-f0-9]{64}$/u.test(key)) return false;
-    this.#writing = true;
+    if (!this.offline || typeof key !== "string" || !/^[a-f0-9]{64}$/u.test(key)) return false;
+    const endWriting = await this.#writeTurn();
     let opened;
     try {
       const { state, binding, entries } = await this.offline.manage([key]);
@@ -813,11 +872,11 @@ export class DesktopOriginalCache {
       const signal = this.#lifetime.signal;
       const receipt = await this.authorize(target.source, signal, undefined, true);
       if (receipt.key !== key || receipt.accountId !== target.accountId || receipt.session?.key !== binding.key) return false;
-      opened = await verifiedFile(join(await this.directory(), key + ".pdf"), receipt.size, receipt.checksum, signal);
+      opened = await this.#openVerified(receipt, signal);
       if (!opened || signal.aborted || !(await this.offline.grant(receipt, target.source, target.title))) return false;
       return true;
     } catch { return false; }
-    finally { await opened?.file.close().catch(() => {}); this.#writing = false; }
+    finally { await opened?.file.close().catch(() => {}); endWriting(); }
   }
 
   /**
@@ -825,7 +884,7 @@ export class DesktopOriginalCache {
    * on-disk MD5 integrity of a cached original without exposing filesystem paths to the renderer.
    */
   async resolveVerifiedPathForCompute(key, signal) {
-    if (!this.offline || this.#writing || typeof key !== "string" || !/^[a-f0-9]{64}$/u.test(key)) return null;
+    if (!this.offline || typeof key !== "string" || !/^[a-f0-9]{64}$/u.test(key)) return null;
     signal = this.#sourceSignal(signal);
     const { binding, entries } = await this.offline.listForCurrentSession([key]);
     if (!binding) return null;
@@ -833,7 +892,7 @@ export class DesktopOriginalCache {
     if (!grant || !validId(grant.accountId) || !Number.isSafeInteger(grant.size) || grant.size <= 0 || grant.size > maxOriginalBytes
       || !/^[A-Za-z0-9+/]{22}==$/u.test(grant.checksum)) return null;
     const path = join(await this.directory(), key + ".pdf");
-    const opened = await verifiedFile(path, grant.size, grant.checksum, signal);
+    const opened = await this.#openVerified(grant, signal);
     if (!opened) return null;
     await opened.file.close().catch(() => {});
     if ((await this.offline.sessionKey())?.key !== binding.key || signal.aborted) return null;

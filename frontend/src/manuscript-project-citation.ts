@@ -1,5 +1,5 @@
 import type { AcademicCloudApi } from "./api.ts";
-import { CITATION_STYLE_TO_CSL, manuscriptSourceLocation, type ManuscriptCitationStyle, type ManuscriptFootnoteRun, type ManuscriptBlockNode } from "../../backend/src/contracts/manuscripts.ts";
+import { CITATION_STYLE_TO_CSL, manuscriptNoteText, type ManuscriptCitationStyle, type ManuscriptFootnoteRun, type ManuscriptBlockNode } from "../../backend/src/contracts/manuscripts.ts";
 import { matchesCollectionImage } from "../../backend/src/directory/collection-image.ts";
 import type { EvidenceCardView, ProjectDetailResponse, ProjectSourceView } from "./manuscript-api.ts";
 import { makeBlockId } from "./manuscript-editor-utils.ts";
@@ -104,7 +104,7 @@ export async function prepareProjectCitation(api: AcademicCloudApi, projectId: s
     if (request.linkOnly) return null;
     if (page && page.physicalPage !== physicalPage) throw new Error("source_changed");
     const locator = page?.mapped ? page.citationLabel : null;
-    const text = [citation, manuscriptSourceLocation(physicalPage, locator, zh)].filter(Boolean).join(" · ");
+    const text = physicalPage || locator ? manuscriptNoteText(citation, physicalPage, locator, zh) : citation;
     return { note: { type: "footnote", id: makeBlockId("fn"), text, sourceLink: {
       projectSourceId: src.id, evidenceCardId: null, libraryId: src.libraryId, fileId: src.fileId,
       sourceId: src.sourceId, physicalPage, locator, citationLabel: src.displayTitle,
@@ -151,7 +151,7 @@ export async function prepareProjectCitation(api: AcademicCloudApi, projectId: s
     const excerpt = image ? "" : card.originalText || card.translationText || card.analysisNote;
     const fallback = [title, excerpt.slice(0, 40)].filter(Boolean).join("，");
     const locator = card.locator ?? card.mappedLocator ?? null;
-    const text = [citations[0] || fallback, manuscriptSourceLocation(card.physicalPage, locator, zh)].filter(Boolean).join(" · ");
+    const text = card.physicalPage || locator ? manuscriptNoteText(citations[0] || fallback, card.physicalPage, locator, zh) : citations[0] || fallback;
     if (!text) throw new Error("missing_citation");
     return { note: { type: "footnote", id: makeBlockId("fn"), text, sourceLink: {
       projectSourceId: card.projectSourceId, evidenceCardId: card.id, libraryId: card.libraryId, fileId: card.fileId,

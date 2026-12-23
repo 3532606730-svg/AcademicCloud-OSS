@@ -329,7 +329,8 @@ export async function callDeepSeekNativeOcrPage(input: DeepSeekOcrHttpCall): Pro
         status: "recognized",
         text: parsed.text,
         truncated,
-        confidence: truncated ? 80 : 95,
+        // The service reports no confidence. A made-up number would pass for a measurement.
+        confidence: null,
         provenance: {
           engineId: capabilities.engineId,
           engineVersion: capabilities.engineVersion,
@@ -437,7 +438,7 @@ export async function callDeepSeekNativeOcrPdf(input: DeepSeekOcrPdfHttpCall): P
           status: "recognized",
           text: parsed.text,
           truncated,
-          confidence: truncated ? 80 : 95,
+          confidence: null,
           provenance: {
             engineId: capabilities.engineId,
             engineVersion: capabilities.engineVersion,

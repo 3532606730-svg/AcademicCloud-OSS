@@ -10,6 +10,7 @@ export function MockPdfReader(props: PdfReaderProps) {
   useEffect(() => { setDraft(String(props.page)); latest.current.onPageUnavailable?.(); if (pdfReaderControl.autoRender) latest.current.onPageRendered?.(props.page); }, [props.page, props.url]);
   return <section title={"Preview of " + props.title} data-testid="pdf-reader" data-source={props.url} data-page={props.page} aria-label="PDF document">
     <span title={"Source: " + props.title} data-source={props.url} data-page={props.page} />
+    {props.toolbarActions}
     <form onSubmit={(event) => { event.preventDefault(); props.onPageChange(Number(draft)); }}>
       <button type="button" aria-label="Previous page" disabled={props.page <= 1 || props.navigationPending} onClick={() => props.onPageChange(props.page - 1)}>Previous</button>
       <label>PDF page<input type="number" aria-label="PDF page" value={draft} onChange={(event) => setDraft(event.target.value)} /></label>

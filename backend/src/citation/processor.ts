@@ -14,34 +14,40 @@ const MINIMAL_LOCALE = `<?xml version="1.0" encoding="utf-8"?>
 
 type LocatorLabels = Readonly<Record<CitationLocator["type"], (locator: CitationLocator) => string>>;
 
+/** Print a label once. People and models often type it together with the number, such as 卷一 or p. 45. */
+const labelled = (before: string, written: RegExp, after = "") => (locator: CitationLocator) =>
+  written.test(locator.value) ? locator.value : `${before}${folio(locator)}${after}`;
+const custom = ({ value, label }: CitationLocator, separator = "") =>
+  !label || value.startsWith(label) ? value : `${label}${separator || (/[\w.]$/u.test(label) && /^[\w.]/u.test(value) ? " " : "")}${value}`;
+
 const CHICAGO_LOCATORS: LocatorLabels = {
-  page: ({ value }) => `p. ${value}`,
-  page_range: ({ value }) => `pp. ${value}`,
-  volume: ({ value }) => `vol. ${value}`,
-  fascicle: ({ value }) => `fasc. ${value}`,
-  chapter: ({ value }) => `chap. ${value}`,
-  juan: ({ value }) => `juan ${value}`,
-  folio: (locator) => `fol. ${folio(locator)}`,
-  line: ({ value }) => `line ${value}`,
-  item: ({ value }) => `item ${value}`,
-  document_number: ({ value }) => `doc. no. ${value}`,
-  archive_call_number: ({ value }) => `archive call no. ${value}`,
-  custom: ({ value, label }) => `${label} ${value}`,
+  page: labelled("p. ", /^(?:pp?\.|pages?\s)/iu),
+  page_range: labelled("pp. ", /^(?:pp?\.|pages?\s)/iu),
+  volume: labelled("vol. ", /^vol(?:s?\.|umes?\s)/iu),
+  fascicle: labelled("fasc. ", /^fasc(?:\.|icles?\s)/iu),
+  chapter: labelled("chap. ", /^ch(?:ap)?(?:s?\.|ters?\s)/iu),
+  juan: labelled("juan ", /^juan\s|卷/iu),
+  folio: labelled("fol. ", /^fol(?:s?\.|ios?\s)/iu),
+  line: labelled("line ", /^lines?\s/iu),
+  item: labelled("item ", /^items?\s/iu),
+  document_number: labelled("doc. no. ", /^doc(?:\.|ument\s)/iu),
+  archive_call_number: labelled("archive call no. ", /^archive\s/iu),
+  custom: (locator) => custom(locator, " "),
 };
 
 const CHINESE_LOCATORS: LocatorLabels = {
-  page: ({ value }) => `第${value}页`,
-  page_range: ({ value }) => `第${value}页`,
-  volume: ({ value }) => `第${value}卷`,
-  fascicle: ({ value }) => `第${value}册`,
-  chapter: ({ value }) => `第${value}章`,
-  juan: ({ value }) => `卷${value}`,
-  folio: (locator) => `第${folio(locator)}叶`,
-  line: ({ value }) => `第${value}行`,
-  item: ({ value }) => `第${value}条`,
-  document_number: ({ value }) => `文书号${value}`,
-  archive_call_number: ({ value }) => `档号${value}`,
-  custom: ({ value, label }) => `${label}${value}`,
+  page: labelled("第", /[页頁叶葉]/u, "页"),
+  page_range: labelled("第", /[页頁叶葉]/u, "页"),
+  volume: labelled("第", /卷/u, "卷"),
+  fascicle: labelled("第", /[册冊]/u, "册"),
+  chapter: labelled("第", /章/u, "章"),
+  juan: labelled("卷", /卷/u),
+  folio: labelled("第", /[叶葉页頁]/u, "叶"),
+  line: labelled("第", /行/u, "行"),
+  item: labelled("第", /[条條]/u, "条"),
+  document_number: labelled("文书号", /[号號]/u),
+  archive_call_number: labelled("档号", /[档檔]/u),
+  custom: (locator) => custom(locator),
 };
 
 function folio(locator: CitationLocator): string {
@@ -49,16 +55,27 @@ function folio(locator: CitationLocator): string {
   return `${locator.value}${locator.side === "recto" ? "a" : "b"}`;
 }
 
+/** The processor reads a leading "vol." as its own label and drops it. The mark keeps it and is removed from the finished text. */
+const KEEP_LABEL = "\u2060";
 function locatorText(style: CitationStyleId, locators: CitationLocator[], item: NormalizedCslItem): string {
   const english = style === "chicago-notes-bibliography" || (["article-journal", "chapter", "paper-conference"].includes(item.type)
     && style !== "gb-t-7714-2025" && /^en(?:-|$)/iu.test(item.language ?? ""));
   const labels = english ? CHICAGO_LOCATORS : CHINESE_LOCATORS;
-  return locators.map((locator) => labels[locator.type](locator)).join(english ? ", " : "，");
+  const parts = locators.map((locator) => labels[locator.type](locator));
+  if (!english) return parts.join("，");
+  if (style === "chicago-notes-bibliography") for (const [index, locator] of locators.entries()) {
+    // A page in a numbered volume is written 2:45.
+    const next = locators[index + 1];
+    if (locator.type === "volume" && /^\d+$/u.test(locator.value) && (next?.type === "page" || next?.type === "page_range") && /^\d/u.test(next.value))
+      parts.splice(index, 2, `${locator.value}:${next.value}`, "");
+  }
+  return parts.filter(Boolean).map((part) => part.startsWith("vol") ? KEEP_LABEL + part : part).join(", ");
 }
 
 function clean(value: string): string {
   return value
     .replace(/<[^>]+>/gu, "")
+    .replaceAll(KEEP_LABEL, "")
     .replace(/&nbsp;|\u00a0/gu, " ")
     .replace(/&amp;/gu, "&")
     .replace(/\s+/gu, " ")

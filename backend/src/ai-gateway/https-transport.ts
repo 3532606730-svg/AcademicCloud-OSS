@@ -53,6 +53,15 @@ export interface AiNativeProbeTransport {
   streamNativeProbe(target: ApprovedAiNativeProbeTarget, secret: string, signal: AbortSignal, sink: AiProbeStreamSink): Promise<void>;
 }
 const MAX_BODY = 256 * 1024;
+/** What services write when the account cannot pay. Several send it with the status for "too many requests" or "bad request". */
+export const UNPAID = /insufficient_(?:quota|balance|user_quota)|exceeded_current_quota|billing_(?:error|not_active|hard_limit_reached)|arrearage|account_?overdue|credit balance is too low|"code"\s*:\s*"?1113\b|余额不足|欠费/iu;
+const REFUSAL_BYTES = 16 * 1024, REFUSAL_MS = 3_000;
+/** Seconds or a date, as HTTP allows. */
+export function retryAfter(value: string | undefined, now: number): number | undefined {
+  if (!value) return undefined;
+  const wait = /^\s*\d+\s*$/u.test(value) ? Number(value) * 1000 : Date.parse(value) - now;
+  return Number.isFinite(wait) && wait > 0 ? wait : undefined;
+}
 /**
  * The long-standing API version. Requests use no field that differs in later versions (no sampling parameters,
  * documents only in user turns), and Anthropic-compatible relays recognise this value.
@@ -232,7 +241,20 @@ export class NodeAiHttpsTransport implements AiModelsTransport, AiProbeTransport
             : status === 404 || status === 405 ? operation ? "provider_response_invalid" : "discovery_unavailable"
             : status === 429 ? "provider_rate_limited"
             : status >= 500 && status <= 599 ? "provider_unavailable" : status !== 200 ? "provider_response_invalid" : null;
-          if (code) { finish(new AiConnectionError(code, operation ? status : undefined)); return; }
+          if (code) {
+            const refused = new AiConnectionError(code, operation ? status : undefined);
+            const wait = retryAfter(response.headers["retry-after"], this.now());
+            if (operation && wait !== undefined) refused.retryAfterMs = wait;
+            if (!operation || (status !== 400 && status !== 403 && status !== 429)) { finish(refused); return; }
+            // Only the words tell an empty account from a request that came too fast. They are matched here and never kept.
+            let words = "";
+            const decide = () => { clearTimeout(limit); finish(UNPAID.test(words) ? new AiConnectionError("provider_auth_failed", 402) : refused); };
+            const limit = setTimeout(decide, REFUSAL_MS);
+            response.setEncoding("utf8");
+            response.on("data", (chunk: string) => { words += chunk; if (words.length >= REFUSAL_BYTES) decide(); });
+            for (const event of ["end", "aborted", "error"]) response.on(event, decide);
+            return;
+          }
           const encoding = response.headers["content-encoding"];
           const length = response.headers["content-length"];
           if (!(sink ? /^text\/event-stream(?:\s*;|$)/iu : /^application\/json(?:\s*;|$)/iu).test(response.headers["content-type"] ?? "")

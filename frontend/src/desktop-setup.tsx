@@ -24,7 +24,7 @@ export function DesktopSetup(props: SetupProps) {
   const open = useDesktopPreference("show-setup", "yes") === "yes";
   return <section className="desktop-pref-card">
     <div className="desktop-pref-row">
-      <strong>{zh ? "可选组件与使用引导" : "Optional components and setup"}</strong>
+      <strong>{zh ? "这台电脑" : "Optional components and setup"}</strong>
       <button type="button" className="button button--quiet" aria-expanded={open}
         onClick={() => writeDesktopPreference("show-setup", open ? "no" : "yes")}>
         {open ? (zh ? "收起" : "Collapse") : (zh ? "检查环境" : "Check setup")}
@@ -98,8 +98,8 @@ function SetupInventory({ host, api, select }: SetupProps) {
         : tr(`已配对 ${devices.paired} · 在线 ${devices.online}`, `Paired ${devices.paired} · Online ${devices.online}`)}</dd>
     </dl>
     <div className="desktop-pref-actions">
-      {api.aiGateway && <button type="button" className="button" onClick={() => select("ai")}>{tr("配置与测试 AI", "Set up and test AI")}</button>}
-      <button type="button" className="button" onClick={() => select("ocr")}>{tr("配置高精度 OCR", "Set up advanced OCR")}</button>
+      {api.aiGateway && <button type="button" className="button" onClick={() => select("ai")}>{tr("AI 与模型", "Set up and test AI")}</button>}
+      <button type="button" className="button" onClick={() => select("ocr")}>{tr("文字识别", "Set up advanced OCR")}</button>
       <button type="button" className="button button--quiet" disabled={pending} onClick={() => { setStatus({}); setAttempt(value => value + 1); }}>
         {tr("重新检测", "Check again")}
       </button>

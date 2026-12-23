@@ -1,6 +1,6 @@
 import type { DirectoryProvider } from "../directory/directory-provider.js";
 import { handbookSearchInput, handbookSearchTarget } from "../directory/handbook-search-targets.js";
-import { listGlobalAcademicDatabaseCatalog, type DatabaseRegion } from "../research-sources/global-catalog.js";
+import { listGlobalAcademicDatabaseCatalog, matchingWords, type DatabaseRegion, type GlobalDatabaseCatalogEntry } from "../research-sources/global-catalog.js";
 import { ResearchSourceError } from "../research-sources/model.js";
 import type { ResearchSourcesService } from "../research-sources/service.js";
 import { PUBLIC_WEBPAGE_TOTAL_MS } from "../research-sources/ports.js";
@@ -47,6 +47,13 @@ function mapErr(error: unknown): never {
   throw error;
 }
 
+/** One line per database, so the whole catalogue fits one or two calls. */
+const briefDatabase = ({ key, name, nativeName, region, domain, provenanceTier, authModel, defaultFederated, capabilities }: GlobalDatabaseCatalogEntry) => ({
+  key, name, ...(nativeName !== name && { nativeName }), region, domain: domain.length > 90 ? domain.slice(0, 89) + "…" : domain,
+  ...(provenanceTier === "public_web" && { provenanceTier }), authModel, ...(defaultFederated && { defaultFederated }),
+  supports: Object.entries(capabilities).flatMap(([capability, level]) => level === "supported" ? [capability] : []),
+});
+
 export function createGlobalCatalogListTool(
   paged: boolean,
   now: () => Date = () => new Date(),
@@ -56,14 +63,15 @@ export function createGlobalCatalogListTool(
     definition: {
       name: LIST_GLOBAL_ACADEMIC_DATABASES_TOOL,
       version: paged ? "global_academic_catalog_v2" : "global_academic_catalog_v1",
-      description: "Find available academic databases by region, name or subject and inspect their database keys, access requirements, bibliographic search, abstract, fulltext, page locator and citation verification capabilities." + (paged ? " Follow nextAfterKey with the same filters to see more databases." : ""),
+      description: paged ? "List the academic databases AcademicCloud knows, with their database keys, access requirements and capabilities. Without query every database is listed briefly. With query (a key, name or subject words) the best matches come first with full details. Follow nextAfterKey with the same filters to see more. The list works offline and queries no database."
+        : "Find available academic databases by region, name or subject and inspect their database keys, access requirements, bibliographic search, abstract, fulltext, page locator and citation verification capabilities.",
       inputSchema: {
         type: "object",
         additionalProperties: false,
         properties: {
           region: { enum: ["global", "chinese", "classical_chinese", "public_web"] },
           authModel: { enum: ["free", "optional_key", "institutional_or_key"] },
-          ...(paged ? { afterKey: idSchema, limit: { type: "integer", minimum: 1, maximum: 24 } } : {}),
+          ...(paged ? { afterKey: idSchema, limit: { type: "integer", minimum: 1, maximum: 200 } } : {}),
           query: { type: "string", minLength: 1, maxLength: 120 },
         },
       },
@@ -95,15 +103,17 @@ export function createGlobalCatalogListTool(
         ...(obj.authModel ? { authModel: obj.authModel } : {}),
         ...(obj.query ? { query: obj.query } : {}),
       });
-      const candidates = paged
-        ? entries.filter(e => !obj.afterKey || e.key > obj.afterKey).sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0)
-        : entries;
+      // Search results keep their order: the cursor names the last database shown, wherever it stands.
+      const ordered = paged && !obj.query ? [...entries].sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0) : entries;
+      const shown = paged && obj.afterKey ? ordered.findIndex(entry => entry.key === obj.afterKey) : -1;
+      if (paged && obj.afterKey && shown < 0) throw new ResearchToolError("source_changed");
+      const candidates = ordered.slice(shown + 1);
       const databases = [];
       let pageBytes = 0;
-      for (const entry of candidates.slice(0, paged ? obj.limit ?? 24 : candidates.length)) {
+      for (const entry of candidates.slice(0, paged ? obj.limit ?? (obj.query ? 24 : 200) : candidates.length)) {
         const { key, name, nativeName, region, domain, provenanceTier, authModel, authGuidance,
           defaultFederated, officialPortalUrl, capabilities } = entry;
-        const row = { key, name, nativeName, region, domain, provenanceTier, authModel, authGuidance,
+        const row = paged && !obj.query ? briefDatabase(entry) : { key, name, nativeName, region, domain, provenanceTier, authModel, authGuidance,
           defaultFederated, officialPortalUrl, capabilities };
         const bytes = Buffer.byteLength(JSON.stringify(row)) + 1;
         // Reserve room for the wrapper and cursor. An oversized entry must still be discoverable.
@@ -179,15 +189,10 @@ export function createGlobalResearchTools(
       const obj = raw as { query?: string; chapter?: string; limit?: number };
       const handbook = await directory(context.authenticatedAccountId);
       if (!handbook) throw new ResearchToolError("capability_unavailable");
-      const q = obj.query?.trim().toLowerCase() ?? "";
       const chapter = obj.chapter?.trim().toLowerCase() ?? "";
       const limit = Math.max(1, Math.min(30, obj.limit ?? 15));
-      const matched = handbook.entries.filter((entry) => {
-        if (chapter && !entry.places.some((p) => p.chapter.toLowerCase().includes(chapter))) return false;
-        if (!q) return true;
-        const hay = `${entry.name} ${entry.urls.join(" ")} ${entry.places.map((p) => `${p.chapter} ${p.section}`).join(" ")}`.toLowerCase();
-        return q.split(/\s+/u).filter(Boolean).every((t) => hay.includes(t));
-      });
+      const matched = matchingWords(handbook.entries.filter(entry => !chapter || entry.places.some(place => place.chapter.toLowerCase().includes(chapter))),
+        obj.query, entry => `${entry.name} ${entry.urls.join(" ")} ${entry.places.map(place => `${place.chapter} ${place.section}`).join(" ")}`);
       return {
         ok: true,
         value: json({

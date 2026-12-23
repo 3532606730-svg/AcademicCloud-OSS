@@ -27,8 +27,8 @@ export function AgentSearchSources({ runId, load }: { runId:string; load:NonNull
   const batch = current?.value;
   const search = batch?.search;
   return <div className="agent-search-sources">
-    <button type="button" className="ga-cite" aria-expanded={offset !== null} onClick={() => select(offset === null ? 0 : null)}>
-      {text("本轮检索来源","Sources from this search")}
+    <button type="button" className="agent-source-toggle" aria-expanded={offset !== null} onClick={() => select(offset === null ? 0 : null)}>
+      {text("检索过的来源","Sources from this search")}
     </button>
     {offset !== null && <div>
       {!current && <p role="status">{text("正在核对来源…","Checking sources…")}</p>}

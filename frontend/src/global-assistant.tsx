@@ -46,6 +46,7 @@ const UNAVAILABLE: Record<string, [string, string]> = {
   temporary_failure: ["上次测试没有成功，请稍后在模型设置里重新测试。", "The last test didn't succeed. Test again later in model settings."],
   daily_limit: ["今天的次数已用完，可以在模型设置里调整上限。", "Today's runs are used up. You can raise the limit in model settings."],
 };
+import { setDirectWriting, useDirectWriting } from "./direct-writing.ts";
 import { SelectionActions } from "./selection-actions.tsx";
 import { SelectedTaskStatus } from "./shared-project-tasks.tsx";
 import { DiscussionLocator } from "./agent-discussion-locator.tsx";
@@ -87,7 +88,7 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
   const broker = useAssistantBroker()!, { language } = useLanguage();
   const zh = language === "zh-CN", t = (cn: string, en: string) => zh ? cn : en;
   const { context, presentation, setPresentation } = broker, ai = api.aiGateway!;
-  const key = assistantSessionKey(accountId);
+  const key = assistantSessionKey(accountId), directWriting = useDirectWriting(accountId);
   const [savedDraft, setDraft] = useState(() => restoreAssistantDraft(browserSessionStorage(), key));
   const [review,setReview]=useState<{message:string; grant:NonNullable<import("./assistant-context.tsx").AssistantRequest["reviewDraft"]>; consent?:string} | null>(null);
   const checkingReview=useRef(false);
@@ -828,7 +829,7 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
               : t("今天想研究什么？", "What would you like to explore?")}</h3>
             {activeMode === "deep" && <p>{t("说明研究问题和资料范围，便于核对原文、比较证据并整理报告。", "Describe your question and sources to guide verification, comparison and reporting.")}</p>}
           </div>}
-        <AgentConversation api={api} dock={agent} wordContext={context} visible={dockOpen} separateTaskDetails={!!task} {...(!stopInComposer && { onCancel: agent.cancel })} onResume={agent.resume} onDecide={agent.decide}
+        <AgentConversation api={api} dock={agent} wordContext={context} visible={dockOpen} separateTaskDetails={!!task} {...(!stopInComposer && { onCancel: agent.cancel })} onResume={agent.resume} onDecide={agent.decide} directWriting={directWriting} onOpenHistory={context.openChangeHistory}
           onOpenVerifiedPage={openVerifiedPage} {...(context.reviewDeviceText && { onReviewDeviceText: (id: string) => void openVerifiedPage(id, true) })} onOpenDiscussionPage={openDiscussionPage} onOpenSource={openCitedPage}
           onOpenSettings={context.openSettings}
           {...(api.agentOperations && api.localOcr ? { onPageRetry: showPageRetries } : {})} /><div ref={end} /></div>}
@@ -838,6 +839,7 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
       {scope==="task" && !scopeChanged && namedTask && api.manuscripts?.shared && <SelectedTaskStatus key={JSON.stringify([accountId,namedTask])} api={api.manuscripts.shared} selection={namedTask} account={accountId} zh={zh}/>}
       {scope==="discussion" && !scopeChanged && discussion && <DiscussionLocator account={accountId} selection={discussion.selection} api={api} zh={zh} openSource={navigateCitedPage} navigationKey={contextKey}
         {...(context.module==="reader" && context.resourceId===discussion.resourceId && context.sourceId===discussion.selection.sourceId && context.page && {readingPage:context.page})}/>}
+      <div className="ga-attached">
       {context.title && !scopeChanged && (scope === "auto" || scope === "selection" || scope === "page") && <div className="ga-context"><span><ResearchTitle value={context.title} workbench />{context.page ? ` · p.${context.page}` : ""}</span><button type="button" disabled={composerLocked} aria-label={t("移除上下文范围", "Remove context scope")} onClick={() => selectScope("general")}>×</button></div>}
       {(word || context.wordPending) && (!writingScope || scopeChanged) && !savedSearch && <div className="ga-disclosure">
         <span>{t("当前范围未包含文稿","Manuscript outside the current scope")}</span>
@@ -858,14 +860,16 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
             word.anchor ? word.anchor.endBlockId || word.anchor.start!==word.anchor.end ? t(" · 正文选区"," · Selected passage") :
               t(" · 光标位置"," · Cursor position") : word.blockId ? t(" · 当前内容"," · Current block") : "")}</span>
         {(word.blockId || word.reviewId || context.wordSelectionUnavailable) &&
-          <button type="button" className="button button--quiet" disabled={composerLocked} onClick={()=>setExcludedPosition(usingPosition ? wordKey : undefined)}>
-            {usingPosition ? t("移除定位","Remove position") : t("恢复定位","Include position")}
+          <button type="button" disabled={composerLocked} onClick={()=>setExcludedPosition(usingPosition ? wordKey : undefined)}
+            {...(usingPosition && { title: t("移除定位","Remove position"), "aria-label": t("移除定位","Remove position") })}>
+            {usingPosition ? "×" : t("恢复定位","Include position")}
           </button>}
       </div>}
       {!scopeChanged && writingScope && (context.projectId || (word?.sharedId && context.projectTitle)) &&
         <p className="ga-context"><span title={context.projectTitle}>{word?.sharedId && t("共享课题 · ","Shared project · ")}{context.projectTitle ?? t("当前写作项目", "Current writing project")}</span></p>}
       {context.collectionId && (scope === "auto" || scope === "project") && <p className="ga-context">{context.collectionName ?? t("当前收藏集", "Current collection")}</p>}
       {(scope === "library" || (scope === "auto" && context.module === "library" && context.libraryId && (!!context.selectedHoldings?.length || context.search?.query))) && <p className="ga-context">{scope==="auto" ? t("自动范围 · 当前馆藏", "Automatic scope · Current Library") : t("仅当前馆藏", "Current Library only")}{scope === "auto" && !!context.selectedHoldings?.length && t(` · 已选 ${context.selectedHoldings.length} 份`, ` · ${context.selectedHoldings.length} selected`)}{scope === "auto" && context.search?.query && ` · ${context.search.query}`}</p>}
+      </div>
       {api.agentOperations && api.localOcr && <AgentOperations operations={api.agentOperations} ocr={api.localOcr} accountId={accountId}
         context={noDocument || savedSearch ? { module: "none" } : context} visible={presentation !== "closed"} zh={zh} detailsRef={pageRetries} approvalVersion={approvalVersion} />}
       {!savedSearch && !noDocument && hasCatalogueStatus && <details className="ga-tools"><summary>{t("编目状态", "Cataloguing status")}</summary>
@@ -887,8 +891,8 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
       {retainedForTurn && <div className="ga-context ga-context--disclosure">
         <span>{activeProfile
           ? t(`发送问题时，将把本页私有 OCR 文字发给 ${new URL(activeProfile.baseUrl).origin}。`, `Sending this question shares this page's private OCR text with ${new URL(activeProfile.baseUrl).origin}.`)
-          : nativeMenu ? t("已选本页私有 OCR。请先在「AcademicCloud → 偏好设置 → AI 与模型」中选择研究模型。",
-            "Private OCR selected. Choose a research model under AcademicCloud → Preferences → AI & Models.")
+          : nativeMenu ? t("已选本页的识别文字。请先连接一个 AI。",
+            "This page's recognised text is selected. Connect an AI first.")
           : t("已选本页私有 OCR。请先选择模型。", "Private OCR selected. Choose a model first.")}</span>
         <button type="button" disabled={composerLocked} aria-label={t("移除私有 OCR", "Remove private OCR")}
           onClick={() => { contextGeneration.current++; clearPageOcr(); }}>×</button>
@@ -899,8 +903,8 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
             `Sending lets ${new URL(activeProfile.baseUrl).origin} read your correction (revision ${deviceForTurn.page.correctionRevision}) for this turn.`) :
             t(`发送后，${new URL(activeProfile.baseUrl).origin} 可读取本页识别文字。问题和回答不会进入 AcademicCloud 历史。`,
             `Sending allows ${new URL(activeProfile.baseUrl).origin} to read this page's OCR. AcademicCloud does not save this question or answer in history.`)
-          : nativeMenu ? t("使用本机 OCR 提问，请在「AcademicCloud → 偏好设置 → AI 与模型」中选择兼容的研究模型。",
-            "For on-device OCR, choose a compatible research model under AcademicCloud → Preferences → AI & Models.")
+          : nativeMenu ? t("要用本机识别的文字提问，请先连接一个 AI。",
+            "To ask about text recognised on this computer, connect an AI first.")
           : desktopHost()?.localCore ? t("使用本机 OCR 提问需要兼容的模型，请在「范围与模型」中选择。", "Choose a compatible model under Scope & model to ask with on-device OCR.")
           : t("使用本机 OCR 提问需要兼容的在线模型，请在「范围与模型」中选择。", "Choose a compatible online model under Scope & model to ask with on-device OCR.")}</span>
         <button type="button" disabled={composerLocked} aria-label={t("移除本机 OCR", "Remove on-device OCR")}
@@ -913,7 +917,8 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
         <button type="button" onClick={broker.settingsChanged}>{t("重新读取", "Retry loading settings")}</button>
       </p>}
       {unavailable && <p className="ga-notice" data-setup={needsModel && !!context.openSettings || undefined}>{needsModel
-        ? t("请在「AcademicCloud → 偏好设置 → AI 与模型」中添加模型。", "Add a model under AcademicCloud → Preferences → AI & Models.") : t(...unavailable)}</p>}
+        ? t("还没有连接 AI。选一个服务、贴上密钥就能提问。", "No AI connected yet. Choose a service and paste its key to start asking.") : t(...unavailable)}
+        {needsModel && context.openSettings && <>{" "}<button type="button" className="button button--small" onClick={() => context.openSettings?.()}>{t("连接 AI", "Connect an AI")}</button></>}</p>}
       {scope === "auto" && hasReaderPage && context.selection?.trim() && <div className="ga-disclosure">
         <span>{excludeSelection ? t("本页选区已移除", "Page selection excluded")
           : context.libraryId === null ? t("此原件无法核验选区。可移除选区后继续提问。", "This original cannot verify a selection. Exclude it to continue.")
@@ -952,8 +957,8 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
               <span>{t("范围与模型", "Scope & model")}</span>
               {scope !== "auto" && <span className="ga-scope-dot" aria-hidden="true" />}
               {current?.profile && <bdi className="ga-composer-model" title={nativeMenu && profiles.length > 1
-                ? t(`${current.profile.label} · 在「AcademicCloud → 偏好设置 → AI 与模型」切换`,
-                  `${current.profile.label} · Switch under AcademicCloud → Preferences → AI & Models`)
+                ? t(`${current.profile.label} · 在「设置 › AI 与模型」里切换`,
+                  `${current.profile.label} · Switch under Settings › AI & Models`)
                 : current.profile.label}>{current.profile.label}</bdi>}
             </summary>
             <div className="ga-composer-options-panel">
@@ -979,7 +984,9 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
               {context.collectionId && <option value="project">{t("仅当前收藏集", "Only the current collection")}</option>}
             </select>
           </label>
-          {(scope === "library" || scope === "auto") && <small className="ga-disclosure">{t("所选模型可按问题读取你有权访问的资料。盘点未编目馆藏时，可读取最多 500 项题名、来源和识别状态。", "The model can read materials you have access to as needed for your question. An inventory can include up to 500 uncatalogued titles, source references and processing states.")}</small>}
+          {(scope === "library" || scope === "auto") && <small className="ga-disclosure">{desktopHost()?.localCore
+            ? t("所选模型可按问题读取你有权访问的资料，包括你在这台电脑上识别或校订过的页面。", "The model can read materials you have access to as needed for your question, including pages you recognised or corrected on this computer.")
+            : t("所选模型可按问题读取你有权访问的资料。", "The model can read materials you have access to as needed for your question.")} {t("盘点未编目馆藏时，可读取最多 500 项题名、来源和识别状态。", "An inventory can include up to 500 uncatalogued titles, source references and processing states.")}</small>}
           {scope === "auto" && context.projectId && <small className="ga-disclosure">{t("自动范围会向所选模型提供当前写作项目的记忆摘要。", "Automatic scope shares a memory summary of the current writing project with the selected model.")}</small>}
         {agentProfileId && (availability?.modes ? <ThinkingModeControl options={availability.modes} value={thinkingMode} disabled={composerLocked || modelBusy}
           onChange={mode => setAgentThinking({ profileId: agentProfileId, mode })} {...(context.openSettings ? { onSettings: context.openSettings } : {})}
@@ -1000,6 +1007,9 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
               : t("外部学术来源 · 未启用", "External sources · none ready")}</span>
             {!nativeMenu && context.openResearchSources && <button type="button" onClick={() => context.openResearchSources?.()}>{t("学术来源", "Research sources")}</button>}
           </div>}
+          {api.agentSession && <div className="ga-model-row"><label className="ga-direct-writing"><input type="checkbox" checked={directWriting} onChange={event => setDirectWriting(accountId, event.target.checked)}/>
+            <span>{t("直接写入我的文稿和笔记", "Write into my drafts and notes directly")}<small>{t("打开后不再逐条询问，写完可以撤销。协作稿、资料库书目、外发和付费操作仍会先问你。",
+              "No question for each change, and every change can be undone. Shared drafts, Library records, sending and paid work still ask first.")}</small></span></label></div>}
           {current?.profile && <small className="ga-disclosure">{t(`发送到 ${current.profile.origin}`, `Sent to ${current.profile.origin}`)}</small>}
             </div>
           </details>

@@ -109,10 +109,10 @@ export function ResearchInboxDialog({ api, manuscripts, language, returnFocus, o
   return <dialog ref={dialog} className="library-search-filter-dialog" aria-labelledby={titleId} aria-modal="true">
     <form onSubmit={event => event.preventDefault()}>
       <header className="library-search-filter-header">
-        <h2 id={titleId}>{zh ? "研究收件箱" : "Research inbox"}</h2>
+        <h2 id={titleId}>{zh ? "待整理" : "Research inbox"}</h2>
         <button className="library-search-filter-close" type="button" disabled={busy} aria-label={zh ? "关闭" : "Close"} onClick={onClose}><CloseIcon size={18} /></button>
       </header>
-      {!online ? <p role="status">{zh ? "研究收件箱保存在云端，不同步到本机。请联网后查看或上传 PDF。" : "Inbox records are stored in the cloud only. Reconnect to view the research inbox and upload PDFs."}</p> :
+      {!online ? <p role="status">{zh ? "待整理的资料保存在云端，不同步到本机。请联网后查看或上传 PDF。" : "Inbox records are stored in the cloud only. Reconnect to view the research inbox and upload PDFs."}</p> :
       <div className="library-saved-views" aria-busy={busy}>
         <div className="research-inbox-drop" onDragOver={event => {
           if (event.dataTransfer.types.includes("Files")) { event.preventDefault(); event.dataTransfer.dropEffect = "copy"; }
@@ -122,8 +122,9 @@ export function ResearchInboxDialog({ api, manuscripts, language, returnFocus, o
           event.stopPropagation();
           acceptFiles(Array.from(event.dataTransfer.files));
         }}>
-          <p className="muted">{zh ? "上传至个人云端。点击题名可阅读，加入共享馆藏需另行提交。" : "Uploads go to your personal cloud. Open a title to read it. Sharing with the Library is a separate action."}</p>
-          <label>{zh ? "选择或拖入 PDF" : "Choose or drop PDFs"} <input type="file" accept=".pdf,application/pdf" multiple onChange={event => {
+          <label><strong>{zh ? "选择或拖入 PDF" : "Choose or drop PDFs"}</strong>
+            <small>{zh ? "先存入你的个人云端，点击题名就能阅读。加入共享馆藏需另行提交。" : "Uploads go to your personal cloud. Open a title to read it. Sharing with the Library is a separate action."}</small>
+            <input type="file" accept=".pdf,application/pdf" multiple onChange={event => {
             acceptFiles(Array.from(event.target.files ?? []));
             event.target.value = "";
           }} /></label>
@@ -170,7 +171,7 @@ export function ResearchInboxDialog({ api, manuscripts, language, returnFocus, o
             </>}
             {item.state === "pending" && <button className="button button--quiet" type="button" disabled={busy} onClick={() => update(item, "archived")}>{zh ? "归档" : "Archive"}</button>}
             {!item.upload?.resolution && (item.state === "pending" || item.state === "archived") && <button className="button button--quiet" type="button" disabled={busy}
-              onClick={() => update(item, "discarded")}>{zh ? "从收件箱移除" : "Remove from inbox"}</button>}
+              onClick={() => update(item, "discarded")}>{zh ? "从待整理移除" : "Remove from this list"}</button>}
             {!item.upload?.resolution && (item.state === "discarded" || item.state === "archived") && <button className="button button--quiet" type="button" disabled={busy}
               onClick={() => update(item, "pending")}>{zh ? "恢复待处理" : "Restore to review"}</button>}
           </div>

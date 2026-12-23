@@ -75,7 +75,7 @@ function scopedInput(run: AgentRunState, name: string, raw: Json): Json {
   if (word?.editionId && word.editionId===input.editionId && SHARED_REVIEW_WRITES.has(name) &&
       input.sharedId!==word.sharedId) throw new ResearchToolError("source_changed");
   if (name === "start_deep_research" && input.useExternalDatabases && !run.envelope.webEnabled) {
-    throw new ResearchToolError("tool_not_allowed");
+    throw new ResearchToolError("tool_not_allowed", "external_sources_off");
   }
   if (scope.kind !== "project") return raw;
   if (input.projectId !== undefined && input.projectId !== scope.projectId) throw new ResearchToolError("tool_not_allowed");
@@ -522,7 +522,8 @@ function graphBeforeAdditions(operations:ResearchAgentOperations,ctx:CoreExecuti
 
 export function createScholarlyV2Tools(
   deps: ScholarlyV2AgentDeps,
-  options: SearchReadOptions & { store: ResearchAgentStore; operations: ResearchAgentOperations; historicalV29?: boolean; historicalV37?: boolean },
+  options: SearchReadOptions & { store: ResearchAgentStore; operations: ResearchAgentOperations; historicalV29?: boolean; historicalV37?: boolean;
+    readCitations?: import("./manuscript-tools.js").DeviceProjectRead },
 ): RegisteredResearchTool[] {
   return buildRawTools(deps, options.historicalV29, options.historicalV37, options).map((tool) => {
     if (tool.definition.effect === "read") {
@@ -546,6 +547,10 @@ export function createScholarlyV2Tools(
               return recordsOnly && result.ok ? {...result,value:{...result.value as Record<string,Json>,
                 coverage:"Workspace records only. No document, page note, evidence card or transcription links were checked. Do not infer their absence."}} : result;
             });
+        }
+        if (name === "run_academic_integrity_check" && options.readCitations) {
+          const fields = input(run,raw) as Record<string,Json>;
+          return options.readCitations(ctx.authenticatedAccountId,String(fields.projectId),typeof fields.manuscriptId === "string" ? fields.manuscriptId : null,()=>tool.execute(ctx,fields));
         }
         if (scope.kind!=="objects" || name!=="read_classical_transcriptions") return tool.execute(ctx,input(run,raw));
         const fields=scopedInput(run,name,raw) as Record<string,Json>;

@@ -123,7 +123,7 @@ export function createScholarlyV2Api(request: ApiRequest) {
     },
     getDeepResearch: (id: string, signal: AbortSignal) => request<{ run: DeepResearchRunRecord }>(
       `/api/research-agent/deep-research/${encodeURIComponent(id)}`, { signal, cache: "no-store" }).then(result => result.run),
-    startDeepResearch: (input: { projectId?: string | null; topic: string; researchQuestion: string; useExternalDatabases?: boolean; sourceKeys?: string[]; background?: boolean }) =>
+    startDeepResearch: (input: { projectId?: string | null; topic: string; researchQuestion: string; localQueries?: string[]; useExternalDatabases?: boolean; sourceKeys?: string[]; background?: boolean }) =>
       request<{ run: DeepResearchRunRecord }>("/api/research-agent/deep-research", jsonRequest("POST", input)).then((r) => r.run),
     controlDeepResearch: (id: string, action: "pause" | "resume" | "cancel") =>
       request<{ run: DeepResearchRunRecord }>(`/api/research-agent/deep-research/${encodeURIComponent(id)}/control`, jsonRequest("POST", { action })).then((r) => r.run),

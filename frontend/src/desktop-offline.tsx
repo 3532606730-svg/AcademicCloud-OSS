@@ -1,10 +1,11 @@
+import "./window-frame.ts";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { desktopHost, desktopLocalPdf, type DesktopHighlightSync, type DesktopNoteSync, type DesktopOfflineList, type DesktopOriginal, type OfflineOriginal } from "./desktop-host.ts";
 import { OfflineNoteSync, OfflinePageNotes } from "./desktop-offline-notes.tsx";
 import { OfflineEvidence, OfflineEvidenceSync, type EvidenceSelection } from "./desktop-offline-evidence.tsx";
 import { DesktopOfflineManuscripts } from "./desktop-offline-manuscripts.tsx";
-import { DesktopWorkstationControl, DesktopWorkstationDialog } from "./desktop-workstation-panel.tsx";
+import { DesktopWorkstationControl } from "./desktop-workstation-panel.tsx";
 import { DesktopLocalResearchControl } from "./desktop-local-research.tsx";
 import { CitationFormDialog } from "./citation.tsx";
 import { LanguageProvider, useLanguage } from "./i18n-react.tsx";
@@ -81,8 +82,8 @@ export function OfflineLibrary() {
   const [highlightSync, setHighlightSync] = useState<DesktopHighlightSync | null>(null);
   const [syncingHighlights, setSyncingHighlights] = useState(false);
   const [showManuscripts, setShowManuscripts] = useState(false);
-  const [showCache, setShowCache] = useState(false);
   const wasOffline = useRef(false);
+  const lastRead = useRef<{ key: string; page: number } | undefined>(undefined);
   const [writing, setWriting] = useState(false);
   const mounted = useRef(true);
   const openingNow = useRef(false);
@@ -139,16 +140,13 @@ export function OfflineLibrary() {
       const next = await offline.list();
       if (mounted.current && !editingNow.current && !writingNow.current) {
         setList(next);
-        if (next.state !== "online") {
-          wasOffline.current = next.state === "offline";
-          setShowCache(false);
-        }
+        if (next.state !== "online") wasOffline.current = next.state === "offline";
         if (next.state !== "online" && next.state !== "offline") setHighlightSync(null);
         if (next.state !== "online" && next.state !== "offline") setSyncResult(null);
       }
     } catch {
       if (mounted.current && !editingNow.current && !writingNow.current) {
-        setList({ state: "unavailable", entries: [] }); setSyncResult(null); setHighlightSync(null); setShowCache(false);
+        setList({ state: "unavailable", entries: [] }); setSyncResult(null); setHighlightSync(null);
       }
     } finally { checking.current = false; }
   }, []);
@@ -208,7 +206,7 @@ export function OfflineLibrary() {
 
   const online = list?.state === "online";
   const status = list === null ? (zh ? "正在检查连接…" : "Checking connection…")
-    : online ? (wasOffline.current ? (zh ? "连接已恢复。" : "Connection restored.") : (zh ? "已联网。" : "Connected."))
+    : online ? (wasOffline.current ? (zh ? "连接已恢复" : "Connection restored") : (zh ? "已经联网" : "Connected"))
       : list.state === "signed_out" ? (zh ? "需要先联网登录并保存原件。" : "Sign in online and cache an original first.")
         : list.state === "unavailable" ? (zh ? "暂时无法确认读取权限。" : "Unable to verify access right now.")
           : (zh ? "离线阅读" : "Offline reading");
@@ -243,8 +241,8 @@ export function OfflineLibrary() {
             const entry = list.entries.find(item => item.key === key);
             if (entry) void read(entry, targetPage);
           }} />}
-        <button className="button" type="button" disabled={editing || writing} onClick={() => {
-          if (!editingNow.current && !writingNow.current) void offline?.retry();
+        <button className={online ? "button button--primary" : "button"} type="button" disabled={editing || writing} onClick={() => {
+          if (!editingNow.current && !writingNow.current) void offline?.retry(lastRead.current);
         }}>{online ? (zh ? "返回工作台" : "Return to workstation") : (zh ? "重试连接" : "Reconnect")}</button>
       </div>
     </header>
@@ -252,13 +250,10 @@ export function OfflineLibrary() {
       ? <DesktopOfflineManuscripts connected={list.state === "online"} onEditing={onWriting} />
       : <p className="offline-manuscripts-content" role="status">{status}</p>)
     : online ? <section className="desktop-offline-sync" aria-label={zh ? "离线标注同步" : "Offline annotation sync"}>
-      <p className="muted" role="status">{status}</p>
-      {host && cache?.summary && <>
-        <button className="button button--quiet" type="button" aria-expanded={showCache}
-          onClick={() => setShowCache(value => !value)}>{zh ? "本机缓存" : "Cached documents"}</button>
-        {showCache && <DesktopWorkstationDialog host={host} section="storage" onClose={() => setShowCache(false)}
-          onCacheChanged={() => void refresh()} />}
-      </>}
+      <h2 role="status">{status}</h2>
+      <p className="muted">{lastRead.current
+        ? (zh ? "点「返回工作台」会回到刚才读的那一页。离线时写下的页注、高亮和摘录会自动并入，需要你决定的会列在下面。" : "Return to the workstation to go on at the page you were reading. Notes, highlights and excerpts made offline are merged. Anything that needs your decision is listed below.")
+        : (zh ? "可以返回工作台了。离线时写下的页注、高亮和摘录会自动并入，需要你决定的会列在下面。" : "You can return to the workstation. Notes, highlights and excerpts made offline are merged. Anything that needs your decision is listed below.")}</p>
       <div className="desktop-offline-sync-columns">
         {syncResult && <OfflineNoteSync result={syncResult} busy={syncing} onSync={keepBothId => void syncNotes(keepBothId)} />}
         <OfflineEvidenceSync />
@@ -291,7 +286,7 @@ export function OfflineLibrary() {
         data-document-ready={paintedPage !== null}>
         {opened && source ? <OfflinePdfReader key={opened.original.handle} handle={opened.original.handle} url={opened.entry.key} title={opened.entry.title}
           localFile={source} deviceOcrHandle={opened.original.handle} page={page} onPageChange={setPage}
-          onPageRendered={number => setPainted({ handle: opened.original.handle, page: number })}
+          onPageRendered={number => { lastRead.current = { key: opened.entry.key, page: number }; setPainted({ handle: opened.original.handle, page: number }); }}
           {...(paintedPage === page && !editing ? { onNewNote: () => setDraftPage(page) } : {})}
           evidenceFromSelection onSaveEvidence={offline?.saveEvidence ? selection => {
             if (paintedPage !== selection.physicalPage || editingNow.current || !onEditing(true)) return;

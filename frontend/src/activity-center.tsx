@@ -1,4 +1,4 @@
-import { useState, type ReactNode, type Ref } from "react";
+import { useEffect, useRef, useState, type ReactNode, type Ref } from "react";
 
 import type { DerivedMetadataJob, LibraryHolding, LibrarySummary, MetadataCataloguingState } from "./api.ts";
 import { useLanguage } from "./i18n-react.tsx";
@@ -82,6 +82,18 @@ interface ActivityCenterProps {
 export function ActivityCenter({ inRail, activityRef, activityExpanded, onToggle, upload, metadataActivities, downloadActivities, catalogueStatus,
   reviewMetadata, retryMetadata, dismissMetadata, retryDownload, dismissDownload }: ActivityCenterProps) {
   const { t, language } = useLanguage();
+  // Above the sidebar the list floats over the page, so a click elsewhere puts it away like any other menu.
+  const toggle = useRef(onToggle);
+  useEffect(() => { toggle.current = onToggle; }, [onToggle]);
+  const floating = !!inRail && activityExpanded;
+  useEffect(() => {
+    if (!floating) return;
+    const outside = (event: PointerEvent) => {
+      if (event.target instanceof Element && !event.target.closest(".activity-center, dialog, [role=dialog]")) toggle.current();
+    };
+    document.addEventListener("pointerdown", outside);
+    return () => document.removeEventListener("pointerdown", outside);
+  }, [floating]);
   const activityJobs = upload.jobs.filter((job) => job.phase !== "abandoned");
   const activityCount = activityJobs.length + metadataActivities.length + downloadActivities.length;
   if (activityCount === 0) return null;

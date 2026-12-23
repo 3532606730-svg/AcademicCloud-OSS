@@ -82,6 +82,8 @@ export function withResearchWorkspace(step:ProviderStep, projectMemory?: unknown
       : envelope.scope.kind === "reader_selection" ? "The researcher asks about the text they selected on the open page. Read it with read_current_selection. "
       : legacy ? "Tools are optional. Consider the current user request before using any tool. "
       : reader ? "\"This page\", \"this book\" and similar words refer to the document open in the reader. " : "")
+    +(!legacy && !envelope.webEnabled && usesV40Tools(envelope.registryVersion) && ["auto", "library", "project", "objects"].includes(scope.kind)
+      ? "External databases and websites are switched off for this question. No tool, saved search or delegated assistant can query them now. If a part of the request needs them, do the other parts and say in one sentence that the researcher can turn on 外部来源 (External) below the message box and ask that part again. " : "")
     +(scope.kind==="auto" && isContextOnlyModule(navigation.module)
       ? "Only the name of the current view is attached. No message, notification, or file from this view is attached. If a library is listed, it is a default for authorized operations and does not identify an open document. " : "")
     +(scope.kind==="auto" && navigation.module==="search" && navigation.search.query
@@ -110,7 +112,7 @@ export function withResearchWorkspace(step:ProviderStep, projectMemory?: unknown
       (word.anchor && !word.reviewId && usesV52Tools(envelope.registryVersion) ?
         "For character formatting of the selection use just one op=format, target=selection, expectedText copied exactly from selectedText. Never substitute a block or the whole draft. If unavailable, stop and explain. " : "") +
       (usesV63Tools(envelope.registryVersion)
-        ? "For an explicitly requested plain footnote or endnote correction, propose note_text with noteId, exact full expectedText and new text in text. Skip linked citations, cross-references and rich notes. " : "") +
+        ? "For an explicitly requested correction of an existing footnote or endnote, propose note_text with noteId, exact full expectedText and the whole new note in text. A linked citation keeps its link to the source. Skip notes with textEditable=false. " : "") +
       (usesV61Tools(envelope.registryVersion)
         ? "For figure/table captions and dynamic cross-references, use " +
           (word.editionId ? "propose_shared_manuscript_patch" : "propose_manuscript_patch") +

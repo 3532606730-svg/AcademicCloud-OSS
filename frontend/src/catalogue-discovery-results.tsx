@@ -1,4 +1,4 @@
-import { isSelectedHoldings, type SelectedHolding } from "../../backend/src/drive/document-source.ts";
+import { isSelectedHoldings, MAX_SELECTED_HOLDINGS, type SelectedHolding } from "../../backend/src/drive/document-source.ts";
 import { useEffect, useState } from "react";
 import type { LibraryTextBatch } from "../../backend/src/retrieval/library-text-processing.ts";
 import type { AcademicCloudApi, CatalogueDiscoveryPage, CataloguingQueueResult } from "./api.ts";
@@ -166,31 +166,42 @@ export function LibraryBatchProgress({api, libraryId, batchId, initial, kind = "
   return <p role="status">{"counts" in batch ? describeOcr(batch, zh) : describeBatch(batch, zh)}</p>;
 }
 
+/** One request names at most this many editions. */
+function parts(editions: SelectedHolding[]): SelectedHolding[][] {
+  const result = [];
+  for (let at = 0; at < editions.length || at === 0; at += MAX_SELECTED_HOLDINGS) result.push(editions.slice(at, at + MAX_SELECTED_HOLDINGS));
+  return result;
+}
+
 export function SharedOcrSelection({api, libraryId, editions}: Props & { editions: SelectedHolding[] }) {
-  if (!api.requestLibraryTextProcessing || !isSelectedHoldings(editions)) return null;
+  if (!api.requestLibraryTextProcessing || !parts(editions).every(isSelectedHoldings)) return null;
   return <OcrSubmission key={JSON.stringify([libraryId, editions])} api={api} libraryId={libraryId} editions={editions} />;
 }
 
 function OcrSubmission({api, libraryId, editions}: Props & { editions: SelectedHolding[] }) {
   const zh = useLanguage().language === "zh-CN";
-  const [requestId] = useState(() => crypto.randomUUID());
-  const [batch, setBatch] = useState<LibraryTextBatch>();
+  const [requests] = useState(() => parts(editions).map(part => ({ id: crypto.randomUUID(), editions: part })));
+  const [batches, setBatches] = useState<LibraryTextBatch[]>([]);
   const [state, setState] = useState<"idle" | "pending" | "failed">("idle");
   async function submit() {
     if (state === "pending" || !api.requestLibraryTextProcessing) return;
     setState("pending");
     try {
-      const result = await api.requestLibraryTextProcessing(libraryId, requestId, editions);
-      if (result.libraryId !== libraryId || result.selectedCount !== editions.length) throw new Error("library_selection_changed");
-      setBatch(result);
+      const sent = [...batches];
+      for (const request of requests.slice(sent.length)) {
+        const result = await api.requestLibraryTextProcessing(libraryId, request.id, request.editions);
+        if (result.libraryId !== libraryId || result.selectedCount !== request.editions.length) throw new Error("library_selection_changed");
+        sent.push(result);
+        setBatches([...sent]);
+      }
     } catch { setState("failed"); }
   }
-  if (batch) return <LibraryBatchProgress api={api} kind="ocr" libraryId={libraryId} batchId={batch.batchId} initial={batch} />;
   return <>
-    <button type="button" className="button button--small" disabled={state === "pending"} onClick={() => void submit()}
+    {batches.map(batch => <LibraryBatchProgress key={batch.batchId} api={api} kind="ocr" libraryId={libraryId} batchId={batch.batchId} initial={batch} />)}
+    {batches.length < requests.length && <button type="button" className="button button--small" disabled={state === "pending"} onClick={() => void submit()}
       title={zh ? "复用已有公共识别结果，仅处理所选馆藏的缺失文字。" : "Reuse shared results and process missing text in the selected PDFs."}>
-      {state === "pending" ? (zh ? "正在提交…" : "Submitting…") : (zh ? "公共 OCR" : "Shared OCR")}
-    </button>
-    {state === "failed" && <span role="alert">{zh ? "无法确认公共 OCR 任务，请重试或刷新馆藏。" : "Could not verify shared OCR. Retry or refresh the library."}</span>}
+      {state === "pending" ? (zh ? "正在提交…" : "Submitting…") : (zh ? "识别文字" : "Shared OCR")}
+    </button>}
+    {state === "failed" && <span role="alert">{zh ? "无法确认识别任务，请重试或刷新馆藏。" : "Could not verify shared OCR. Retry or refresh the library."}</span>}
   </>;
 }

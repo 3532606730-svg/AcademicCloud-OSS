@@ -97,7 +97,7 @@ export function LibraryIntake({ api, initialSelection, onUpload, onPrivateUpload
     if (batch.some(item => !queued.current.has(item))) {
       setNotice(zh ? "有文件未加入队列，请检查文件是否为空。" : "Some files were not queued. Check for empty files.");
     } else if (uploadQueue) setNotice("");
-    else if (batch[0]?.kind === "private") setNotice(zh ? "已加入私人上传队列，完成后可从研究收件箱打开。" : "Queued for private upload. Reopen from the research inbox once uploaded.");
+    else if (batch[0]?.kind === "private") setNotice(zh ? "已加入私人上传队列，完成后可从「待整理」打开。" : "Queued for private upload. Reopen from the research inbox once uploaded.");
     else setNotice(requiresReview
       ? (zh ? `已将 ${batch.length} 份投稿加入上传队列。上传完成后可在「我的投稿」查看审核进度。` : `Queued ${batch.length} submissions. After upload, check My submissions for review status.`)
       : (zh ? `已将 ${batch.length} 份原件加入上传队列。` : `Queued ${batch.length} originals for upload.`));
@@ -228,7 +228,7 @@ export function LibraryIntake({ api, initialSelection, onUpload, onPrivateUpload
       <select aria-label={(zh ? "处理方式 " : "Use for ") + entry.path} value={entry.kind} disabled={busy || picking || !entry.file.size}
         onChange={e => { const kind = e.target.value as Kind; setEntries(list => list.map((item, index) => index === i ? { ...item, kind } : item)); }}>
         {localPdf(entry.file) && <option value="local">{zh ? "本机临时阅读" : "Read locally"}</option>}
-        {onPrivateUpload && localPdf(entry.file) && <option value="private">{zh ? "私人研究收件箱（云端）" : "Private research inbox (cloud)"}</option>}
+        {onPrivateUpload && localPdf(entry.file) && <option value="private">{zh ? "待整理（私人云端）" : "Private research inbox (cloud)"}</option>}
         <option value="original">{requiresReview ? (zh ? "投稿至共享馆藏" : "Submit to shared Library") : (zh ? "资料库原件" : "Library original")}</option>
         {references && <option value="reference">{zh ? "课题书目" : "Project references"}</option>}
         <option value="skip">{!entry.file.size ? (zh ? "空文件" : "Empty file") : (zh ? "跳过" : "Skip")}</option>
@@ -242,7 +242,7 @@ export function LibraryIntake({ api, initialSelection, onUpload, onPrivateUpload
       : `Local reading ${localCount} · Shared submissions ${originals.length} · Skipped ${skipped}`}
       {selectedReferences.length > 0 && (zh ? ` · 课题书目 ${selectedReferences.length} 份` : ` · Project references ${selectedReferences.length}`)}</p>}
     {onPrivateUpload && !!privatePdfs.length && <>
-      <p>{zh ? "保存到个人云端，可从「工具 → 研究收件箱」重新打开。不会自动加入共享馆藏。" : "Save to your personal cloud and reopen from Tools → Research inbox. Nothing is shared automatically."}</p>
+      <p>{zh ? "保存到个人云端，可从「待整理」重新打开。不会自动加入共享馆藏。" : "Save to your personal cloud and reopen from Tools → Research inbox. Nothing is shared automatically."}</p>
       <button type="button" className="button" disabled={picking || busy || offline || checking}
         onClick={() => enqueue(privatePdfs, onPrivateUpload)}>{zh ? `保存 ${privatePdfs.length} 份 PDF 至私人云端` : `Save ${privatePdfs.length} privately in the cloud`}</button>
     </>}
@@ -253,7 +253,7 @@ export function LibraryIntake({ api, initialSelection, onUpload, onPrivateUpload
     {!!pending.length && <p role="status">{zh ? `正在排队或上传 ${pending.length} 份文件，可在活动中心查看进度。` :
       `${pending.length} file(s) queued or uploading. Check the Activity Center for progress.`}</p>}
     {currentJobs.some(job => job.phase === "complete" && job.destination === "research_inbox") && <p role="status">{zh
-      ? "私人 PDF 已保存，可从研究收件箱打开。" : "Private PDFs saved. Open them from the research inbox."}</p>}
+      ? "私人 PDF 已保存，可从「待整理」打开。" : "Private PDFs saved. Open them from the research inbox."}</p>}
     {currentJobs.some(job => job.phase === "complete" && !job.destination) && <p role="status">{requiresReview
       ? (zh ? "已上传的投稿可在「我的投稿」查看审核进度。" : "Check My submissions for review status on uploaded files.")
       : (zh ? "上传成功的原件已加入资料库。" : "Successfully uploaded originals are now in the Library.")}</p>}

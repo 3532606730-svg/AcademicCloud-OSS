@@ -24,13 +24,14 @@ async function respond(reply: FastifyReply, work: () => unknown) {
   }
 }
 /** What the client needs to follow a run; the lease epoch and stored envelope stay in Core. */
-export function researchRunView(run: AgentRunState & { pauseRequested?: true; modelQueued?: true }) {
+export function researchRunView(run: AgentRunState & { pauseRequested?: true; modelQueued?: true; modelRetry?: "busy" | "unreachable" }) {
   return { runId: run.envelope.runId, turnId: run.envelope.turnId, conversationId: run.envelope.conversationId, status: run.status, revision: run.revision,
     lastEventSequence: run.lastEventSequence, pendingApprovalIds: run.pendingApprovalIds, completedOperationReceiptIds: run.completedOperationReceiptIds,
     deadline: run.envelope.budget.deadline,
     ...(run.envelope.workspace.assistantMode && { assistantMode: run.envelope.workspace.assistantMode }),
     ...(run.pauseRequested && { pauseRequested: true }),
     ...(run.modelQueued && { modelQueued: true }),
+    ...(run.modelRetry && { modelRetry: run.modelRetry }),
     ...(run.envelope.devicePageOcr ? { transient: true as const } : {}),
     ...((run.envelope.scope.kind === "reader_page" || run.envelope.scope.kind === "reader_selection") ? { readerPage: true as const } : {}),
     ...(run.envelope.registryVersion === CATALOGUE_DISCOVERY_REGISTRY && run.envelope.scope.kind === "library"

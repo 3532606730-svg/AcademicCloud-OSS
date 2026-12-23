@@ -1,4 +1,5 @@
 import { fontFace, isParagraphSpacing, isRunningContent, mergeRunningContent, standardParagraphSpacing, type ParagraphSpacing } from "./manuscript-page-layout.js";
+import { shortestEditScript } from "./edit-script.js";
 import { validNoteFormat } from "./manuscript-footnote-layout.js";
 import type { ManuscriptDocumentV1, ManuscriptBlockNode, ManuscriptFootnoteRun, ManuscriptInlineNode, ManuscriptPageSettings, ManuscriptTextRun } from "./manuscript-types.js";
 
@@ -353,36 +354,63 @@ function matchFont(script: Script, typography: ManuscriptTypography, rules: read
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
-/** Map a literal match back to its original formatting runs. Input spans
- * contain only the matched characters, never surrounding notes or fields.
- * Return undefined if assigning text to styles would require guessing. */
-export function manuscriptReplacement(spans:readonly {text:string;href?:string | undefined}[], replacement:string):string[] | undefined {
-  if (!spans.length || spans.some(s=>!s.text || s.href!==spans[0]!.href)) return;
-  if (spans.length===1) return [replacement];
-  if (!replacement) return spans.map(()=>"");
-  const before = spans.map(s=>s.text).join("");
-  const original = [...graphemes.segment(before)];
-  const revised = [...graphemes.segment(replacement)];
-  const edges = new Map(original.map(({index},i)=>[index,i]));
-  edges.set(before.length,original.length);
-  let start=0, end=original.length, nextEnd=revised.length;
-  while (start<end && start<nextEnd && original[start]!.segment===revised[start]!.segment) start++;
-  while (end>start && nextEnd>start && original[end-1]!.segment===revised[nextEnd-1]!.segment) { end--; nextEnd--; }
+const REPLACEMENT_EDITS = 2_000;
+/** Letters that share a font slot in Word. Digits are set in the Latin font unless a run holds nothing else. */
+function slotOf(text: string): string | undefined {
+  let digits = false;
+  for (const { segment } of graphemes.segment(text)) {
+    const script = scriptOf(segment);
+    if (script === "Digit") digits = true;
+    else if (script) return script === "Kana" ? "Han" : script;
+  }
+  return digits ? "Digit" : undefined;
+}
 
-  // Only a change inside one run can shift the following style boundaries.
-  // Equal-length replacements preserve each grapheme's style by position.
-  const output:string[]=[];
-  let offset=0, previous=0;
-  for (const span of spans) {
-    offset+=span.text.length;
-    const boundary=edges.get(offset);
-    if (boundary===undefined) return; // a formatting boundary bisects a grapheme
-    if (end!==nextEnd && offset<before.length &&
-        ((boundary>start && boundary<end) || (boundary===start && start===end))) return;
-    const mapped=boundary>=end ? boundary+nextEnd-end : boundary;
-    const position=revised[mapped]?.index ?? replacement.length;
-    output.push(replacement.slice(previous,position));
-    previous=position;
+/** Give a revised passage back to its original formatting runs, one text for each run and in their order. The runs contain only
+ * the quoted characters, never surrounding notes or fields. Kept characters keep their run. New text joins the run before it, or
+ * the next run that is set in its script. A link grows only by text written inside it. */
+export function manuscriptReplacement(spans:readonly {text:string;href?:string | undefined}[], replacement:string):string[] | undefined {
+  if (!spans.length || spans.some(s=>!s.text)) return;
+  if (spans.length===1) return [replacement];
+  const output = spans.map(()=>"");
+  if (!replacement) return output;
+  const owners: number[] = [];
+  const before = Array.from(graphemes.segment(spans.map(s=>s.text).join("")),({segment})=>segment);
+  const revised = Array.from(graphemes.segment(replacement),({segment})=>segment);
+  let end = 0, offset = 0, run = -1;
+  for (const segment of before) {
+    while (offset>=end) end+=spans[++run]!.text.length;
+    owners.push(run);
+    offset+=segment.length;
+  }
+  let head = 0, tail = 0;
+  while (head<before.length && head<revised.length && before[head]===revised[head]) head++;
+  while (tail<before.length-head && tail<revised.length-head && before[before.length-1-tail]===revised[revised.length-1-tail]) tail++;
+  const kept: (number|undefined)[] = revised.map((_,i)=>i<head ? i : i>=revised.length-tail ? before.length-revised.length+i : undefined);
+  for (const op of shortestEditScript(before.slice(head,before.length-tail),revised.slice(head,revised.length-tail),REPLACEMENT_EDITS) ?? [])
+    if (op.kind==="equal") kept[head+op.b]=head+op.a;
+
+  const slots = spans.map(s=>slotOf(s.text));
+  let current = 0;
+  for (let i=0; i<revised.length;) {
+    const original = kept[i];
+    if (original!==undefined) { current=owners[original]!; output[current]+=revised[i++]!; continue; }
+    let until = i;
+    while (until<revised.length && kept[until]===undefined) until++;
+    const last = until<revised.length ? owners[kept[until]!]! : spans.length-1;
+    // The first writable run from here to the run that follows the new text.
+    const inside = current===last;
+    const next = (from:number, fits:(slot:string|undefined)=>boolean) => {
+      for (let s=from; s<=last; s++) if ((inside || !spans[s]!.href) && fits(slots[s])) return s;
+      return undefined;
+    };
+    for (; i<until; i++) {
+      const slot = slotOf(revised[i]!);
+      const same = (other:string|undefined) => other===slot || (slot==="Digit" && other==="Latin") || (slot==="Latin" && other==="Digit");
+      const place = next(current,()=>true) ?? current;
+      current = slot && !same(slots[place]) ? next(place,same) ?? place : place;
+      output[current]+=revised[i]!;
+    }
   }
   return output;
 }

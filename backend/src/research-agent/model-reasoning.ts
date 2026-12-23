@@ -9,11 +9,11 @@ import { sameResearchSource } from "./project-scope.js";
 import { isLibraryListing } from "./v1-workstation-contract.js";
 
 const PAGE = 65_536;
-// Serial investigations share lane zero with the lead. Exclude their reserved
+// Readings one after another share lane zero with the lead. Exclude their reserved
 // step namespace before counting or paginating, retaining legacy foreground IDs.
 const foregroundRows = ` FROM research_agent_model_steps s JOIN research_agent_model_step_outputs o USING(account_id,run_id,step_id)
   WHERE s.account_id=? AND s.run_id=? AND s.state='completed'
-    AND s.local_branch=0 AND s.step_id NOT GLOB 'investigate-*'`;
+    AND s.local_branch=0 AND s.research_branch=0 AND s.step_id NOT GLOB 'investigate-*'`;
 // Provider steps store one compact public text block, optionally after the thinking block.
 // A turn can announce its plan while discovering tools. Select only this block. Never serialize signatures, tool inputs, results or terminal answers.
 const activityRows = foregroundRows + ` AND s.tool_calls>0

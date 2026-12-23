@@ -8,13 +8,13 @@ import { readRemotePdfRange } from "./remote-pdf-transport.ts";
 import { authorizeResourceOriginal } from "./resource-original.ts";
 import type { WorkspaceResource } from "./workspace-api.ts";
 
-// A cover is optional; never download a whole monograph to build the bookshelf.
-const BYTE_LIMIT = 8 * 1024 * 1024;
+// A cover is optional; never download a whole monograph to build the bookshelf. A file on this computer costs no traffic.
+const BYTE_LIMIT = 8 * 1024 * 1024, DEVICE_BYTE_LIMIT = 96 * 1024 * 1024;
 
 export async function renderBookCover(api: AcademicCloudApi, resource: WorkspaceResource, parent: AbortSignal) {
   const control = new AbortController();
   const signal = AbortSignal.any([parent, control.signal]);
-  const timeout = window.setTimeout(() => control.abort(), 15_000);
+  let timeout = window.setTimeout(() => control.abort(), 15_000);
   let releaseOriginal: (() => Promise<void>) | undefined;
   let loading: PDFDocumentLoadingTask | undefined;
   let worker: PDFWorker | undefined;
@@ -36,6 +36,8 @@ export async function renderBookCover(api: AcademicCloudApi, resource: Workspace
         releaseOriginal = () => cache.release(opened.original.handle);
         if (opened.source.resourceId !== resourceId || opened.source.sourceId !== sourceId || opened.source.libraryId !== libraryId) throw new Error("Source changed");
         file = desktopLocalPdf(opened.original, cache);
+        clearTimeout(timeout);
+        timeout = window.setTimeout(() => control.abort(), 45_000);
       }
     }
     signal.throwIfAborted();
@@ -45,7 +47,7 @@ export async function renderBookCover(api: AcademicCloudApi, resource: Workspace
       if (!size || !Number.isSafeInteger(size) || size <= 0) throw new Error("PDF size unavailable");
       file = { size, readRange: (begin, end) => readRemotePdfRange(grant.url, size, begin, end, signal) };
     }
-    const source = file;
+    const source = file, limit = releaseOriginal ? DEVICE_BYTE_LIMIT : BYTE_LIMIT;
     const engine = await loadPdfEngine();
     signal.throwIfAborted();
     let consumed = 0;
@@ -54,7 +56,7 @@ export async function renderBookCover(api: AcademicCloudApi, resource: Workspace
       async readRange(begin, end) {
         signal.throwIfAborted();
         consumed += end - begin;
-        if (consumed > BYTE_LIMIT) throw new Error("Cover exceeds range budget");
+        if (consumed > limit) throw new Error("Cover exceeds range budget");
         return source.readRange(begin, end);
       },
     }, error => control.abort(error));

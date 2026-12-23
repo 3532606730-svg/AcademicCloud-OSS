@@ -144,7 +144,7 @@ export function AcademicSubscriptions({ api, manuscripts, zh }: {
           <strong>{item.title}</strong>
           <div className="workstation-activity__meta">{[item.creators.join(", "), item.publishedDate, item.sourceLabel,
             item.triageStatus === "project" && t("已加入课题", "Added to project"),
-            item.triageStatus === "inbox" && t("已在收件箱", "In inbox"),
+            item.triageStatus === "inbox" && t("已在待整理", "Already to sort"),
             item.triageStatus === "dismissed" && t("已忽略", "Dismissed")].filter(Boolean).join(" · ")}</div>
         </div>
         <div className="workstation-activity__actions">

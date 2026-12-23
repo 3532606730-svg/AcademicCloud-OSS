@@ -1,0 +1,86 @@
+/* A project reads like a page: name, question, then one section at a time. */
+.project-page-head { display: grid; gap: 2px; margin-bottom: 18px; }
+.project-page-line { display: flex; align-items: center; gap: 2px; margin: 0 -8px 10px; }
+.project-page-line > span { flex: 1; }
+html .project-page-line .button { min-height: 28px; padding: 0 8px; color: var(--wb-text-2); font-size: 13px; }
+.project-back svg { transform: rotate(180deg); }
+.project-page-head h1 { margin: 0; font: 700 28px/1.3 var(--wb-font); }
+html :is(.app-shell--workbench, .ms-workbench-dialog) .project-page-head textarea:is(.project-title, .project-question) {
+  box-sizing: border-box; display: block; width: calc(100% + 16px); margin: 0 -8px; padding: 2px 8px; border: 0; border-radius: 6px; resize: none; overflow: hidden;
+  field-sizing: content; color: var(--wb-text); background: none; font: inherit;
+}
+html :is(.app-shell--workbench, .ms-workbench-dialog) .project-page-head textarea.project-question { min-height: 30px; color: var(--wb-text-2); font: 400 15px/1.6 var(--wb-font); }
+.project-page-head .project-question::placeholder { color: var(--wb-text-3); opacity: .8; }
+html :is(.app-shell--workbench, .ms-workbench-dialog) .project-page-head textarea:hover { background: var(--wb-row-hover); }
+html :is(.app-shell--workbench, .ms-workbench-dialog) .project-page-head textarea:focus { background: var(--wb-sunken); outline: 0; box-shadow: none; }
+.project-page-head .ms-section-body { gap: 8px; margin: 8px 0 0; }
+.project-page-head .ms-project-tabs { display: flex; gap: 4px; margin-top: 16px; padding: 0; border-bottom: 1px solid var(--wb-line); }
+html .project-page-head .ms-tab {
+  position: relative; display: flex; align-items: center; gap: 6px; min-height: 34px; margin: 0; padding: 0 10px; border: 0; border-radius: 6px 6px 0 0;
+  color: var(--wb-text-2); background: none; font: 14px/1.4 var(--wb-font); cursor: pointer;
+}
+html .project-page-head .ms-tab:hover { color: var(--wb-text); background: var(--wb-hover); }
+html .project-page-head .ms-tab.is-active { color: var(--wb-text); background: none; font-weight: 600; }
+.project-page-head .ms-tab.is-active::after { content: ""; position: absolute; inset: auto 8px -1px; height: 2px; background: var(--wb-text); }
+.project-page-head .ms-tab span { color: var(--wb-text-3); font-size: 12px; font-weight: 400; font-variant-numeric: tabular-nums; }
+
+.project-section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; justify-items: stretch; }
+.project-section > .button { justify-self: start; }
+.project-tools { display: flex; align-items: center; gap: 8px; min-height: 32px; }
+.project-tools > span { flex: 1; }
+html .project-tools input[type="search"] { width: min(300px, 50%); min-height: 32px; padding: 0 12px; border: 1px solid transparent; border-radius: 6px; color: var(--wb-text); background: var(--wb-sunken); font: 13px/1.4 var(--wb-font); }
+.project-notice { margin: 0; color: var(--wb-text-2); font-size: 13px; }
+.project-empty { margin: 0; padding: 28px 8px; color: var(--wb-text-2); font-size: 14px; line-height: 1.7; }
+.project-empty strong { display: block; color: var(--wb-text); font-size: 15px; font-weight: 600; }
+
+.project-add { display: grid; gap: 12px; padding: 12px 14px 14px; border: 1px solid var(--wb-line); border-radius: 10px; }
+.project-add-ways { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; }
+.project-add-ways button { min-height: 28px; padding: 0 10px; border: 0; border-radius: 6px; color: var(--wb-text-2); background: none; font: 13px/1.4 var(--wb-font); cursor: pointer; }
+.project-add-ways button:hover { background: var(--wb-hover); color: var(--wb-text); }
+.project-add-ways button[aria-selected="true"] { color: var(--wb-text); background: var(--wb-sunken); font-weight: 500; }
+.project-add-ways .project-add-close { display: grid; place-items: center; width: 28px; margin-inline-start: auto; padding: 0; }
+.project-add-form { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.project-add-form label { display: grid; gap: 5px; color: var(--wb-text-2); font-size: 13px; }
+.project-add-form [data-wide] { grid-column: 1 / -1; }
+html .project-add :is(input:not([type="checkbox"], [type="file"]), select, textarea) { box-sizing: border-box; width: 100%; min-height: 32px; padding: 5px 10px; border: 1px solid var(--wb-line-strong); border-radius: 6px; color: var(--wb-text); background-color: var(--wb-surface); font: 14px/1.5 var(--wb-font); resize: vertical; }
+.project-add-form .button { grid-column: 1; justify-self: start; }
+.project-add .bibliography-import-form { display: grid; gap: 10px; justify-items: start; }
+.project-add .bibliography-import-form > label { display: grid; gap: 5px; width: 100%; color: var(--wb-text-2); font-size: 13px; }
+.project-add .holding-picker ul { max-height: 15rem; }
+
+.project-rows { margin: 0; padding: 0; list-style: none; }
+.project-rows > li + li { border-top: 1px solid var(--wb-line-soft); }
+.project-rows > li { padding: 3px 0; }
+.project-row { display: flex; align-items: center; gap: 11px; min-height: 46px; padding: 0 6px 0 8px; border-radius: 6px; }
+.project-row:is(:hover, :focus-within) { background: var(--wb-row-hover); }
+.project-row > svg { flex: none; color: var(--wb-text-3); }
+.project-row > div { display: grid; flex: 1; min-width: 0; }
+.project-row-title { overflow: hidden; padding: 0; border: 0; color: var(--wb-text); background: none; font: 500 14px/1.5 var(--wb-font); text-align: start; text-overflow: ellipsis; white-space: nowrap; }
+button.project-row-title { cursor: pointer; }
+button.project-row-title:hover { text-decoration: underline; text-decoration-color: var(--wb-line-strong); text-underline-offset: 3px; }
+.project-row small { overflow: hidden; color: var(--wb-text-3); font-size: 12.5px; text-overflow: ellipsis; white-space: nowrap; }
+.project-state { flex: none; padding: 1px 7px; border-radius: 4px; color: var(--wb-text-2); background: var(--wb-sunken); font-size: 12px; }
+.project-state[data-warning] { color: var(--theme-warning); background: var(--theme-warning-soft); }
+.project-row-link { flex: 0 1 auto; min-width: 0; overflow: hidden; color: var(--wb-text-2); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.project-row-more { display: grid; place-items: center; flex: none; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 6px; color: var(--wb-text-2); background: none; cursor: pointer; opacity: 0; }
+.project-row:is(:hover, :focus-within) .project-row-more { opacity: 1; }
+.project-row-more:hover { background: color-mix(in srgb, currentColor 10%, transparent); }
+.project-row-note { margin: 0 8px 8px 35px; color: var(--wb-text-2); font-size: 13px; line-height: 1.65; white-space: pre-wrap; }
+.project-confirm { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 2px 8px 8px 35px; color: var(--wb-text-2); font-size: 13px; }
+.project-confirm > span { flex: 1 1 260px; }
+
+.project-notes { display: grid; gap: 2px; }
+.project-notes > div + div { border-top: 1px solid var(--wb-line-soft); }
+.project-note { padding: 14px 8px 12px; }
+.project-note blockquote { margin: 0 0 8px; padding-inline-start: 14px; border-inline-start: 3px solid var(--wb-text); color: var(--wb-text); font-size: 15px; line-height: 1.75; white-space: pre-wrap; overflow-wrap: anywhere; }
+.project-note > p, .project-note .ms-evidence-note p { margin: 0 0 8px; color: var(--wb-text); font-size: 14px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
+.project-note .ms-evidence-note { margin: 0; padding: 0; border: 0; background: none; }
+.project-note .ms-evidence-note strong { display: none; }
+.project-note footer { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; color: var(--wb-text-3); font-size: 12.5px; }
+.project-note cite { max-width: 60%; overflow: hidden; font-style: normal; text-overflow: ellipsis; white-space: nowrap; }
+.project-note footer button { min-height: 24px; padding: 0 4px; border: 0; border-radius: 4px; color: var(--wb-accent-ink); background: none; font: inherit; cursor: pointer; }
+.project-note footer button:hover { background: var(--wb-hover); }
+.project-comparison { padding-block: 10px; }
+.project-comparison h3 { margin: 4px 8px 0; color: var(--wb-text-2); font: 500 13px/1.5 var(--wb-font); }
+@media (max-width: 760px) { .project-add-form { grid-template-columns: minmax(0, 1fr); } }
+@media (pointer: coarse) { .project-row-more { opacity: 1; } }

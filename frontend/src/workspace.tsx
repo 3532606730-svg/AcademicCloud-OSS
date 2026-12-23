@@ -10,9 +10,10 @@ import { useCollectionSyncRevision } from "./workbench-collections.tsx";
 import { withViewTransition } from "./motion.ts";
 import { MAX_DOCUMENT_TABS, useResearchDocumentTabs, type ResearchDocumentTab, type ResearchDocumentTabs } from "./research-tabs.ts";
 import { WorkbenchTopTabs } from "./workbench-top-tabs.tsx";
+import { InTitleBar } from "./workbench-tabs-slot.tsx";
 import { ResearchTitle } from "./research-title.tsx";
 import { AppNavigation } from "./app-navigation.tsx";
-import { ArrowLeftIcon, PdfIcon, QuoteIcon } from "./icons.tsx";
+import { ArrowLeftIcon, CloseIcon, PdfIcon, PencilIcon, QuoteIcon } from "./icons.tsx";
 import { PdfReader, type PdfHighlight, type PdfReaderProps } from "./pdf-reader.tsx";
 import { loadPdfEngine } from "./pdf-engine.ts";
 import type { DocumentTextApi } from "./document-text-api.ts";
@@ -33,6 +34,7 @@ import "./workspace.css";
 import { UserFacingError } from "./user-facing-error.ts";
 import { requestDeviceOriginal, watchDeviceOriginal, watchVisibleOriginal, SHARED_ORIGINAL_CHECK_MS, type OpenedDeviceOriginal } from "./device-original-access.ts";
 import { desktopHost, desktopLocalPdf, type DesktopOriginal } from "./desktop-host.ts";
+import type { DraftQuotation } from "./project-citation-command.ts";
 
 type ReaderAuthorization = ReaderSourceIdentity & { url: string; expiresAt?: string; download: () => Promise<void> };
 export type ResearchSection = NonNullable<import("./workstation-routes.ts").ResearchLocation["section"]>;
@@ -46,7 +48,7 @@ export function WorkspaceDialog(props: Parameters<typeof WorkspaceContents>[0]) 
   return <WorkspaceContents key={`${props.accountId ?? ""}:${workspaceApiIds.get(props.api)}`} {...props} />;
 }
 
-function WorkspaceContents({ api, sharedProjects, quotationSource, localOcr, v1Api, accountId, initialResourceId, expectedSourceId, expectedArtifactVersionId, initialPhysicalPage, initialReaderPage, readerLinkId, initialCollectionId, initialSection, overviewContext, documentTabs: sharedDocumentTabs, returnFocus, onClose, onWriting, onSendToEvidence, onOpenResource, onAuthorizeReader, onDownloadReader, onRouteChange, onRegisterNavigationGuard, onCitation, onShare, asPage = false, presentation, navigationRequest, aiGateway, documentText, splitWriting = false }: {
+function WorkspaceContents({ api, sharedProjects, quotationSource, localOcr, v1Api, accountId, initialResourceId, expectedSourceId, expectedArtifactVersionId, initialPhysicalPage, initialReaderPage, readerLinkId, initialCollectionId, initialSection, overviewContext, documentTabs: sharedDocumentTabs, returnFocus, onClose, onWriting, onSendToEvidence, onQuoteToDraft, onOpenResource, onAuthorizeReader, onDownloadReader, onRouteChange, onRegisterNavigationGuard, onCitation, onShare, asPage = false, presentation, navigationRequest, aiGateway, documentText, splitWriting = false }: {
   api: WorkspaceApi;
   sharedProjects?: SharedProjectsApi | undefined;
   quotationSource?:QuotationSource;
@@ -67,6 +69,8 @@ function WorkspaceContents({ api, sharedProjects, quotationSource, localOcr, v1A
   returnFocus?: HTMLElement | null;
   onClose: () => void;
   onWriting?: (() => void) | undefined;
+  /** Quotes a passage with its source in the draft that is open beside the document. */
+  onQuoteToDraft?: ((quotation: DraftQuotation) => Promise<void>) | undefined;
   onSendToEvidence?: ((payload: { libraryId: string | null; fileId: string; sourceId: string; sourceTitle: string; initialPage: number; initialQuote: string; initialNote?: string; initialLocator?: string | null; initialKind?: "primary_quote" | "note" }) => void) | undefined;
   onOpenResource: (resource: WorkspaceResource, physicalPage?: number) => Promise<() => void>;
   onAuthorizeReader?: (resource: WorkspaceResource) => Promise<ReaderAuthorization>;
@@ -111,9 +115,7 @@ function WorkspaceContents({ api, sharedProjects, quotationSource, localOcr, v1A
   const [progressRetry, setProgressRetry] = useState(0);
   const [progressIssue, setProgressIssue] = useState<{ key: string; latest: ReaderProgress | null; conflict: boolean } | null>(null);
   const [readerFocus, setReaderFocus] = useState(false);
-  const [splitFocus, setSplitFocus] = useState(true);
-  const focusReading = splitWriting ? splitFocus : readerFocus;
-  const setFocusReading = splitWriting ? setSplitFocus : setReaderFocus;
+  const focusReading = splitWriting || readerFocus;
   const [readingFilter, setReadingFilter] = useState<"all" | "reading" | "queued" | "finished" | "important" | "toCite">("all");
   const [mobileRecentExpanded, setMobileRecentExpanded] = useState(false);
   const progressContext = useRef<{ key: string; resource: WorkspaceResource; revision: number; savedPage: number | null; pendingPage: number | null; failed: boolean } | null>(null);
@@ -490,11 +492,11 @@ function WorkspaceContents({ api, sharedProjects, quotationSource, localOcr, v1A
   const formLocked = busy || editor !== null || editingCollection !== null;
   const locked = formLocked || Boolean(collectionName);
   useEffect(() => {
-    if (!readerResource || locked) return;
-    const focusReader = () => { setFocusReading(!focusedSource); setReaderView("source"); };
+    if (workbench || !readerResource || locked) return; // In the workbench the shell folds its sidebar away.
+    const focusReader = () => { setReaderFocus(!focusedSource); setReaderView("source"); };
     window.addEventListener("academiccloud-reader-focus", focusReader);
     return () => window.removeEventListener("academiccloud-reader-focus", focusReader);
-  }, [readerResource, locked, focusedSource, setFocusReading]);
+  }, [workbench, readerResource, locked, focusedSource]);
   const changeMembership = async (collection: ResearchCollection, fileId: string, included: boolean) => {
     const next = await api.setCollectionItem(collection, fileId, included);
     membershipWrites.current++;
@@ -572,13 +574,11 @@ function WorkspaceContents({ api, sharedProjects, quotationSource, localOcr, v1A
   const openCollectionName = collectionId ? collections.find((item) => item.id === collectionId)?.name : undefined;
   usePublishAssistantContext({ ...(resourceId ? resourceAssistantContext(assistantResource,language==="zh-CN") : {module:"research"}),
     ...(collectionId ? { collectionId, ...(openCollectionName ? { collectionName: openCollectionName } : {}) } : {}) }, 10);
-  const documentHeading = resourceId && <div className="research-document-heading" aria-busy={openingReader}>
-    <button className="button button--small button--quiet" type="button" disabled={locked}
-      onClick={() => showOverview()} aria-label={c.all}><ArrowLeftIcon size={17}/></button>
-    <h3 ref={contentHeadingRef} tabIndex={-1} title={resource?.resource.title}>
-      <ResearchTitle value={resource?.resource.title ?? (openingReader ? c.readerView : loading ? c.loading : c.unavailable)} workbench={workbench}/>
-    </h3>
-    <div className="research-document-actions">
+  const actionsInReader = workbench && !!readerResource && !!onAuthorizeReader && progressReady === sourceKey;
+  const backToList = <button className="button button--small button--quiet research-back-to-list" type="button" disabled={locked}
+    onClick={() => showOverview()} aria-label={c.all}><ArrowLeftIcon size={17}/></button>;
+  const documentActions = <div className="research-document-actions">
+      {actionsInReader && backToList}
       {sourceMatches && resource?.resource.libraryId && onCitation && <button className="button button--small button--quiet"
         type="button" disabled={locked} title={t("citation.action")} aria-label={t("citation.action")} onClick={event => {
           const trigger = event.currentTarget;
@@ -590,18 +590,26 @@ function WorkspaceContents({ api, sharedProjects, quotationSource, localOcr, v1A
           onClick={event => onShare(readerResource, readerPage, event.currentTarget)}>{language === "zh-CN" ? "发送文献…" : "Send literature…"}</button>}
         <button className="button button--small button--quiet" type="button" disabled={locked} aria-pressed={readerView !== "source"}
           onClick={() => setReaderView(value => value === "source" ? "notes" : "source")}>
-          {language === "zh-CN" ? "笔记" : "Notes"}
+          {workbench && <PencilIcon size={15}/>}<span>{language === "zh-CN" ? "笔记" : "Notes"}</span>
         </button>
-        <button type="button" className="button button--small button--quiet" aria-pressed={focusedSource} disabled={locked}
-          onClick={() => { setFocusReading(!focusedSource); setReaderView("source"); }}>
+        {!workbench && <button type="button" className="button button--small button--quiet" aria-pressed={focusedSource} disabled={locked}
+          onClick={() => { setReaderFocus(!focusedSource); setReaderView("source"); }}>
           {language === "zh-CN" ? (focusedSource ? "显示侧栏" : "专注阅读") : (focusedSource ? "Show sidebars" : "Focus reading")}
-        </button>
+        </button>}
       </>}
       {resource && sourceMatches && !readerResource && <button className="button button--small button--primary" type="button"
         disabled={locked} onClick={() => void open(resource.resource)}>{c.open}</button>}
-    </div>
+      {splitWriting && <button type="button" className="button button--small button--quiet" disabled={locked} onClick={close}
+        title={language === "zh-CN" ? "关闭原件，只看文稿" : "Close the source and keep the draft"} aria-label={language === "zh-CN" ? "关闭原件" : "Close source"}><CloseIcon size={16}/></button>}
+    </div>;
+  const documentHeading = resourceId && <div className={`research-document-heading${actionsInReader ? " visually-hidden" : ""}`} aria-busy={openingReader}>
+    {!actionsInReader && backToList}
+    <h3 ref={contentHeadingRef} tabIndex={-1} title={resource?.resource.title}>
+      <ResearchTitle value={resource?.resource.title ?? (openingReader ? c.readerView : loading ? c.loading : c.unavailable)} workbench={workbench}/>
+    </h3>
+    {!actionsInReader && documentActions}
   </div>;
-  const documentTabsRow = asPage && (<WorkbenchTopTabs reader documentTabs={documentTabState} activeResourceId={resourceId} activeSourceId={selectedSourceId ?? tabSource}
+  const documentTabsRow = asPage && (<WorkbenchTopTabs reader={!workbench} documentTabs={documentTabState} activeResourceId={resourceId} activeSourceId={selectedSourceId ?? tabSource}
       overview={workbench ? undefined : { label: c.overview, selected: !resourceId, open: () => showOverview() }}
       onOpenDocument={(entry, _trigger, page) => selectDocument(entry, page || undefined)} onCloseDocument={closeDocument}
       fallbackFocus={() => (resourceId ? contentHeadingRef.current : overviewHeadingRef.current ?? contentHeadingRef.current)?.focus()} />);
@@ -610,7 +618,7 @@ function WorkspaceContents({ api, sharedProjects, quotationSource, localOcr, v1A
     {workbench ? <h2 id="research-title" className="visually-hidden">{t("workspace.title")}</h2> :
       <header className="research-header">{asPage ? <><button type="button" className="button button--quiet research-back" onClick={close} aria-label={language === "zh-CN" ? "返回资料库" : "Back to Library"}><ArrowLeftIcon size={17} /><span>{t("nav.library")}</span></button><h2 id="research-title">{t("workspace.title")}</h2><span className="research-private-label">{language === "zh-CN" ? "仅自己可见" : "Private"}</span>{accountId && <LocalLibraryFolder accountId={accountId} />}</> : <><h2 id="research-title">{t("workspace.title")}</h2><button className="button button--quiet" type="button" onClick={close} aria-label={c.close}>{t("preview.close")}</button></>}</header>}
     {workbench
-      ? <div className="research-reader-document-bar">{documentTabsRow}{readerTabRow && documentHeading}</div>
+      ? <><InTitleBar>{documentTabsRow}</InTitleBar>{readerTabRow && <div className="research-reader-document-bar">{documentHeading}</div>}</>
       : documentTabsRow}
     <div className="research-body">
       {workbench && <ResearchOverview api={api} accountId={accountId} hidden={Boolean(resourceId)} context={{ section: tab, ...(collectionId ? { collectionId } : {}) }}
@@ -623,7 +631,7 @@ function WorkspaceContents({ api, sharedProjects, quotationSource, localOcr, v1A
         }} onOpen={(entry, page) => void open(entry, page)} />}
       {(!workbench || resourceId) &&
       <div className={`research-workbench${resourceId ? " research-workbench--resource" : ""}${readerLayout ? " research-workbench--reader" : ""}${readerResource && focusedSource ? " research-workbench--focused" : ""}`}>
-        {(asPage || !resourceId) && <aside className="research-rail" aria-label={language === "zh-CN" ? "研究导航" : "Research navigation"}>
+        {!workbench && (asPage || !resourceId) && <aside className="research-rail" aria-label={language === "zh-CN" ? "研究导航" : "Research navigation"}>
           {asPage && !workbench && <AppNavigation active="research" onLibrary={close} onResearch={() => showOverview()} onWriting={onWriting} />}
           <nav className="research-tabs" aria-label={language === "zh-CN" ? "研究功能" : "Research sections"}>{(["reading", "collections", "notes"] as const).map((value) => <button type="button" key={value} aria-current={!resourceId && tab === value ? "page" : undefined} onClick={() => showOverview(value)}>{c[value]}</button>)}</nav>
           {asPage && <section className={`research-recents${recentExpanded ? " research-recents--expanded" : ""}`}><h3>{language === "zh-CN" ? "最近阅读" : "Recently read"}</h3>
@@ -645,6 +653,7 @@ function WorkspaceContents({ api, sharedProjects, quotationSource, localOcr, v1A
           <div className={readerLayout ? `research-resource-layout research-resource-layout--${openingReader || readerView === "source" ? "source" : "notes"}` : "research-resource-content"}>
           {(openingReader || (readerResource && progressReady !== sourceKey)) && <div className="research-reader"><p className="research-reader-message" role="status">{c.readerLoading}</p></div>}
           {readerResource && onAuthorizeReader && progressReady === sourceKey && <ResearchReader key={`${readerResource.resourceId}:${readerResource.sourceId}`} resource={readerResource}
+            toolbarActions={actionsInReader ? documentActions : undefined}
             onDownloadReader={onDownloadReader}
             accountId={accountId} collectionId={readerCollectionId} localOcr={localOcr} v1Api={v1Api} sharedText={readerSharedTextApi ? { api: readerSharedTextApi, resourceId: readerResource.resourceId, sourceId: readerResource.sourceId } : undefined} focusReading={focusedSource} sourceControlsLocked={highlightBusy} onAuthorize={onAuthorizeReader} page={readerPage} onPageChange={(page) => { setRenderedPage(null); setReaderPage(page); }}
             onPageRendered={rendered} onPageUnavailable={() => setRenderedPage(null)} checkReaderAccess={checkReaderAccess} navigationRef={readerNavigation} scholarGuard={scholarGuard}
@@ -668,6 +677,11 @@ function WorkspaceContents({ api, sharedProjects, quotationSource, localOcr, v1A
                 initialPage: physicalPage,
                 initialQuote: quote,
               });
+            } : undefined}
+            onQuoteToDraft={onQuoteToDraft && readerResource.libraryId ? async ({ physicalPage, quote, origin, requestId }) => {
+              if (locked || renderedPage !== physicalPage) throw new UserFacingError(c.readerLoading);
+              await onQuoteToDraft({ libraryId: readerResource.libraryId!, fileId: readerResource.resourceId, sourceId: readerResource.sourceId,
+                page: physicalPage, quotation: quote, origin, requestId });
             } : undefined} />}
           {!openingReader && <div className={readerResource ? "research-resource-details" : undefined} style={{ "--note-font-size": `${noteFontSize}px` } as CSSProperties}>
           {readerResource?.libraryId && sharedProjects?.pagePeers && accountId && <div className="research-note-switch">
@@ -785,7 +799,9 @@ function ResearchFrame({ asPage, workbench, dialogRef, children }: {
   return <dialog ref={dialogRef} className="research-dialog" aria-labelledby="research-title">{children}</dialog>;
 }
 
-function ResearchReader({ resource, checkReaderAccess, accountId, collectionId, localOcr, v1Api, focusReading, sourceControlsLocked, onAuthorize, onDownloadReader, page, onPageChange, onPageRendered, onPageUnavailable, navigationRef, scholarGuard, highlights, onCreateHighlight, onDeleteHighlight, onNewNote, onSaveEvidence, sharedText }: {
+function ResearchReader({ resource, toolbarActions, checkReaderAccess, accountId, collectionId, localOcr, v1Api, focusReading, sourceControlsLocked, onAuthorize, onDownloadReader, page, onPageChange, onPageRendered, onPageUnavailable, navigationRef, scholarGuard, highlights, onCreateHighlight, onDeleteHighlight, onNewNote, onSaveEvidence, onQuoteToDraft, sharedText }: {
+  /** What can be done with the document, shown at the end of the reading tools. */
+  toolbarActions?: ReactNode;
   accountId?: string | undefined;
   collectionId?: string | undefined;
   localOcr?: LocalOcrApi | undefined;
@@ -797,6 +813,7 @@ function ResearchReader({ resource, checkReaderAccess, accountId, collectionId, 
   onDeleteHighlight: (highlight: PdfHighlight) => Promise<void>;
   onNewNote: (selected?: { physicalPage: number; quote: string }) => void;
   onSaveEvidence?: ((payload: { physicalPage: number; quote: string }) => void) | undefined;
+  onQuoteToDraft?: PdfReaderProps["onQuoteToDraft"];
   sharedText?: PdfReaderProps["sharedText"];
   resource: WorkspaceResource;
   onAuthorize: (resource: WorkspaceResource) => Promise<ReaderAuthorization>;
@@ -1056,11 +1073,11 @@ function ResearchReader({ resource, checkReaderAccess, accountId, collectionId, 
       if (scan && result.kind === "ready") { localPreferred.current = true; await authorize(); }
       setLocalMessage(result.kind === "ready"
         ? result.offlineSaved
-          ? (zh ? "原件已缓存。同一登录会话可离线阅读，最长 24 小时。到期后请联网续期。" : "Original cached for offline reading for up to 24 hours in this session. Reconnect to renew access when it expires.")
-          : (zh ? "原件已缓存，下次联网打开时自动使用。" : "Original cached. It will be used the next time you open it online.")
+          ? (zh ? "已下载。断网也能阅读，最长 24 小时，之后联网一次即可续上。" : "Original cached for offline reading for up to 24 hours in this session. Reconnect to renew access when it expires.")
+          : (zh ? "已下载，下次打开时直接使用。" : "Original cached. It will be used the next time you open it online.")
         : result.kind === "limit" && result.reason === "space"
           ? (zh ? "磁盘空间不足。缓存需要容纳完整原件并保留 512 MiB 可用空间。可继续在线阅读。" : "Not enough disk space. Caching needs room for the entire PDF plus 512 MiB of free space. You can keep reading online.")
-        : result.kind === "limit" ? (zh ? "请检查可用磁盘空间。单份 PDF 最多缓存 512 MiB。" : "Check free disk space. Each cached PDF can be up to 512 MiB.")
+        : result.kind === "limit" ? (zh ? "磁盘空间不够，或这份 PDF 超过 512 MB。" : "Check free disk space. Each cached PDF can be up to 512 MiB.")
           : result.kind === "busy" ? (zh ? "本机正在缓存另一份原件，请稍后重试。" : "Another original is being cached. Try again shortly.")
             : (zh ? "原件缓存失败，请重试。" : "The original could not be cached. Try again."));
     } catch {
@@ -1095,13 +1112,14 @@ function ResearchReader({ resource, checkReaderAccess, accountId, collectionId, 
           <button className="button button--small" type="button" onClick={() => void authorize()}>{c.retryReader}</button>
         </>}
       </div>}
-      {(authorization || cachedSource) && <PdfReader url={cachedSource || authorization?.sizeBytes ? `${resource.resourceId}:${resource.sourceId}:${documentEpoch}` : authorization!.url} remoteSource={!cachedSource && authorization?.sizeBytes ? { size: authorization.sizeBytes, getUrl: getRangeUrl } : undefined} localFile={cachedSource ?? localFile} title={resource.title} page={page} onPageChange={(next) => void goToPage(next)}
+      {!authorization && !cachedSource && toolbarActions && <div className="research-reader-actions">{toolbarActions}</div>}
+      {(authorization || cachedSource) && <PdfReader toolbarActions={toolbarActions} url={cachedSource || authorization?.sizeBytes ? `${resource.resourceId}:${resource.sourceId}:${documentEpoch}` : authorization!.url} remoteSource={!cachedSource && authorization?.sizeBytes ? { size: authorization.sizeBytes, getUrl: getRangeUrl } : undefined} localFile={cachedSource ?? localFile} title={resource.title} page={page} onPageChange={(next) => void goToPage(next)}
         contextIdentity={{ resourceId: resource.resourceId, sourceId: resource.sourceId, libraryId: resource.libraryId, ...(collectionId ? { collectionId } : {}) }}
         {...(v1Api ? { v1Api } : {})}
         deviceOcrHandle={cachedOriginal?.handle}
         {...(cache && !localFile && authorization && !sourceControlsLocked && { cacheForPageOcr: cacheOriginal, cachingForOcr: cacheBusy })}
         scholarGuard={scholarGuard} focusReading={focusReading} localOcr={localOcr && accountId ? { api: localOcr, accountId, libraryId: resource.libraryId, resourceId: resource.resourceId, sourceId: resource.sourceId } : undefined}
-        highlights={highlights} onCreateHighlight={onCreateHighlight} onDeleteHighlight={onDeleteHighlight} onNewNote={onNewNote} onSaveEvidence={onSaveEvidence} sharedText={sharedText}
+        highlights={highlights} onCreateHighlight={onCreateHighlight} onDeleteHighlight={onDeleteHighlight} onNewNote={onNewNote} onSaveEvidence={onSaveEvidence} onQuoteToDraft={onQuoteToDraft} sharedText={sharedText}
         navigationPending={authorizing || localBusy} onRetry={() => { void authorize().then((ok) => { if (ok) setDocumentEpoch((value) => value + 1); }); }} onDocumentLoaded={(count) => { pageCount.current = count; }}
         onPageRendered={(next) => callbacks.current.onPageRendered(next)} onPageUnavailable={() => callbacks.current.onPageUnavailable()} />}
     </div>

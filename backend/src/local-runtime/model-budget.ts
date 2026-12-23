@@ -91,7 +91,8 @@ export function deviceModelGateway(options: {
   const send = options.transport ?? new NodeAiHttpsTransport();
   const loopback=new DeviceLoopbackModel();
   const issued = new WeakMap<ApprovedAiAgentTarget, {expiresAt:number;runId:string}>();
-  const eligible = (profileId?:string, lookup = options.lookupModel) => options.policies.filter(p => {
+  let agreed = options.policies;
+  const eligible = (profileId?:string, lookup = options.lookupModel) => agreed.filter(p => {
     if ((profileId !== undefined && p.profileId !== profileId) || !valid(p,options.accountOrigin,options.accountId,Date.now())) return false;
     const resolved = lookup(p.profileId);
     const pricing = resolved && deviceModelPricing(resolved.provider, resolved.model);
@@ -287,7 +288,7 @@ export function deviceModelGateway(options: {
         ? await inspectInstalledModel(provider.baseUrl, model.remoteModelId) : null;
       if (installed && ((review && installed.state !== "ready") || signal.aborted || !await authorize() ||
           !await options.isCurrent() || signal.aborted || !stillCurrent())) return null;
-      const policies = options.policies.filter(p => p.profileId === model.id);
+      const policies = agreed.filter(p => p.profileId === model.id);
       const grants = eligible(model.id, () => selected);
       if (policies.length && grants.length !== 1) return null;
       const grant = grants[0];
@@ -349,7 +350,10 @@ export function deviceModelGateway(options: {
       await send.streamAgent(target, secret, signal, sink, identity);
     },
   };
-  return { egress, transport, ocrDecision, ocrReview, hasGrant(profileId: string) {
+  return { egress, transport, ocrDecision, ocrReview,
+    /** Allowances given while the core runs. Each one is checked again whenever a request wants to use it. */
+    setPolicies(next: readonly DeviceModelPolicy[]) { agreed = next; },
+    hasGrant(profileId: string) {
       return eligible(profileId).length === 1 || !!enabledLocalModel(profileId);
     },
     executionStatus() {

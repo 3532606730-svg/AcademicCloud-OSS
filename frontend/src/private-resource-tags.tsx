@@ -159,10 +159,16 @@ function ScopedPrivateResourceTags({ api, accountId, resourceId, resourceState, 
     {dirty && !busy && <button type="button" onClick={discard}>{zh ? "舍弃标签修改" : "Discard tag changes"}</button>}
   </>;
   if (browse && (!active || (loading && !shown.length))) return null;
-  if (compact && !shown.length && !selectedTagId && state.error === null) return canManage
+  // The first tag is made on a document. An empty rail in the library would only take a row.
+  if (compact && !shown.length && !selectedTagId && state.error === null) return canManage && tags.length
     ? <button ref={managerTrigger} type="button" className="private-tags-empty-action" disabled={disabled} onClick={toggleManager}>
-      {tags.length ? (zh ? "管理私人标签" : "Manage private tags") : (zh ? "新建私人标签" : "Create private tag")}
+      {zh ? "管理私人标签" : "Manage private tags"}
     </button> : null;
+  const assign = presentation === "assign" && !!resourceId;
+  const createHere = (event: FormEvent) => {
+    event.preventDefault();
+    if (newName.trim() && api.createTag && api.setTagItem) void mutate(async () => api.setTagItem!(await api.createTag!(newName), resourceId!, true), true, true);
+  };
   const heading = zh ? "私人标签" : "Private tags";
   return <section className={`private-resource-tags private-resource-tags--${presentation}`} data-compact={compact || undefined} aria-label={heading}>
     <header><h3>{heading}</h3>{onFilterTag && (!browse || selectedTagId) && <button type="button" disabled={browse ? blocked : busy} aria-pressed={!selectedTagId} onClick={() => filter(null)}>{browse ? (zh ? "清除筛选" : "Clear filter") : (zh ? "全部资料" : "All resources")}</button>}</header>
@@ -172,6 +178,10 @@ function ScopedPrivateResourceTags({ api, accountId, resourceId, resourceState, 
     {resourceId && matches && !loading && !state.authorized && <p role="status">{zh ? "原件不可用；仍可移除已有标签。" : "Source unavailable; existing tags can still be removed."}</p>}
     <ul>{shown.map((tag) => {
       const included = tagIds.includes(tag.id);
+      if (assign) return <li key={tag.id} data-tag-id={tag.id}><button type="button" aria-pressed={included}
+        disabled={blocked || (!included && (tag.archivedAt !== null || !state.authorized))}
+        aria-label={zh ? `${included ? "移除" : "添加"}标签：${tag.name}` : `${included ? "Remove" : "Add"} tag: ${tag.name}`}
+        onClick={() => { if (api.setTagItem) void mutate(() => api.setTagItem!(tag, resourceId, !included), !included); }}><bdi dir="auto">{tag.name}</bdi></button></li>;
       return <li key={tag.id} data-tag-id={tag.id}>
         {onFilterTag ? <button type="button" disabled={browse ? blocked : busy} aria-label={zh ? `按标签筛选：${tag.name}（${tag.itemCount}）` : `Filter by tag: ${tag.name} (${tag.itemCount})`} aria-pressed={selectedTagId === tag.id} onClick={() => filter(tag)}><bdi dir="auto">{tag.name}</bdi><span> {tag.itemCount}</span></button>
           : <span><bdi dir="auto">{tag.name}</bdi><span> {tag.itemCount}</span></span>}
@@ -185,7 +195,9 @@ function ScopedPrivateResourceTags({ api, accountId, resourceId, resourceState, 
         </>}
       </li>;
     })}</ul>
-    {!loading && state.error === null && tags.length === 0 && <p>{zh ? "还没有私人标签" : "No private tags yet"}</p>}
+    {!loading && state.error === null && tags.length === 0 && !assign && <p>{zh ? "还没有私人标签" : "No private tags yet"}</p>}
+    {assign && matches && state.authorized && api.createTag && <form className="private-tag-new" onSubmit={createHere}><input maxLength={120} value={newName} disabled={blocked || tags.length >= 2_000}
+      aria-label={zh ? "新标签" : "New tag"} placeholder={zh ? "新标签，回车添加" : "New tag, press Enter"} onChange={(event) => setNewName(event.target.value)} /></form>}
     {presentation !== "assign" && !compact && <label className="private-tags-archived"><input type="checkbox" checked={showArchived} onChange={(event) => setShowArchived(event.target.checked)} />{zh ? "显示归档标签" : "Show archived tags"}</label>}
     {(presentation === "manage" || (browse && canManage)) && <button ref={managerTrigger} className="private-tags-manage" type="button" disabled={busy || disabled} aria-expanded={managementOpen} onClick={toggleManager}>{browse && managing ? (zh ? "收起管理" : "Close tag manager") : (zh ? "管理标签" : "Manage tags")}</button>}
     {managing && matches && editing && <form className="private-tag-rename" onSubmit={(event) => { event.preventDefault(); if (editTag && editing.name.trim() && api.updateTag) void mutate(() => api.updateTag!(editTag, editing.name, editTag.archivedAt !== null)); }}>
@@ -193,7 +205,7 @@ function ScopedPrivateResourceTags({ api, accountId, resourceId, resourceState, 
       <button type="submit" disabled={blocked || !editTag || !editing.name.trim()}>{zh ? "保存标签名" : "Save tag name"}</button><button type="button" disabled={busy} onClick={() => setEditing(null)}>{zh ? "取消" : "Cancel"}</button>
     </form>}
     {managing && !editing && <form className="private-tag-create" onSubmit={submitCreate}><label>{zh ? "标签名" : "Tag name"}<input ref={createNameInput} maxLength={120} value={matches ? newName : ""} disabled={blocked || tags.length >= 200} onChange={(event) => setNewName(event.target.value)} /></label>
-      <button type="submit" disabled={blocked || tags.length >= 200 || !newName.trim()}>{zh ? "创建标签" : "Create tag"}</button></form>
+      <button type="submit" disabled={blocked || tags.length >= 2_000 || !newName.trim()}>{zh ? "创建标签" : "Create tag"}</button></form>
     }
     {dirty && !leavePrompt && <button className="private-tags-discard" type="button" disabled={busy} onClick={discard}>{zh ? "舍弃标签修改" : "Discard tag changes"}</button>}
     {busy && <p role="status">{zh ? "正在保存标签…" : "Saving tags…"}</p>}

@@ -10,7 +10,7 @@ import { AiAskPreferences } from "./ai-ask-preferences.tsx";
 
 type Role = AiBindingView["role"];
 const roles = ["default", "chat", "research", "translation", "ocr", "vision", "embedding", "reranking"] as const satisfies readonly Role[];
-const roleNames: Record<Role, [string, string]> = {
+export const aiRoleNames: Record<Role, [string, string]> = {
   default: ["默认", "Default"], chat: ["对话", "Chat"], research: ["研究", "Research"], translation: ["翻译", "Translation"],
   ocr: ["文字识别", "OCR"], vision: ["图像理解", "Vision"], embedding: ["向量", "Embedding"], reranking: ["重排", "Reranking"],
 };
@@ -49,7 +49,7 @@ export function AiRoleSelect({ role, snapshot, locked, bindRole, modelLabel, tit
   const label = modelLabel ?? ((profile: AiProfileView) => profile.label);
   const assigned = snapshot.profiles.find(item => item.id === binding.profileId);
   const unavailable = binding.profileId !== null && (!assigned || !assigned.enabled || !!assigned.archivedAt);
-  return <label>{title ?? roleNames[role][zh ? 0 : 1]}<select disabled={locked} value={binding.profileId ?? ""}
+  return <label>{title ?? aiRoleNames[role][zh ? 0 : 1]}<select disabled={locked} value={binding.profileId ?? ""}
     onChange={event => bindRole(binding, event.target.value || null)}>
     <option value="">{title ? (zh ? "跟随默认模型" : "Use default model") : (zh ? "未分配" : "Unassigned")}</option>
     {unavailable && <option value={binding.profileId!} disabled>{assigned ? label(assigned) : (zh ? "配置" : "Profile")}{zh ? "（不可用）" : " (unavailable)"}</option>}

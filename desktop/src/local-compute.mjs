@@ -21,10 +21,11 @@ import { cpus, freemem, platform, totalmem } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { ocrContract, probeWindowsOcr } from "./windows-ocr.mjs";
+import { ocrContract, ocrServicesContract, probeWindowsOcr } from "./windows-ocr.mjs";
 import { localOfficeEngine } from "./office-pdf.mjs";
 
-const { hasMachinePageText, hasSearchableOcrPage } = await ocrContract();
+const { chosenOcrService, hasMachinePageText, hasSearchableOcrPage } = await ocrContract();
+const { isOcrServiceEngine, ocrServiceEngine, validOcrServicePage } = await ocrServicesContract();
 const here = dirname(fileURLToPath(import.meta.url));
 const maxReportBooks = 64; // Desktop OCR run envelope, independent of the durable text store.
 const ocrWindowPages = 500;
@@ -66,7 +67,7 @@ async function detectGpu() {
 function savedOcr(book, physicalPage, region) {
   if (region) return book?.ocrRegions?.find(row => row.page === physicalPage && Array.isArray(row.region) && row.region.length === region.length && row.region.every((n,i) => n === region[i]));
   return book?.ocrPages?.find(row => row.page === physicalPage &&
-    (row.engine === "windows_media_ocr" || pageModels.has(row.engine)));
+    (row.engine === "windows_media_ocr" || pageModels.has(row.engine) || isOcrServiceEngine(row.engine)));
 }
 
 function needsOcrReview(page) {
@@ -74,8 +75,9 @@ function needsOcrReview(page) {
     page.analysis?.regions?.some(region => region.review));
 }
 
-function sameOcrSettings(saved, strategy) {
-  if (!saved) return false;
+// A service whose model or address was changed since then counts as another one.
+function sameOcrSettings(saved, strategy, service) {
+  if (!saved || service && saved.service?.revision !== service.revision) return false;
   const previous = saved.strategy ?? { language: saved.language, engine: "auto", layout: "auto", direction: "auto" };
   return previous.language === strategy.language && previous.engine === strategy.engine &&
     previous.layout === strategy.layout && previous.direction === strategy.direction;
@@ -86,20 +88,20 @@ function pendingLayout(book) {
     (book.layoutThrough ?? 0) < book.pageCount && book.readerBookTask?.complete !== false;
 }
 
-function pendingOcrPages(book, strategy, approvedPages, afterPage = 0, attempt, sampled) {
+function pendingOcrPages(book, strategy, approvedPages, afterPage = 0, attempt, sampled, service, failed) {
   const previous = new Map((book.ocrPages ?? []).map(item => [item.page, item]));
   const approved = approvedPages && new Set(approvedPages);
   const all = strategy.scope === "all";
   const candidates = all ? book.pages.map(item => item.page) : book.missingTextPages;
   return candidates.filter(page => {
-    if (page <= afterPage || sampled?.includes(page) || (approved && !approved.has(page))) return false;
+    if (page <= afterPage && !failed?.includes(page) || sampled?.includes(page) || (approved && !approved.has(page))) return false;
     const prior = previous.get(page);
     if (prior?.correctedText !== undefined) return false;
     const missingText = !prior || !hasMachinePageText(prior.text);
     // A new human approval can retry a blank page. A resumed approval must preserve
     // its own empty checkpoints, including pages saved before an interruption.
     if (approved && attempt) return missingText && prior?.emptyAttempt !== attempt;
-    return all || (missingText && !sameOcrSettings(prior, strategy));
+    return all || (missingText && !sameOcrSettings(prior, strategy, service));
   });
 }
 
@@ -143,6 +145,9 @@ function ocrProgress(book) {
   }
   return {origin,accountId,checksum,source:{resourceId,sourceId,libraryId},pageCount,processedPages,pendingPages:untried.concat(empty)};
 }
+
+/** Pages taken from PDFs at the same time. */
+const nativePageReaders = 4;
 
 function bookMatchesGrant(book, grant, origin) {
   return grant?.source && book.key === grant.key && book.origin === origin && book.accountId === grant.accountId && book.checksum === grant.checksum
@@ -227,6 +232,10 @@ export class DesktopLocalCompute {
   #recoveringBooks = null;
   #nativeQueue = Promise.resolve();
   #readingNativePages = 0;
+  #nativePageQueue = [];
+  // The text of a verified original cannot change. The assistant rereads its sources before every step.
+  #nativePageTexts = new Map();
+  #savedPages = { epoch: -1, books: new Map() };
   #hardwareProbe;
   #ocrProbe;
   #closing = false;
@@ -356,9 +365,14 @@ export class DesktopLocalCompute {
         };
         void pending.readRange(message.begin, message.end).then(bytes => respond(Buffer.from(bytes).toString("base64")),
           () => respond(null)).catch(() => { /* Worker closed before the range arrived. */ });
-      } else if (message.type === "ocr_page" && pending.onPage || message.type === "ocr_decision" && pending.onDecision) {
+      } else if (message.type === "ocr_service" && pending.onService) {
+        const respond = result => {
+          if (this.#pendingJobs.get(message.jobId) === pending) this.#postToWorker(child, {type:"ocr_service_result",jobId:message.jobId,id:message.id,...result});
+        };
+        void pending.onService(message).catch(() => ({code:"service_unreachable"})).then(respond).catch(() => { /* Worker closed before the page arrived. */ });
+      } else if (message.type === "ocr_page" && pending.onPage || message.type === "ocr_page_failed" && pending.onFailure || message.type === "ocr_decision" && pending.onDecision) {
         const deciding = message.type === "ocr_decision";
-        void (deciding ? pending.onDecision : pending.onPage)(message).then(value => {
+        void (deciding ? pending.onDecision : message.type === "ocr_page_failed" ? pending.onFailure : pending.onPage)(message).then(value => {
           if (this.#pendingJobs.get(message.jobId) === pending) {
             this.#postToWorker(child, { jobId:message.jobId, page:message.page,
               ...(deciding ? {type:"ocr_decided",value} : {type:"page_saved",profile:value}) });
@@ -491,12 +505,25 @@ export class DesktopLocalCompute {
     }).finally(()=>signal?.removeEventListener("abort",abort));
   }
 
+  /** Several readers can ask at once. Each waits for its turn, since "busy" must never look like "no text". */
+  #nativePageTurn(signal) {
+    signal.throwIfAborted();
+    if (this.#readingNativePages < nativePageReaders) { this.#readingNativePages++; return; }
+    return new Promise((resolve, reject) => {
+      const waiting = () => { signal.removeEventListener("abort", leave); this.#readingNativePages++; resolve(); };
+      const leave = () => { this.#nativePageQueue = this.#nativePageQueue.filter(item => item !== waiting); reject(signal.reason); };
+      signal.addEventListener("abort", leave, { once: true });
+      this.#nativePageQueue.push(waiting);
+    });
+  }
+
+  /** The text layer of one page. Null when the page has none; an interrupted read throws. */
   async readNativeOriginalPage(original, physicalPage, requestSignal) {
-    if (this.#closing || this.#readingNativePages >= 4 || !Number.isSafeInteger(physicalPage) || physicalPage < 1 || physicalPage > 1000000) return null;
+    if (this.#closing || !Number.isSafeInteger(physicalPage) || physicalPage < 1 || physicalPage > 1000000) return null;
     const signal=AbortSignal.any([this.#session.signal,AbortSignal.timeout(30_000),...(requestSignal?[requestSignal]:[])]);
-    this.#readingNativePages++;
+    await this.#nativePageTurn(signal);
     try {
-      let input, readRange;
+      let input, readRange, known;
       if (typeof original.read === "function") {
         input = { remoteRanges: true, sizeBytes: original.size };
         readRange = (begin, end) => original.read(begin, end, signal);
@@ -504,14 +531,60 @@ export class DesktopLocalCompute {
         const verified = await this.originals.resolveVerifiedPathForCompute(original.key, signal);
         if (!verified || verified.accountId !== original.accountId || verified.binding !== original.binding || verified.checksum !== original.checksum ||
           verified.source.resourceId !== original.source.resourceId || verified.source.sourceId !== original.source.sourceId ||
-          (verified.source.libraryId ?? null) !== (original.source.libraryId ?? null)) return null;
+          (verified.source.libraryId ?? null) !== (original.source.libraryId ?? null)) throw new Error("source_unavailable");
         input = { pdfPath: verified.path, identity: verified.identity, sizeBytes: verified.size };
+        known = JSON.stringify([verified.path,verified.identity,verified.checksum,physicalPage]);
+        if (this.#nativePageTexts.has(known)) return this.#nativePageTexts.get(known);
       }
       const result = await this.#runSearchWork({type:"extract_native_page",physicalPage,...input}, signal, readRange);
-      const page=result.pages?.[0];
-      if (signal.aborted || page?.page!==physicalPage || typeof page.text!=="string" || !page.text.trim() || page.text.length>pageWindowLimit) return null;
+      signal.throwIfAborted();
+      const found=result.pages?.[0];
+      const page=found?.page===physicalPage && typeof found.text==="string" && found.text.trim() && found.text.length<=pageWindowLimit ? found : null;
+      if (known) {
+        this.#nativePageTexts.set(known,page);
+        if (this.#nativePageTexts.size>512) this.#nativePageTexts.delete(this.#nativePageTexts.keys().next().value);
+      }
       return page;
-    } finally {this.#readingNativePages--;}
+    } finally {
+      this.#readingNativePages--;
+      this.#nativePageQueue.shift()?.();
+    }
+  }
+
+  /** What was recognised or corrected on this computer for a page of a cached original. */
+  async #savedPage(entry, physicalPage) {
+    const epoch = this.#searchEpoch;
+    if (this.#savedPages.epoch !== epoch) this.#savedPages = { epoch, books: new Map() };
+    const { books } = this.#savedPages;
+    if (!books.has(entry.key)) {
+      if (books.size >= 16) books.delete(books.keys().next().value);
+      books.set(entry.key, this.#store.read([entry.key], false, ({ key, origin, accountId, checksum, source, ocrPages }) => ({
+        key, origin, accountId, checksum, source, ocrPages: new Map(ocrPages?.map(({ page, text, correctedText, truncated, analysis }) => [page,
+          { text, correctedText, truncated, ...(analysis?.supplementalRegions && { analysis: { supplementalRegions: true } }) }])) })));
+    }
+    let state;
+    try { state = await books.get(entry.key); }
+    catch (error) { books.delete(entry.key); throw error; }
+    return this.#findBook(state, entry)?.ocrPages.get(physicalPage);
+  }
+
+  /** A page as the assistant reads it. With correctionOnly, just the researcher's own correction of it. */
+  async readAgentPage(original, physicalPage, signal, correctionOnly = false) {
+    const { pageReading } = await import("./page-reading.mjs");
+    // The text of the PDF itself stays readable when the store of recognised pages cannot be opened.
+    const saved = typeof original.read === "function" ? undefined : await this.#savedPage(original, physicalPage).catch(() => undefined);
+    if (correctionOnly) return typeof saved?.correctedText === "string" ? pageReading(null, saved) : null;
+    return pageReading(await this.readNativeOriginalPage(original, physicalPage, signal), saved);
+  }
+
+  /** How many pages of a cached original have text on this computer, from its text layer or from recognition. */
+  async agentTextPages(entry) {
+    let count = null;
+    await this.#store.coverage([entry.key], (key, { origin, accountId, checksum, stats }) => {
+      if (bookMatchesGrant({ key, origin, accountId, checksum, source: stats }, entry, this.origin))
+        count = { pageCount: stats.pageCount, readable: stats.nonEmptyNativePages + stats.recognizedMissingPages };
+    });
+    return count;
   }
 
   resumeCachedBooks(accountId) {
@@ -856,20 +929,38 @@ export class DesktopLocalCompute {
         (correction === undefined && (native?.trim() ? !!nativePage.truncated : recognized?.truncated === true))};
   }
 
+  /** What is saved for an opened original: null before the first scan, undefined once the right to read it is gone. */
+  async #openedBook(handle) {
+    if (typeof handle !== "string" || !opaqueId.test(handle)) return undefined;
+    const grant = await this.originals.ocrAuthority(handle);
+    if (!grant) return undefined;
+    if (!grant.offline && !(await this.originals.validateSearchGrants(grant.binding, [grant.key])).includes(grant.key)) return undefined;
+    const { books } = await this.#store.read([grant.key]);
+    const book = books.find(item => item.key === grant.key && bookMatchesGrant(item, grant, this.origin));
+    const current = await this.offline.listForCurrentSession([grant.key]);
+    if (current.binding?.key !== grant.binding || !current.entries.some(entry => entry.key === grant.key) ||
+      !grant.current() || !await this.originals.ocrAuthority(handle)) return undefined;
+    return book ?? null;
+  }
+
+  /** Every recognised page of an opened original, corrections first, so that the reader can search and export a scanned book. */
+  async readBookOcr(handle) {
+    try {
+      const book = await this.#openedBook(handle);
+      if (book === undefined) return null;
+      return (book?.ocrPages ?? []).filter(row => savedOcr(book, row.page) === row)
+        .map(({ page, text, correctedText, analysis }) => ({ page, text: correctedText ?? text, ...(analysis?.supplementalRegions && { supplement: true }) }))
+        .filter(row => row.text.trim());
+    } catch { return null; }
+  }
+
   async readPageOcr(handle, physicalPage, region) {
     const unavailable = { state: "unavailable" };
-    if (typeof handle !== "string" || !opaqueId.test(handle) || !Number.isSafeInteger(physicalPage) || physicalPage < 1) return unavailable;
-    const signal=this.#session.signal;
+    if (!Number.isSafeInteger(physicalPage) || physicalPage < 1) return unavailable;
     try {
       if (region !== undefined && !(await ocrContract()).validReaderOcrRegion(region)) return unavailable;
-      const grant = await this.originals.ocrAuthority(handle);
-      if (!grant) return unavailable;
-      if (!grant.offline && !(await this.originals.validateSearchGrants(grant.binding, [grant.key])).includes(grant.key)) return unavailable;
-      const { books } = await this.#store.read([grant.key]);
-      const book = books.find(item => item.key === grant.key && bookMatchesGrant(item, grant, this.origin));
-      const current = await this.offline.listForCurrentSession([grant.key]);
-      if (current.binding?.key !== grant.binding || !current.entries.some(entry => entry.key === grant.key) ||
-        !grant.current() || !await this.originals.ocrAuthority(handle)) return unavailable;
+      const book = await this.#openedBook(handle);
+      if (book === undefined) return unavailable;
       if (!book || physicalPage > book.pageCount) return { state: "empty" };
       const savedRegions = !region && book.ocrRegions?.filter(row => row.page === physicalPage).map(row => row.region);
       const scopes = savedRegions && savedRegions.length ? { savedRegions } : {};
@@ -885,6 +976,7 @@ export class DesktopLocalCompute {
       });
       return { state: "ready", text, language, engineVersion, truncated, physicalPage, revision:result.revision ?? 1, ...scopes, ...recognition, ...(region && {region}),
         ...(pageModels.has(result.engine) && { engine: result.engine, modelVersion: result.modelVersion }),
+        ...(result.service && { engine: result.engine, modelVersion: result.modelVersion ?? null, service: result.service }),
         ...(geometry && { geometry }),
         ...(typeof result.correctedText === "string" && { correctedText:result.correctedText, correctedAt:result.correctedAt }) };
     } catch { return unavailable; }
@@ -1088,8 +1180,8 @@ export class DesktopLocalCompute {
 
   async listRetentionPages(key) {
     const context = await this.#retentionBook(key);
-    return context ? (context.book.ocrPages ?? []).filter(page => hasMachinePageText(page.text) && page.engine === "windows_media_ocr")
-      .map(({ page, language, engineVersion }) => ({ physicalPage: page, language, engineVersion })) : null;
+    return context ? (context.book.ocrPages ?? []).filter(page => hasMachinePageText(page.correctedText ?? page.text))
+      .map(({ page, language, engine, engineVersion, correctedText }) => ({ physicalPage: page, language, engine, engineVersion, ...(correctedText !== undefined && { corrected: true }) })) : null;
   }
 
   async uploadRetainedOcr(key, requestId) {
@@ -1107,7 +1199,7 @@ export class DesktopLocalCompute {
       const plan = await planResponse.json();
       if (!await this.offline.isCurrentBinding(binding.key)) return { ok: false, code: "session_changed" };
       if (plan?.id !== requestId || (plan.state !== "approved" && plan.state !== "stored") || plan.resourceId !== entry.source.resourceId ||
-        plan.sourceId !== entry.source.sourceId || plan.engine !== "windows_media_ocr" || !Array.isArray(plan.physicalPages) ||
+        plan.sourceId !== entry.source.sourceId || !Array.isArray(plan.physicalPages) ||
         plan.physicalPages.length < 1 || plan.physicalPages.length > 32) return { ok: false, code: "approval_unavailable" };
       if (plan.state === "stored") return { ok: true };
       const currentKeys = await this.originals.validateSearchGrants(binding.key, [key],{signal});
@@ -1118,10 +1210,13 @@ export class DesktopLocalCompute {
       const pages = [];
       for (const physicalPage of plan.physicalPages) {
         const saved = byPage.get(physicalPage);
-        if (!saved || !hasMachinePageText(saved.text) || saved.engine !== plan.engine || saved.language !== plan.language || saved.engineVersion !== plan.engineVersion) {
+        // The text of the backup is what the researcher sees: the own correction where there is one.
+        const text = saved?.correctedText ?? saved?.text;
+        if (!hasMachinePageText(text) || saved.engine !== plan.engine || saved.language !== plan.language || saved.engineVersion !== plan.engineVersion ||
+          (saved.correctedText !== undefined) !== !!plan.correctedPages?.includes(physicalPage)) {
           return { ok: false, code: "local_pages_missing" };
         }
-        pages.push({ physicalPage, text: saved.text, truncated: saved.truncated });
+        pages.push({ physicalPage, text, truncated: saved.correctedText === undefined && !!saved.truncated });
       }
       const sent = await this.offline.session.fetch(url + "/upload", {
         ...options, method: "POST",
@@ -1238,7 +1333,7 @@ export class DesktopLocalCompute {
     return true;
   }
 
-  async recognizeReaderBook(handle, input, plan) {
+  async recognizeReaderBook(handle, input, plan, openService) {
     if (typeof handle !== "string" || !opaqueId.test(handle)) {
       return { ok: false, code: "invalid_input" };
     }
@@ -1257,14 +1352,14 @@ export class DesktopLocalCompute {
           throw new Error("source_unavailable");
         }
       };
-      const result = await this.recognizeMissing(grant.key, input, undefined, signal, recheck, { grant, current, plan });
+      const result = await this.recognizeMissing(grant.key, input, undefined, signal, recheck, { grant, current, plan, openService });
       if (signal.aborted) return { ok: false, code: "aborted" };
       return result.ok && !await current() ? { ok: false, code: "source_unavailable" } : result;
     } catch { return { ok: false, code: signal.aborted ? "aborted" : "source_unavailable" }; }
     finally { this.#readerBook = null; }
   }
 
-  async recognizeMissing(key, input, approvedPages, stopSignal, recheckApproval, { grant, current, attempt, onProgress, plan, batchId } = {}) {
+  async recognizeMissing(key, input, approvedPages, stopSignal, recheckApproval, { grant, current, attempt, onProgress, plan, batchId, openService } = {}) {
     if (typeof key !== "string" || !keyPattern.test(key)) {
       return { ok: false, code: "invalid_input" };
     }
@@ -1277,6 +1372,9 @@ export class DesktopLocalCompute {
       const strategy = (await ocrContract()).desktopOcrStrategy(input, "missing");
       signal.throwIfAborted();
       if (!strategy || (!reader && strategy.scope === "all")) return { ok: false, code: "invalid_input" };
+      const service = await this.#openService(strategy, openService);
+      if (service?.code) return { ok: false, code: service.code };
+      signal.throwIfAborted();
       if (reader) reader = { ...reader, strategy };
       if (this.#automaticExtraction && await this.#waitForAutomaticExtraction(signal)) return { ok: false, code: "busy" };
       signal.throwIfAborted();
@@ -1303,7 +1401,7 @@ export class DesktopLocalCompute {
       const task = reader && book.readerBookTask;
       const resume = task && !task.complete && task.strategy.scope === strategy.scope && sameOcrSettings(task, strategy);
       const throughPage = resume ? task.throughPage : 0;
-      const pages = pendingOcrPages(book, strategy, approvedPages, throughPage, attempt, resume ? task.sampled : undefined);
+      const pages = pendingOcrPages(book, strategy, approvedPages, throughPage, attempt, resume ? task.sampled : undefined, service, resume ? task.failed : undefined);
       if (!await this.offline.isCurrentBinding(verified.binding)) return { ok: false, code: "session_changed" };
       if (this.#closing || signal.aborted) return { ok: false, code: "aborted" };
       if (reader && (!resume || !pages.length)) {
@@ -1319,16 +1417,28 @@ export class DesktopLocalCompute {
         if (!saved) return { ok: false, code: signal.aborted ? "aborted" : "storage_unavailable" };
       }
       if (pages.length === 0) return { ok: true, coverage: this.#projectCoverage(book, !!reader) };
-      const engine = (await this.probeCapabilities(false, "ocr")).engines.find(item => item.id === "windows_media_ocr");
-      if (engine?.status !== "ready") return { ok: false, code: "engine_unavailable" };
-      if (strategy.language !== "auto" && !engine.languages.includes(strategy.language)) return { ok: false, code: "language_unavailable" };
+      const blocked = service ? null : await this.#windowsOcrProblem(strategy.language);
+      if (blocked) return { ok: false, code: blocked };
       signal.throwIfAborted();
-      return await this.#recognize(verified, strategy, book, pages, undefined, undefined, stopSignal, recheckApproval, reader, { attempt, onProgress, plan, approvedPages, batchId });
+      return await this.#recognize(verified, strategy, book, pages, undefined, undefined, stopSignal, recheckApproval, reader, { attempt, onProgress, plan, approvedPages, batchId, service });
     } catch { return { ok: false, code: signal.aborted ? "aborted" : "source_unavailable" }; }
     finally { this.#manualExtraction = false; }
   }
 
-  async recognizeReaderPage(handle, physicalPage, input, region, plan) {
+  async #windowsOcrProblem(language) {
+    const engine = (await this.probeCapabilities(false, "ocr")).engines.find(item => item.id === "windows_media_ocr");
+    if (engine?.status !== "ready") return "engine_unavailable";
+    return language !== "auto" && !engine.languages.includes(language) ? "language_unavailable" : null;
+  }
+
+  // The service chosen for a job, checked and approved by the researcher before the first page (local-core-host.mjs).
+  async #openService(strategy, openService) {
+    const id = chosenOcrService(strategy.engine);
+    if (!id) return null;
+    return await openService?.(id) ?? { code: "service_missing" };
+  }
+
+  async recognizeReaderPage(handle, physicalPage, input, region, plan, openService) {
     if (typeof handle !== "string" || !opaqueId.test(handle) || !Number.isSafeInteger(physicalPage) || physicalPage < 1)
       return { ok: false, code: "invalid_input" };
     if (this.#closing) return { ok: false, code: "aborted" };
@@ -1341,6 +1451,9 @@ export class DesktopLocalCompute {
       signal.throwIfAborted();
       const strategy = desktopOcrStrategy(input, region ? "region" : "page");
       if (!strategy || (region !== undefined && !validReaderOcrRegion(region))) return { ok: false, code: "invalid_input" };
+      const service = await this.#openService(strategy, openService);
+      if (service?.code) return { ok: false, code: service.code };
+      signal.throwIfAborted();
       if (this.#automaticExtraction && await this.#waitForAutomaticExtraction(signal)) return { ok: false, code: "busy" };
       signal.throwIfAborted();
       const grant = await this.originals.ocrAuthority(handle);
@@ -1355,20 +1468,21 @@ export class DesktopLocalCompute {
       if (book && physicalPage > book.pageCount) return { ok: false, code: "invalid_input" };
       const prior = savedOcr(book, physicalPage, region);
       if (region && !prior && (book?.ocrRegions ?? []).filter(row => row.page === physicalPage).length >= 32) return { ok:false, code:"limit_exceeded" };
-      if (prior?.correctedText !== undefined || (!prior?.analysis?.supplementalRegions && sameOcrSettings(prior, strategy))) return { ok: true };
-      const engine = (await this.probeCapabilities(false, "ocr")).engines.find(item => item.id === "windows_media_ocr");
-      if (engine?.status !== "ready") return { ok: false, code: "engine_unavailable" };
-      if (strategy.language !== "auto" && !engine.languages.includes(strategy.language)) return { ok: false, code: "language_unavailable" };
+      // The local engines give the same answer again. A service may not, and somebody who asks once more wants it read once more.
+      if (prior?.correctedText !== undefined || (!service && !prior?.analysis?.supplementalRegions && sameOcrSettings(prior, strategy))) return { ok: true };
+      const blocked = service ? null : await this.#windowsOcrProblem(strategy.language);
+      if (blocked) return { ok: false, code: blocked };
       if (!await current() || signal.aborted || this.#closing) return { ok: false, code: "source_unavailable" };
-      const result = await this.#recognize(verified, strategy, book, [physicalPage], current, region, undefined, undefined, undefined, { plan });
+      const result = await this.#recognize(verified, strategy, book, [physicalPage], current, region, undefined, undefined, undefined, { plan, service });
       return result.ok ? { ok: true } : result;
     } catch { return { ok: false, code: signal.aborted ? "aborted" : "source_unavailable" }; }
     finally { this.#manualExtraction = false; }
   }
 
-  async #recognize(verified, strategy, book, pages, readerCurrent, region, stopSignal, recheckApproval, reader, { attempt, onProgress, plan, approvedPages, batchId } = {}) {
+  async #recognize(verified, strategy, book, pages, readerCurrent, region, stopSignal, recheckApproval, reader, { attempt, onProgress, plan, approvedPages, batchId, service } = {}) {
     const { language } = strategy;
-    const adaptive = !readerCurrent && language === "auto";
+    // Samples, profiles and planning choose between the local engines. A service reads every page the same way.
+    const adaptive = !readerCurrent && language === "auto" && !service;
     const resumed = adaptive ? resumeBookSamples(book, pages, strategy, approvedPages) : undefined;
     const samples = resumed?.remaining ?? (adaptive ? sampleBookPages(book, pages, reader && book.readerBookTask, strategy.scope) : []);
     const completedSamples = [...(resumed?.completed ?? [])];
@@ -1378,6 +1492,7 @@ export class DesktopLocalCompute {
       resourceId: verified.source.resourceId, sourceId: verified.source.sourceId, state: "running",
       processedPages: 0, nonEmptyPages: 0, missingCount: pages.length, totalBytesRead: 0,
       startedAt: new Date().toISOString(), finishedAt: null, errorCode: null };
+    let failedPages = 0, failure = null;
     const controller = new AbortController();
     const finished = Promise.withResolvers();
     if (this.#jobs.size >= 20) this.#jobs.delete(this.#jobs.keys().next().value);
@@ -1387,7 +1502,7 @@ export class DesktopLocalCompute {
     if (stopSignal?.aborted) stop();
     else stopSignal?.addEventListener("abort", stop, { once: true });
     const progress = () => {
-      const counts = { saved: state.processedPages, total: pages.length };
+      const counts = { saved: state.processedPages - failedPages, total: pages.length, ...(failedPages && { failed: failedPages }) };
       this.onOcrProgress?.(counts);
       onProgress?.(counts);
     };
@@ -1397,15 +1512,24 @@ export class DesktopLocalCompute {
     // observations. No cached corrections, file paths or account identifiers.
     const planning = !!plan && language === "auto" && strategy.engine === "auto" && !region?.[4];
     let unavailable = false;
+    const granted = async () => {
+      if (controller.signal.aborted || !await this.offline.isCurrentBinding(verified.binding)) return false;
+      if (readerCurrent && !await readerCurrent() || reader && !await reader.current()) return false;
+      const {binding,entries} = await this.offline.listForCurrentSession([verified.key]);
+      return binding?.key === verified.binding && entries.some(item => item.key === verified.key &&
+        item.accountId === verified.accountId && item.checksum === verified.checksum);
+    };
+    // Each page of the job goes out at most once per run, and only while the original may still be read.
+    const sent = new Set(), waiting = new AbortController();
+    const onService = async ({page,image,width,height}) => {
+      if (!service || sent.has(page) || !pages.includes(page) || typeof image !== "string") return {code:"invalid_result"};
+      sent.add(page);
+      const reply = await service.read({bytes:image,width,height,language}, granted, AbortSignal.any([controller.signal,waiting.signal]));
+      if (reply?.ok !== true) return {code:typeof reply?.code === "string" ? reply.code : "service_reply"};
+      return validOcrServicePage(reply.page) ? {page:reply.page} : {code:"service_reply"};
+    };
     const onDecision = async ({page,request}) => {
       if (!planning || unavailable || page !== pages[state.processedPages]) return null;
-      const granted = async () => {
-        if (controller.signal.aborted || !await this.offline.isCurrentBinding(verified.binding)) return false;
-        if (readerCurrent && !await readerCurrent() || reader && !await reader.current()) return false;
-        const {binding,entries} = await this.offline.listForCurrentSession([verified.key]);
-        return binding?.key === verified.binding && entries.some(item => item.key === verified.key &&
-          item.accountId === verified.accountId && item.checksum === verified.checksum);
-      };
       if (!await granted()) throw Object.assign(Error("source_unavailable"),{code:"source_unavailable"});
       const reply = await plan(verified.binding,verified.accountId,request,granted,controller.signal);
       if (!reply) unavailable = true;
@@ -1419,7 +1543,8 @@ export class DesktopLocalCompute {
       const paddle = pageModels.get(message.engine);
       const allowedPaddle = region?.[4] && strategy.layout !== "horizontal" ? message.engine === chineseModel && (language === "auto" || language.startsWith("zh-")) && [...message.text].length === region[4]
         : language === "auto" && message.analysis?.engine === message.engine && message.analysis?.regions?.length > 0;
-      if (message.engine !== undefined && (!paddle || strategy.engine !== "auto" || !allowedPaddle || message.engineVersion !== "3.7.0")) {
+      const served = !!service && message.engine === ocrServiceEngine(service.kind) && message.analysis?.engine === message.engine;
+      if (service ? !served : message.engine !== undefined && (!paddle || strategy.engine !== "auto" || !allowedPaddle || message.engineVersion !== "3.7.0")) {
         throw Object.assign(new Error("invalid_result"), { code: "invalid_result" });
       }
       const detected = message.language ?? "und";
@@ -1433,6 +1558,7 @@ export class DesktopLocalCompute {
         ...(message.analysis && { analysis: message.analysis }),
         engine: message.engine ?? "windows_media_ocr", engineVersion: message.engineVersion,
         ...(paddle && { modelVersion: paddle.revision }),
+        ...(served && { modelVersion: message.modelVersion ?? (service.model || null), service: { id:service.id, name:service.name, host:service.host, revision:service.revision } }),
         ...(!region && message.geometry && { geometry: message.geometry }) };
       return {page,usable};
     };
@@ -1462,8 +1588,9 @@ export class DesktopLocalCompute {
           const task = current.readerBookTask;
           // Out-of-order samples never advance the contiguous resume cursor.
           const sampled = task.sampled ?? [];
-          current.readerBookTask = { strategy, throughPage: sampling ? task.throughPage : page.page,
-            complete: state.processedPages + 1 === pages.length,
+          const failed = task.failed?.filter(number => number !== page.page) ?? [];
+          current.readerBookTask = { strategy, throughPage: sampling ? task.throughPage : Math.max(task.throughPage, page.page),
+            complete: state.processedPages + 1 === pages.length && !failed.length, ...(failed.length && { failed }),
             ...(sampling || sampled.length ? { sampled:sampling ? [...sampled,page.page] : sampled } : {}) };
         }
         if (prior?.correctedText !== undefined) {
@@ -1584,6 +1711,25 @@ export class DesktopLocalCompute {
       progress();
       return adaptive ? book.ocrProfile : undefined;
     };
+    // The page stays open: nothing is saved for it, and the next run asks for it again.
+    const onFailure = async ({page,code}) => {
+      if (page !== pages[state.processedPages] || typeof code !== "string" || !/^[a-z_]{1,40}$/u.test(code)) throw Object.assign(Error("invalid_result"), {code:"invalid_result"});
+      if (reader) {
+        const saved = await this.#store.update([verified.key], store => {
+          const current = this.#findBook(store, verified);
+          if (!current?.readerBookTask) return false;
+          const {failed = [], ...task} = current.readerBookTask;
+          current.readerBookTask = {...task, throughPage:Math.max(task.throughPage, page), complete:false, failed:[...new Set([...failed,page])].sort((a,b) => a-b)};
+          book = current;
+          return true;
+        }, async () => !controller.signal.aborted && await reader.current() && await this.offline.isCurrentBinding(verified.binding));
+        if (!saved) throw Object.assign(new Error("source_unavailable"), { code: "source_unavailable" });
+      }
+      failure = code;
+      failedPages += 1;
+      state.processedPages += 1;
+      progress();
+    };
     try {
       if (!await this.offline.isCurrentBinding(verified.binding) || controller.signal.aborted) {
         return { ok: false, code: "aborted" };
@@ -1602,10 +1748,11 @@ export class DesktopLocalCompute {
         const worker = this.#ensureWorker();
         const window = pages.slice(offset, offset + ocrWindowPages);
         const result = await new Promise((resolve, reject) => {
-          this.#pendingJobs.set(jobId, { resolve, reject, onPage, onDecision });
+          this.#pendingJobs.set(jobId, { resolve, reject, onPage, onDecision, onService, onFailure });
           try {
             this.#postToWorker(worker, { type: "recognize_pages", jobId, pages: window, strategy, language, readerPage: !!readerCurrent,
-              planning, ...(adaptive && { profile:book.ocrProfile, samples }),
+              planning, ...(service && { service:{ engine:ocrServiceEngine(service.kind), lanes:service.local ? 2 : 4 } }),
+              ...(adaptive && { profile:book.ocrProfile, samples }),
               ...(planning && !offset && resumed && {
                 reviewableSamples:resumed.completed.filter(({page})=>needsOcrReview(savedOcr(book,page)))
                   .map(({page})=>sampleSources(page,savedOcr(book,page))),
@@ -1620,14 +1767,18 @@ export class DesktopLocalCompute {
       }
       if (!await this.offline.isCurrentBinding(verified.binding)) return { ok: false, code: "session_changed" };
       if (controller.signal.aborted) return { ok: false, code: "aborted" };
+      // Pages that failed on their own do not undo the others. Without a single success the reason is the result.
+      if (failedPages === pages.length) throw Object.assign(new Error(failure), { code: failure });
       state.state = "succeeded";
-      return { ok: true, coverage: this.#projectCoverage(book, !!reader) };
+      return { ok: true, coverage: this.#projectCoverage(book, !!reader), ...(failedPages && { failedPages, failure }) };
     } catch (error) {
       const code = typeof error?.code === "string" ? error.code : "internal_error";
       state.errorCode = code;
       state.state = code === "aborted" || code === "session_changed" ? "cancelled" : "failed";
       return { ok: false, code };
     } finally {
+      // Pages still on their way are of no use to anybody.
+      waiting.abort();
       if (state.state === "running") state.state = "cancelled";
       state.finishedAt = new Date().toISOString();
       stopSignal?.removeEventListener("abort", stop);
@@ -1706,7 +1857,9 @@ export class DesktopLocalCompute {
       ocrTextPages,
       recognizedMissingPages: ocrOnMissing.filter(hasSearchableOcrPage).length,
       ...(book.ocrPlanning && (!task || task.strategy.language === "auto" && task.strategy.engine === "auto") && {ocrPlanning:book.ocrPlanning}),
-      ...(task && { readerBookStrategy: task.strategy, remainingPages: task.complete ? 0 : pendingOcrPages(book, task.strategy, undefined, task.throughPage, undefined, task.sampled).length }),
+      ...(task && { readerBookStrategy: task.strategy,
+        remainingPages: task.complete ? 0 : pendingOcrPages(book, task.strategy, undefined, task.throughPage, undefined, task.sampled, undefined, task.failed).length,
+        ...(task.failed?.length && !task.complete && { failedPages: task.failed.length }) }),
       reviewPageCount: review.length,
       ...(fallbackPages && { fallbackPages }),
       ...(missingWindowsLanguages.size && { missingWindowsLanguages: [...missingWindowsLanguages] }),
@@ -1751,7 +1904,7 @@ export class DesktopLocalCompute {
       const { key, title, source, retention, pageCount, processedPages, nativeScanPending, truncatedPages } = book;
       return { key, title, source, retention, pageCount, processedPages, nativeScanPending, truncatedPages,
         pages: book.pages.map(({ page, text, truncated }) => ({ page, text, truncated })),
-        ocrPages: nativeOnly ? undefined : book.ocrPages?.map(searchOcrPage),
+        ocrPages: book.ocrPages?.map(searchOcrPage),
       };
     };
     const { books: eligible, versions } = await this.#store.read(allowed.keys(), false, project, capture)

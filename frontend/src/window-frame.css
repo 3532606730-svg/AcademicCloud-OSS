@@ -1,0 +1,9 @@
+/* Windows draws only its three buttons. They keep their place at the right end of the row. */
+html[data-window-frame] { --window-row: 40px; --window-buttons: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw)); }
+html[data-window-frame] .workstation-titlebar { padding-inline-end: var(--window-buttons); -webkit-app-region: drag; }
+html[data-window-frame] .workstation-titlebar :is(button, input, a, [role="tab"], .workbench-document-tab) { -webkit-app-region: no-drag; }
+/* A moving region takes clicks even below a dialog. */
+html[data-window-frame]:has(dialog[open], [aria-modal="true"]) .workstation-titlebar { -webkit-app-region: no-drag; }
+html[data-window-frame] body:not(:has(.workstation-titlebar)) { box-sizing: border-box; padding-top: var(--window-row); }
+html[data-window-frame] body:not(:has(.workstation-titlebar))::before { content: ""; position: fixed; inset: 0 0 auto; height: var(--window-row); -webkit-app-region: drag; }
+html[data-window-frame] body:not(:has(.workstation-titlebar)) :is(.login-shell, .centered-shell) { min-height: calc(100svh - var(--window-row)); }

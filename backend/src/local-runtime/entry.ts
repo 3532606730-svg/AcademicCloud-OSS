@@ -8,10 +8,14 @@ import { currentResearchRunSignal } from "../research-agent/run-executor.js";
 if (!process.send || process.versions.node.split(".")[0] !== "24") throw new Error("device_core_requires_node24_ipc");
 type Workstation = Awaited<ReturnType<typeof openLocalWorkstation>>;
 let workstation: Workstation | undefined;
-let busy = false;
+/** Requests under way. The host decides their order; here they run side by side like those of any web server. */
+let active = 0;
+let opening = false;
 let stopped = false;
 let nonce = 0;
 let decision: { id:string; controller:AbortController } | undefined;
+/** Pages on their way to a recognition service. They wait for an outside answer and hold nothing else up. */
+const servicePages = new Map<string, AbortController>();
 const pendingHost = new Map<number, (value: unknown) => void>();
 function requestHost(type:string, accountId?:string, kind?:string, input?:unknown, signal = currentResearchRunSignal()): Promise<unknown> {
   if (stopped || !process.connected || signal?.aborted) return Promise.resolve(null);
@@ -22,8 +26,9 @@ const isCurrent = async () => await requestHost("authorize-model") === true;
 process.once("disconnect", () => {
   stopped = true;
   decision?.controller.abort();
+  for (const page of servicePages.values()) page.abort();
   for (const finish of pendingHost.values()) finish(null);
-  if (!busy) void workstation?.close();
+  if (!active) void workstation?.close();
 });
 
 process.on("message", async raw => {
@@ -57,19 +62,37 @@ process.on("message", async raw => {
     respond({ok:true,value:!!match});
     return;
   }
-  if (busy) { respond({ ok: false, code: "device_core_busy" }); return; }
-  busy = true;
+  if (msg.action === "ocr-service-cancel") {
+    servicePages.get((msg.input as {pageId?:string} | undefined)?.pageId ?? "")?.abort();
+    respond({ok:true,value:true});
+    return;
+  }
+  if (msg.action === "ocr-service-page" && workstation) {
+    const { pageId, ...input } = msg.input as { pageId: string } & Parameters<Workstation["readWithService"]>[0];
+    if (typeof pageId !== "string" || !/^[a-f0-9-]{36}$/iu.test(pageId) || servicePages.has(pageId) || servicePages.size >= 16) { respond({ok:false}); return; }
+    const controller = new AbortController();
+    servicePages.set(pageId, controller);
+    try { respond({ok:true,value:await workstation.readWithService(input, controller.signal)}); }
+    catch { respond({ok:false,code:"device_core_unavailable"}); }
+    finally { servicePages.delete(pageId); }
+    return;
+  }
+  const deciding = msg.action === "ocr-decision" || msg.action === "ocr-review";
+  if (active >= 64 || opening || (deciding && decision)) { respond({ ok: false, code: "device_core_busy" }); return; }
+  active++;
   try {
     let value: unknown;
     if (msg.action === "open" && !workstation) {
+      opening = true;
       workstation = await openLocalWorkstation(msg.input as Parameters<typeof openLocalWorkstation>[0], {
         onUpgrade: () => respond({type:"upgrade-started"}),
         isCurrent, readDirectory: (id, includeMatrix, refresh) => requestHost("get-directory", id, includeMatrix ? "capability-matrix" : "directory", refresh===true),
         deviceEvidence: (id,kind,input) => requestHost("get-device-evidence",id,kind,input)});
       value = true;
     } else if (msg.action === "status" && workstation) value = await workstation.status();
+    else if (msg.action === "model-policies" && workstation) value = workstation.setModelPolicies(msg.input);
     else if (msg.action === "request" && workstation) value = await workstation.request(msg.input);
-    else if ((msg.action === "ocr-decision" || msg.action === "ocr-review") && workstation) {
+    else if (deciding && workstation) {
       const input = msg.input as Parameters<Workstation["ocrDecision"]>[0] & {decisionId:string};
       if (typeof input?.decisionId !== "string" || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/iu.test(input.decisionId))
         throw new Error("invalid_decision_id");
@@ -119,7 +142,8 @@ process.on("message", async raw => {
     respond({ ok: false, code });
   }
   finally {
-    busy = false;
-    if (stopped) await workstation?.close().catch(() => {});
+    active--;
+    if (msg.action === "open") opening = false;
+    if (stopped && !active) await workstation?.close().catch(() => {});
   }
 });

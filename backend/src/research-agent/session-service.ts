@@ -39,6 +39,8 @@ export interface VerifiedReaderPage { resourceId: string; sourceId: string; phys
 type ReadPage = VerifiedReaderPage & { title?: string };
 export interface ReadPageBatch {
   pages: ReadPage[];
+  /** Pages of this part that the answer read and that cannot be opened or checked now. */
+  unverified?: number;
   precedingPage?: ReadPage;
   nextOffset: number | null;
   previousOffset: number | null;
@@ -96,7 +98,7 @@ export class ResearchSessionService {
     discussionLookup?: import("./named-discussion-tool.js").DiscussionLookup;
     /** The runtime that executes claimed runs (ADR-070); without one, runs stay queued. */
     dispatcher?: Pick<ResearchRunDispatcher, "dispatch" | "resume" | "abort" | "isActive"> & Partial<Pick<ResearchRunDispatcher, "available" | "requestPause" | "pauseRequested">>;
-    provider?: Pick<ResearchProviderService, "thinkingAvailability"> & Partial<Pick<ResearchProviderService, "modelQueued">>;
+    provider?: Pick<ResearchProviderService, "thinkingAvailability"> & Partial<Pick<ResearchProviderService, "modelQueued" | "modelResend">>;
     /** ADR-072: the text of a running run's current streamed step. */
     drafts?: Pick<ResearchDraftStore, "view">;
     reasoning?: import("./model-reasoning.js").ResearchModelReasoning;
@@ -353,7 +355,7 @@ export class ResearchSessionService {
    * Reconnect: the run state, its private output snapshot and events after the client's cursor. Replay never reopens execution of a
    * started run; a run left behind by a stopped process is reconciled first, so its expired lease shows as paused rather than running.
    */
-  runSnapshot(p: ResearchAgentPrincipal, runId: string, afterSequence: number, includeTemporary = false): { run: AgentRunState & { pauseRequested?: true; modelQueued?: true }; output: { turnId: string; content: string; state: string };
+  runSnapshot(p: ResearchAgentPrincipal, runId: string, afterSequence: number, includeTemporary = false): { run: AgentRunState & { pauseRequested?: true; modelQueued?: true; modelRetry?: "busy" | "unreachable" }; output: { turnId: string; content: string; state: string };
     savedSearch?: import("./deep-research-service.js").SavedSearchContext | null;
     draft: ResearchDraftView | null; events: RunEvent[]; modelReasoningSteps?:number; modelActivitySteps?:number; temporaryUntil?: string; verifiedReaderPage?: VerifiedReaderPage; readerAnswerIssue?: ReaderAnswerIssue; failureDetail?: RunFailureDetail } {
     if (!Number.isSafeInteger(afterSequence) || afterSequence < 0) fail("invalid_input");
@@ -395,8 +397,9 @@ export class ResearchSessionService {
       const modelActivitySteps=this.deps.reasoning?.activityCount(p,run) ?? 0;
       const pausing = run.status === "running" && this.deps.dispatcher?.pauseRequested?.(runId, run.leaseEpoch);
       const queued = run.status === "running" && this.deps.provider?.modelQueued?.(p.accountId, runId, run.leaseEpoch);
+      const retry = run.status === "running" && !queued && this.deps.provider?.modelResend?.(runId, run.leaseEpoch);
       const {savedSearchId, researchProjectId} = run.envelope.workspace.navigation;
-      return { run: pausing ? { ...run, pauseRequested: true } : queued ? { ...run, modelQueued: true } : run, ...(modelReasoningSteps && {modelReasoningSteps}), output: { ...output, content: run.envelope.devicePageOcr && !temporary ? "" : answer.content }, draft, events,
+      return { run: pausing ? { ...run, pauseRequested: true } : queued ? { ...run, modelQueued: true } : retry ? { ...run, modelRetry: retry } : run, ...(modelReasoningSteps && {modelReasoningSteps}), output: { ...output, content: run.envelope.devicePageOcr && !temporary ? "" : answer.content }, draft, events,
         ...(savedSearchId && {savedSearch: this.deps.deepResearch?.savedSearchContext(p.accountId, savedSearchId, researchProjectId ?? null) ?? null}),
         ...(modelActivitySteps && {modelActivitySteps}),
         ...(temporary && Number.isFinite(temporary.expiresAt) ? { temporaryUntil: new Date(temporary.expiresAt).toISOString() } : {}),
@@ -472,16 +475,17 @@ export class ResearchSessionService {
     const locators = this.deps.store.readPageLocators(p, runId, start, limit + 1 + (offset - start));
     const previous = offset > 0 ? locators.shift() : undefined;
     const pages: ReadPageBatch["pages"] = [];
+    let unverified = 0;
     for (const locator of locators.slice(0, limit)) {
       const verified = await this.verifiedCitation(p, runId, locator, true);
-      if (verified) pages.push({ ...verified.page, ...(verified.title && {title:verified.title}) });
+      if (verified) pages.push({ ...verified.page, ...(verified.title && {title:verified.title}) }); else unverified++;
     }
     const first = pages[0];
     const preceding = previous && first && previous.resourceId === first.resourceId &&
       previous.sourceId === first.sourceId && previous.physicalPage + 1 === first.physicalPage
       ? await this.verifiedCitation(p, runId, previous, true) : null;
     this.deps.store.load(p, runId);
-    return { pages, ...(preceding && { precedingPage: preceding.page }),
+    return { pages, ...(unverified && { unverified }), ...(preceding && { precedingPage: preceding.page }),
       nextOffset: locators.length > limit ? offset + limit : null, previousOffset: offset > 0 ? Math.max(0, offset - limit) : null };
   }
 

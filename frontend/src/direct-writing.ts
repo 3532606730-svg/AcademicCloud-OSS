@@ -1,0 +1,24 @@
+import type { AgentDecision } from "./agent-session.ts";
+import { useDesktopPreference, writeDesktopPreference } from "./desktop-preference-state.ts";
+
+// Changes to the researcher's own drafts, notes and cards. All of them can be undone from the change history. Whatever is shared,
+// leaves the computer, costs money or touches the records of the Library keeps its question.
+const OWN_WRITING = new Set(["patch_manuscript_text", "insert_manuscript_footnote", "create_evidence_card", "link_project_source",
+  "import_bibliography_records", "save_project_memory_entry", "save_document_page_mapping", "save_document_translation",
+  "revise_document_translation", "record_history_entity", "record_history_relation", "record_timeline_event", "save_glossary_term",
+  "create_scholarly_link", "save_classical_transcription", "save_argument_claim", "undo_change_history_entry"]);
+
+/** Core still checks and records each of these confirmations; the setting only spares the researcher the click. */
+export function isOwnWriting(decision: AgentDecision): boolean {
+  if (decision.approvalState !== "pending" || decision.deviceOnly || decision.clientExecution || decision.directCatalogueCommit) return false;
+  const after = decision.proposal.after;
+  if (!after || typeof after !== "object" || Array.isArray(after)) return false;
+  const { action, toolName, wordReviewChange } = after as Record<string, unknown>;
+  const name = action === "v1_workstation_write" || action === "scholarly_v2_write" ? toolName : action;
+  return typeof name === "string" && OWN_WRITING.has(name) && !wordReviewChange;
+}
+
+const key = (accountId: string) => `assistant-direct-writing:${accountId}`;
+/** Off unless this account turned it on, on this computer. */
+export const useDirectWriting = (accountId: string) => useDesktopPreference(key(accountId), "off") === "on";
+export const setDirectWriting = (accountId: string, on: boolean) => writeDesktopPreference(key(accountId), on ? "on" : "off");

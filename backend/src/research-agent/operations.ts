@@ -1,4 +1,4 @@
-import { wordReviewTime, type ManuscriptTocSettings } from "@academiccloud/compute-contracts/manuscript-types";
+import { manuscriptBlockRuns, wordReviewTime, type ManuscriptTocSettings } from "@academiccloud/compute-contracts/manuscript-types";
 import type { TranslationScopeKind } from "../workspace/reader-scholarly-service.js";
 import { verifiedPageQuote } from "./quote-normalization.js";
 import { SHARED_REVIEW_WRITES } from "./shared-review.js";
@@ -30,6 +30,8 @@ import { editManuscript, isNoteSizeEdit, manuscriptEdits, type ManuscriptEdit } 
 import { isReviewEdit, type ReviewStamp } from "../manuscripts/word-review-edits.js";
 import { usesV46Tools, usesV40Tools, usesStructuredEdits } from "./research-instructions.js";
 import { ManuscriptError, normalizeFilelessBibliography } from "../manuscripts/validation.js";
+import { placeManuscriptNote, withoutNoteMarks } from "../manuscripts/text-edits.js";
+import type { RefusalReason } from "./refusal-reasons.js";
 import { MetadataError, normalizeMetadataInput, reviewedContainerTitle, reviewedBibliography, assertClearedTypeFields, assertReviewedMetadata, type CatalogueProfileWrite, type CanonicalMetadataService, type MetadataDetail } from "../metadata/metadata-service.js";
 import { AUTHORITY_ROLES_BY_TYPE, type CanonicalMetadataInput } from "../metadata/metadata.js";
 import type { Persistence } from "../persistence/contracts.js";
@@ -50,11 +52,11 @@ const OUTDATED: ReadonlySet<AgentErrorCode> = new Set(["version_conflict", "sour
 const ID = /^[A-Za-z0-9_-]{1,128}$/u, SHA = /^[a-f0-9]{64}$/u, VERSION = /^[A-Za-z0-9_-]{43}$/u;
 const TERMINAL = new Set(["completed", "partial", "failed", "cancelled", "expired"]);
 export class ResearchOperationError extends Error {
-  constructor(readonly code: AgentErrorCode) { super(code); this.name = "ResearchOperationError"; }
+  constructor(readonly code: AgentErrorCode, readonly reason?: RefusalReason) { super(code); this.name = "ResearchOperationError"; }
 }
 // The synchronous preflight validated the reviewed effect. The caller must send it outside SQLite.
 class DeviceWriteReady extends Error {}
-function fail(code: AgentErrorCode): never { throw new ResearchOperationError(code); }
+function fail(code: AgentErrorCode, reason?: RefusalReason): never { throw new ResearchOperationError(code, reason); }
 /** Models may write Windows line breaks. The document stores plain ones. */
 function plainLineBreaks(value: unknown): unknown {
   if (typeof value === "string") return value.replace(/\r\n?/gu, "\n");
@@ -176,7 +178,7 @@ type EvidenceCardCreateInput = EvidenceQuote & {
 };
 /** Append a verified footnote to a text block in the researcher's own private Manuscript with optimistic revision CAS. */
 type ManuscriptFootnoteInsertInput = { operation: "catalogue_patch"; workspaceWriteAction: "insert_manuscript_footnote"; libraryId: string | null; target: SourceVersion;
-  manuscriptId: string; expectedRevision: number; blockIndex: number; text: string; sourceLink: ManuscriptFootnoteSourceLink | null; changeSummary: string; evidenceReceiptIds: string[] };
+  manuscriptId: string; expectedRevision: number; blockIndex: number; afterText?: string; text: string; sourceLink: ManuscriptFootnoteSourceLink | null; changeSummary: string; evidenceReceiptIds: string[] };
 type ManuscriptTextPatchInput = { operation: "catalogue_patch"; workspaceWriteAction: "patch_manuscript_text"; libraryId: null; target: SourceVersion;
   manuscriptId: string; expectedRevision: number; changeSummary?: string; evidenceReceiptIds: string[] } & ({ edits: ManuscriptEdit[]; reviewStamp?:ReviewStamp } | { blockIndex: number; expectedText: string; replacementText: string });
 export type ResearchWorkspaceWriteInput = ProjectSourceLinkInput | EvidenceCardCreateInput | ManuscriptFootnoteInsertInput | ManuscriptTextPatchInput;
@@ -251,6 +253,14 @@ function requiresWorkspaceSources(input: ResearchWorkspaceWriteInput) {
   return input.workspaceWriteAction !== "patch_manuscript_text" || researchCardIds(input).length > 0;
 }
 
+/** Two rules span fields of an edit, so the published schema cannot name them. */
+function editRefusal(edits: unknown): RefusalReason | undefined {
+  if (!Array.isArray(edits)) return undefined;
+  const list = edits.filter((edit): edit is Record<string, unknown> => edit !== null && typeof edit === "object");
+  if (list.some(edit => (edit.op === "note_text" && edit.text === edit.expectedText) || (edit.op === "replace" && edit.replacementText === edit.expectedText))) return "nothing_to_change";
+  const notes = list.flatMap(edit => typeof edit.noteId === "string" ? [edit.noteId] : []);
+  return new Set(notes).size !== notes.length ? "note_twice" : list.length > 1 && list.some(edit => edit.target === "selection" || edit.op === "comment" || edit.op === "reply" || edit.op === "review") ? "send_alone" : undefined;
+}
 function manuscriptPatch(ms: ManuscriptDetailView, input: ManuscriptTextPatchInput, login:string|null, sources:ReadonlyMap<string,ResearchSource>) {
   if (ms.archivedAt !== null) return fail("not_found_or_forbidden");
   if (ms.revision !== input.expectedRevision) return fail("version_conflict");
@@ -432,7 +442,9 @@ function parse(value: unknown): OperationInput {
         if (rawObj.libraryId !== null) id(rawObj.libraryId);
         delete rawObj.libraryId;
       }
-      const v = exact(rawObj, [
+      const { afterText: place, ...note } = rawObj;
+      const afterText = place === undefined || place === null || place === "" ? undefined : boundedText(place, 40_000).replace(/\r\n?/gu, "\n");
+      const v = exact(note, [
         "operation", "workspaceWriteAction", "manuscriptId", "expectedRevision", "blockIndex",
         "text", "sourceLink", "changeSummary", "evidenceReceiptIds",
       ]);
@@ -456,6 +468,7 @@ function parse(value: unknown): OperationInput {
         manuscriptId,
         expectedRevision,
         blockIndex,
+        ...(afterText !== undefined && { afterText }),
         text,
         sourceLink,
         changeSummary,
@@ -469,7 +482,7 @@ function parse(value: unknown): OperationInput {
       if ("edits" in rawObj) {
         const v = exact(rawObj, ["operation", "workspaceWriteAction", "manuscriptId", "expectedRevision", "edits", "evidenceReceiptIds"]);
         const edits = manuscriptEdits.safeParse(plainLineBreaks(v.edits));
-        if (!edits.success) return fail("invalid_input");
+        if (!edits.success) return fail("invalid_input", editRefusal(v.edits));
         const manuscriptId = id(v.manuscriptId);
         return { operation: "catalogue_patch", workspaceWriteAction: action, libraryId: null, target: syntheticWorkspaceTarget(manuscriptId),
           manuscriptId, expectedRevision: integer(v.expectedRevision, 1), edits: edits.data, ...summary, evidenceReceiptIds: receipts(v.evidenceReceiptIds, true) };
@@ -479,7 +492,7 @@ function parse(value: unknown): OperationInput {
       const manuscriptId = id(v.manuscriptId), blockIndex = integer(v.blockIndex, 1);
       const expectedText = boundedText(v.expectedText, 40_000);
       const replacementText = boundedText(v.replacementText, 40_000).replace(/\r\n?/gu, "\n");
-      if (!expectedText.trim() || expectedText === replacementText) return fail("invalid_input");
+      if (!expectedText.trim() || expectedText === replacementText) return fail("invalid_input", expectedText.trim() ? "nothing_to_change" : undefined);
       return { operation: "catalogue_patch", workspaceWriteAction: action, libraryId: null, target: syntheticWorkspaceTarget(manuscriptId),
         manuscriptId, expectedRevision: integer(v.expectedRevision, 1), blockIndex, expectedText, replacementText, ...summary,
         evidenceReceiptIds: receipts(v.evidenceReceiptIds, true) };
@@ -880,6 +893,8 @@ export class ResearchAgentOperations {
   }
   private verifyEvidence(context: CoreExecutionContext | ResearchAgentPrincipal, run: AgentRunState, input: OperationInput, human: boolean, prepareQuote?: (witness: EvidenceQuote, quote: string) => void): SourceReadReceipt[] {
     if (isWorkstationWrite(input)) return [];
+    // Only a saved quotation rests on the pages it cites. Pages a model names beside a draft or project change decide nothing there.
+    if (isWorkspaceWrite(input) && (input.workspaceWriteAction !== "create_evidence_card" || !input.originalText.trim())) return [];
     let reads: OperationEvidenceRead[];
     try {
       reads = input.evidenceReceiptIds.map(receiptId => human ? this.evidence.revalidateForApproval(context as ResearchAgentPrincipal, run.envelope.runId, receiptId)
@@ -888,7 +903,7 @@ export class ResearchAgentOperations {
       if (error instanceof ResearchOperationError || error instanceof ResearchAgentStoreError) throw error;
       if (error && typeof error === "object" && "code" in error && typeof error.code === "string"
         && ["not_found_or_forbidden", "source_changed", "version_conflict", "context_unavailable", "tool_not_allowed", "invalid_input"].includes(error.code)) {
-        return fail(error.code as AgentErrorCode);
+        return fail(error.code as AgentErrorCode, error.code === "not_found_or_forbidden" ? "receipt_unknown" : undefined);
       }
       throw error;
     }
@@ -896,8 +911,7 @@ export class ResearchAgentOperations {
     const accountId = human ? (context as ResearchAgentPrincipal).accountId : (context as CoreExecutionContext).authenticatedAccountId;
     if (values.some((receipt, index) => receipt.contractVersion !== 1 || receipt.accountId !== accountId || receipt.runId !== run.envelope.runId ||
       receipt.id !== input.evidenceReceiptIds[index])) return fail("not_found_or_forbidden");
-    if (isWorkspaceWrite(input)) {
-      if (input.workspaceWriteAction !== "create_evidence_card" || !input.originalText.trim()) return [];
+    if (isWorkspaceWrite(input) && input.workspaceWriteAction === "create_evidence_card") {
       if (input.webReadId) {
         this.webQuote({accountId,authRevision:context.authRevision},run,input);
         return []; // A captured web quotation never receives a Library page receipt.
@@ -921,7 +935,7 @@ export class ResearchAgentOperations {
           && typeof text === "string"
           && (quote = verifiedPageQuote(text, witness.originalText)) !== undefined
         ));
-        if (!verified || quote === undefined) return fail("context_unavailable");
+        if (!verified || quote === undefined) return fail("context_unavailable", "quote_not_on_page");
         prepareQuote?.(witness, quote);
         return verified.receipt;
       });
@@ -1173,7 +1187,7 @@ export class ResearchAgentOperations {
         return this.researchSources(principal,run,actor,ms.projectId,input);
       }
     } catch (error) {
-      if (error instanceof ManuscriptError) return fail(error.code === "not_found" ? "not_found_or_forbidden" : error.code === "conflict" ? "version_conflict" : "invalid_input");
+      if (error instanceof ManuscriptError) return fail(error.code === "not_found" ? "not_found_or_forbidden" : error.code === "conflict" ? "version_conflict" : "invalid_input", error.reason);
       if (error instanceof MetadataError) return fail("not_found_or_forbidden");
       if (error instanceof ResearchProjectScopeError) return fail(error.code);
       throw error;
@@ -1298,7 +1312,8 @@ export class ResearchAgentOperations {
     }
     const index = ms.content.blocks.findIndex(block => block.id === passage.blockId), block = ms.content.blocks[index];
     // A replacement is guarded by its own quoted text. A note belongs to the sentence as it was reviewed.
-    if (!block || (input.workspaceWriteAction === "insert_manuscript_footnote" && !onlyOwnWrites && passageDigest(block) !== passage.textSha256)) return fail("version_conflict");
+    // Named words are looked up again when the note is written. Without them it belongs to the whole reviewed paragraph.
+    if (!block || (input.workspaceWriteAction === "insert_manuscript_footnote" && input.afterText === undefined && !onlyOwnWrites && passageDigest(block) !== passage.textSha256)) return fail("version_conflict");
     return { ...input, expectedRevision: ms.revision, blockIndex: index + 1 };
   }
   private current(principal: ResearchAgentPrincipal, run: AgentRunState, input: OperationInput, expected: boolean, stored?: Partial<PrivateProposal>): OperationPreview {
@@ -1438,7 +1453,7 @@ export class ResearchAgentOperations {
               }
               if (original?.type === "page_break" && original.section) sectionBreaks[edit.blockIndex] = original.section.kind;
             }
-            const requested = new Set(input.edits.flatMap(edit => edit.op === "note" ? [edit.noteId] : []));
+            const requested = new Set(input.edits.flatMap(edit => edit.op === "note" || edit.op === "remove_note" ? [edit.noteId] : []));
             const texts = new Set(input.edits.flatMap(edit => edit.op === "note_text" ? [edit.noteId] : []));
             const notes = Array.from(notePreviews(ms.content.blocks,requested,texts),item=>item.preview);
             return {
@@ -1451,6 +1466,7 @@ export class ResearchAgentOperations {
                   researchEvidence:Array.from(sources ?? [],([evidenceId,note]) => ({evidenceId,text:note.text,...(note.editionDigest && {editionDigest:note.editionDigest})}))}),
                 ...(result.referenceChanges && {referenceChanges:result.referenceChanges}),
                 ...(result.figureChanges && {figureChanges:result.figureChanges}),
+                ...(result.removals && {removals:result.removals}),
                 ...(result.noteSizeChanges && {noteSizeChanges:result.noteSizeChanges}), blockCount: result.content.blocks.length, contentSha256: result.digest }),
               recordVersion: null,
             };
@@ -1464,19 +1480,16 @@ export class ResearchAgentOperations {
         }
         const carried = expected && ms.revision !== input.expectedRevision ? this.carriedDraft(principal, run, ms, input, stored?.passage) : null;
         const targetBlock = ms.content.blocks[(carried ?? input).blockIndex - 1];
-        if (!targetBlock) return fail("invalid_input");
-        if (targetBlock.type !== "heading" && targetBlock.type !== "paragraph" && targetBlock.type !== "blockquote") {
-          return fail("invalid_input");
-        }
+        if (!targetBlock) return fail("invalid_input", "block_not_found");
+        placeManuscriptNote(targetBlock, { type: "footnote", id: "preview", text: input.text }, input.afterText);
         const sourceLink = this.workspaceFootnoteLink(principal, actor, ms.projectId, input.sourceLink);
         const edition = this.workspaceWrite.deviceLinks && sourceLink?.libraryId && sourceLink.fileId && sourceLink.sourceId
           ? this.workspaceWrite.resolveSource(principal,sourceLink.fileId,sourceLink.sourceId).source : null;
         if (carried && stored?.proposal) return { before: stored.proposal.before, recordVersion: null, after: asJson({ ...(stored.proposal.after as Record<string, Json>),
           sourceLink, ...(edition && { artifactId:edition.artifactId, artifactVersionId:edition.artifactVersionId }) }) };
-        const blockPreview = targetBlock.children
-          .map(node => (node.type === "text" ? node.text : `[注]`))
-          .join("")
-          .slice(0, 240);
+        const words = manuscriptBlockRuns(targetBlock).map(node => (node.type === "text" ? node.text : `[注]`)).join("");
+        const at = input.afterText === undefined ? 0 : Math.max(0, words.indexOf(withoutNoteMarks(input.afterText)) - 80);
+        const blockPreview = ((at ? "…" : "") + words.slice(at, at + 240)).toWellFormed();
         return {
           before: asJson({
             manuscriptId: ms.id,
@@ -1493,6 +1506,7 @@ export class ResearchAgentOperations {
             manuscriptTitle: ms.title,
             expectedRevision: ms.revision,
             blockIndex: input.blockIndex,
+            ...(input.afterText !== undefined && { afterText: withoutNoteMarks(input.afterText) }),
             footnoteText: input.text,
             sourceLink,
             ...(edition && { artifactId:edition.artifactId, artifactVersionId:edition.artifactVersionId }),
@@ -1648,7 +1662,7 @@ export class ResearchAgentOperations {
       return { before: asJson({ physicalPage: input.physicalPage, kind: result.correctedText !== null ? "corrected" : "machine", text: beforeText }),
         after: asJson({ physicalPage: input.physicalPage, kind: "corrected", text: input.correctedText }), recordVersion: null };
     } catch (error) {
-      if (error instanceof ManuscriptError) return fail(error.code === "conflict" ? "version_conflict" : error.code === "invalid_input" ? "invalid_input" : "not_found_or_forbidden");
+      if (error instanceof ManuscriptError) return fail(error.code === "conflict" ? "version_conflict" : error.code === "invalid_input" ? "invalid_input" : "not_found_or_forbidden", error.reason);
       if (error instanceof MetadataError) return fail(error.code === "concurrent_change" ? "version_conflict" : error.code === "invalid_input" ? "invalid_input" : "not_found_or_forbidden");
       if (error instanceof LocalOcrError) return fail(error.code === "concurrent_change" ? "version_conflict" : "not_found_or_forbidden");
       throw error;
@@ -2440,21 +2454,7 @@ export class ResearchAgentOperations {
             const sourceLink = this.workspaceFootnoteLink(principal, actor, ms.projectId, fnInput.sourceLink);
             const updatedBlocks = ms.content.blocks.map((block, index) => {
               if (index !== fnInput.blockIndex - 1) return block;
-              if (block.type !== "heading" && block.type !== "paragraph" && block.type !== "blockquote") {
-                return fail("version_conflict");
-              }
-              return {
-                ...block,
-                children: [
-                  ...block.children,
-                  {
-                    type: "footnote" as const,
-                    id: footnoteId,
-                    text: fnInput.text,
-                    ...(sourceLink ? { sourceLink } : {}),
-                  },
-                ],
-              };
+              return placeManuscriptNote(block, { type: "footnote", id: footnoteId, text: fnInput.text, ...(sourceLink ? { sourceLink } : {}) }, fnInput.afterText);
             });
             const updatedDoc: ManuscriptDocumentV1 = { ...ms.content, blocks: updatedBlocks };
             const saved = this.workspaceWrite.manuscripts.updateManuscript(actor, fnInput.manuscriptId, {
@@ -2505,7 +2505,7 @@ export class ResearchAgentOperations {
           outcome = { metadataVersion: null, privateOcrResult: null, privateOcrBook: { id: saved.id, state: saved.state, version: this.bookSnapshot(principal, saved.id).version } };
         }
       } catch (error) {
-        if (error instanceof ManuscriptError) return fail(error.code === "conflict" ? "version_conflict" : error.code === "invalid_input" ? "invalid_input" : "not_found_or_forbidden");
+        if (error instanceof ManuscriptError) return fail(error.code === "conflict" ? "version_conflict" : error.code === "invalid_input" ? "invalid_input" : "not_found_or_forbidden", error.reason);
         if (error instanceof MetadataError) return fail(error.code === "concurrent_change" ? "version_conflict" : "not_found_or_forbidden");
         if (error instanceof LocalOcrError) {
           if (["concurrent_change", "request_inactive"].includes(error.code)) return fail("version_conflict");

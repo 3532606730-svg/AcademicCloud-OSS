@@ -115,6 +115,7 @@ h2 { font-size: 1.18rem; }
 .drive-dialog-form label, .drive-theme { display: grid; gap: .35rem; }
 .drive-dialog-form footer { display: flex; justify-content: flex-end; gap: .45rem; }
 .drive-dialog .drive-download { display: inline-block; padding: .6rem .8rem; border-radius: 6px; text-decoration: none; }
+.drive-download-note { max-width: 34rem; margin: .7rem 0 0; color: var(--theme-text-secondary); font-size: .85rem; line-height: 1.6; }
 .drive-destination button { margin: .2rem; }
 .drive-destination ul { padding: 0; margin: .45rem 0; list-style: none; max-height: 10rem; overflow: auto; }
 .drive-transfers > div { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; padding: .3rem 0; }

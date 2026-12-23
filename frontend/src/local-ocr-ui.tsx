@@ -4,6 +4,7 @@ import type { CloudOcrEngineOption, CloudOcrPurpose, DesktopRetainedPage, Deskto
 import type { LocalOcrFrame, PaintedOcrPage } from "./local-ocr-frame.ts";
 import { OcrContributionPanel } from "./ocr-contributions.tsx";
 import { LocalOcrController, type OcrProgress } from "./local-ocr-controller.ts";
+import { ocrEngineName } from "./ocr-service-text.ts";
 import { useAssistantBroker } from "./assistant-context.tsx";
 import { useLanguage } from "./i18n-react.tsx";
 import { useModalDialog } from "./use-modal-dialog.ts";
@@ -318,18 +319,18 @@ function RetainedDesktopPage({ api, page, contributions }: { api: DesktopRetenti
     if (!event.currentTarget.open) { setResult(undefined); setFailed(false); }
     setOpen(event.currentTarget.open);
   }}>
-    <summary>{zh ? "查看云端私有识别文字" : "Read privately retained OCR text"}</summary>
+    <summary>{zh ? "我备份的识别文字" : "My backed-up text"}</summary>
     {open && (failed
       ? <div>
-        <p role="alert">{zh ? "暂时无法读取留存结果。" : "Could not read retained OCR."}</p>
+        <p role="alert">{zh ? "暂时读不到备份，请重试。" : "Could not read the backup. Try again."}</p>
         <button type="button" className="button button--small" onClick={() => setAttempt(value => value + 1)}>
           {zh ? "重新读取" : "Retry"}
         </button>
       </div>
-      : result === undefined ? <p role="status">{zh ? "正在读取留存结果…" : "Reading retained OCR…"}</p>
-      : result === null ? <p>{zh ? "本页没有云端留存的识别文字。" : "This page has no retained OCR."}</p>
+      : result === undefined ? <p role="status">{zh ? "正在读取备份…" : "Reading the backup…"}</p>
+      : result === null ? <p>{zh ? "这一页还没有备份。" : "This page has no backup."}</p>
       : <div>
-        <p>Windows OCR {result.engineVersion} · {result.language} · {zh ? "仅本人可见" : "Private"}</p>
+        <p>{result.origin === "researcher_correction" ? (zh ? "我的校订" : "My correction") : ocrEngineName(result.engine, zh)} · {zh ? "仅本人可见" : "Private"}</p>
         {result.truncated && <p>{zh ? "识别文字已截断。" : "OCR text is truncated."}</p>}
         <pre>{result.text}</pre>
         {contributions && !result.truncated && <OcrContributionPanel api={contributions} page={page} text={result.text} />}

@@ -1,10 +1,10 @@
 import { isImeKey } from "./ime-key.ts";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 
 export type ReaderPanel = "search" | "highlights" | "outline" | "thumbnails" | "ocr" | "ai" | "recognized-text" | "device-ocr" | "device-book" | null;
 export type ReaderOcrView = "page" | "book";
 
-type IconName = "previous" | "next" | "search" | "highlight" | "note" | "evidence" | "more" | "outline" | "thumbnails" | "close" | "assistant" | "translation";
+type IconName = "recognition" | "previous" | "next" | "search" | "highlight" | "note" | "evidence" | "more" | "outline" | "thumbnails" | "close" | "assistant" | "translation";
 export function ReaderIcon({ name }: { name: IconName }) {
   const paths: Record<IconName, string> = {
     previous: "M14 5 7 12l7 7", next: "m10 5 7 7-7 7",
@@ -15,6 +15,7 @@ export function ReaderIcon({ name }: { name: IconName }) {
     more: "M5 11v2m7-2v2m7-2v2", outline: "M8 5h13M8 12h13M8 19h13M3 5h1M3 12h1M3 19h1",
     thumbnails: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
     close: "m6 6 12 12M6 18 18 6",
+    recognition: "M4 8V4h4m8 0h4v4m0 8v4h-4m-8 0H4v-4M8 9h8m-8 3h8m-8 3h5",
     translation: "M3 5h11M8.5 2v3M5 8c1 3 4 6 7 7m0-10c0 4-3 9-8 12m9 4 4-12h1l4 12m-8-4h7",
     assistant: "M10 3.5 11.6 8 16 9.5 11.6 11 10 15.5 8.4 11 4 9.5 8.4 8 10 3.5ZM17.5 13l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8.8-2.2Z",
   };
@@ -23,6 +24,8 @@ export function ReaderIcon({ name }: { name: IconName }) {
 
 export interface ReaderToolbarProps {
   zh: boolean;
+  /** Further actions on the document. With them the assistant's own button in the title row is enough. */
+  actions?: ReactNode;
   page: number;
   pageDraft: string;
   pageCount: number | null;
@@ -37,10 +40,10 @@ export interface ReaderToolbarProps {
   hasHighlights: boolean;
   highlightCount: number;
   showHighlights: boolean;
-  hasOcr: boolean;
-  hasDeviceOcr?: boolean;
-  canScanOnDevice?: boolean;
-  preferDeviceBook?: boolean;
+  /** Where text recognition opens; absent without any way of recognising a page. */
+  ocrPanel?: "device-ocr" | "device-book" | "ocr" | undefined;
+  /** Text without a position on the page can be quoted, not highlighted. */
+  highlightable?: boolean;
   hasAssistant?: boolean;
   focusReading: boolean;
   activePanel: ReaderPanel;
@@ -98,18 +101,19 @@ export function ReaderToolbar(props: ReaderToolbarProps) {
     <div className="pdf-reader__primary-actions">
       <button type="button" className="pdf-reader__icon-button" disabled={!props.ready} aria-expanded={props.activePanel === "thumbnails"} aria-label={zh ? "页面缩略图" : "Page thumbnails"} title={zh ? "页面缩略图" : "Page thumbnails"} onClick={(event) => { setMoreOpen(false); props.onOpenPanel("thumbnails", event.currentTarget); }}><ReaderIcon name="thumbnails" /></button>
       <button type="button" className="pdf-reader__icon-button" aria-expanded={props.activePanel === "search"} aria-label={zh ? "搜索 / 导出" : "Search / export"} title={zh ? "搜索文内文字" : "Search document text"} onClick={(event) => props.onOpenPanel("search", event.currentTarget)}><ReaderIcon name="search" /></button>
-      {props.canHighlight && <button type="button" className="pdf-reader__icon-button pdf-reader__wide-action" disabled={!props.selection || props.busy || props.saving} onMouseDown={(event) => event.preventDefault()} onClick={props.onHighlight} aria-label={zh ? "高亮选文" : "Highlight selection"} title={zh ? "高亮选文" : "Highlight selection"}><ReaderIcon name="highlight" /></button>}
+      {props.canHighlight && <button type="button" className="pdf-reader__icon-button pdf-reader__wide-action" disabled={!props.selection || props.highlightable === false || props.busy || props.saving} onMouseDown={(event) => event.preventDefault()} onClick={props.onHighlight} aria-label={zh ? "高亮选文" : "Highlight selection"} title={zh ? "高亮选文" : "Highlight selection"}><ReaderIcon name="highlight" /></button>}
       {props.onTranslation && <button type="button" className="pdf-reader__icon-button" aria-expanded={props.translationOpen} disabled={props.busy}
         onMouseDown={event => event.preventDefault()} onClick={props.onTranslation} aria-label={zh ? "对照译文与页码映射" : "Translation & Page Map"} title={zh ? "对照译文与页码映射" : "Translation & Page Map"}><ReaderIcon name="translation" /></button>}
-      {props.hasAssistant && <button type="button" className="pdf-reader__icon-button pdf-reader__wide-action" disabled={!props.ready} aria-expanded={props.activePanel === "ai"} onMouseDown={(event) => event.preventDefault()} onClick={(event) => { setMoreOpen(false); props.onOpenPanel("ai", event.currentTarget); }} aria-label={zh ? "AI 助手" : "AI assistant"} title={zh ? "AI 助手：翻译、解释或概括选中的文字" : "AI assistant: translate, explain or summarize the selection"}><ReaderIcon name="assistant" /></button>}
+      {props.hasAssistant && !props.actions && <button type="button" className="pdf-reader__icon-button pdf-reader__wide-action" disabled={!props.ready} aria-expanded={props.activePanel === "ai"} onMouseDown={(event) => event.preventDefault()} onClick={(event) => { setMoreOpen(false); props.onOpenPanel("ai", event.currentTarget); }} aria-label={zh ? "AI 助手" : "AI assistant"} title={zh ? "AI 助手：翻译、解释或概括选中的文字" : "AI assistant: translate, explain or summarize the selection"}><ReaderIcon name="assistant" /></button>}
       {props.onNewNote && <button type="button" className="pdf-reader__icon-button pdf-reader__wide-action" disabled={props.busy} onMouseDown={event => event.preventDefault()} onClick={props.onNewNote} aria-label={zh ? "新建笔记" : "New note"} title={zh ? "新建笔记" : "New note"}><ReaderIcon name="note" /></button>}
       {props.onSaveEvidence && <button type="button" className="pdf-reader__text-button pdf-reader__wide-action" disabled={!props.ready || props.busy || props.evidenceSelectionNeeded} onMouseDown={(event) => event.preventDefault()} onClick={props.onSaveEvidence} title={props.evidenceSelectionNeeded ? (zh ? "请先选中原文" : "Select original text first") : (zh ? "存为写作证据卡" : "Save as a writing evidence card")}>{zh ? "存为证据卡" : "Save evidence"}</button>}
+      {props.actions}
       <div className="pdf-reader__menu-anchor" ref={anchorRef}>
         <button ref={moreRef} type="button" onMouseDown={event => event.preventDefault()} className="pdf-reader__icon-button" aria-expanded={moreOpen} aria-haspopup="dialog" aria-label={zh ? "更多阅读工具" : "More reading tools"} title={zh ? "更多阅读工具" : "More reading tools"} onClick={() => setMoreOpen((value) => !value)}><ReaderIcon name="more" /></button>
         {moreOpen && <div ref={menuRef} className="pdf-reader__more-popover" role="dialog" aria-label={zh ? "更多阅读工具" : "More reading tools"} tabIndex={-1} onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeMore(true); } }}>
           <div className="pdf-reader__popover-heading"><strong>{zh ? "阅读工具" : "Reading tools"}</strong><button type="button" className="pdf-reader__icon-button" aria-label={zh ? "关闭更多工具" : "Close reading tools"} onClick={() => closeMore(true)}><ReaderIcon name="close" /></button></div>
           <div className="pdf-reader__compact-tools">{zoomControls(true)}
-            {props.canHighlight && <button type="button" disabled={!props.selection || props.busy || props.saving} onMouseDown={(event) => event.preventDefault()} onClick={() => { props.onHighlight(); closeMore(true); }}>{zh ? "高亮选文" : "Highlight selection"}</button>}
+            {props.canHighlight && <button type="button" disabled={!props.selection || props.highlightable === false || props.busy || props.saving} onMouseDown={(event) => event.preventDefault()} onClick={() => { props.onHighlight(); closeMore(true); }}>{zh ? "高亮选文" : "Highlight selection"}</button>}
             {props.onNewNote && <button type="button" disabled={props.busy} onMouseDown={event => event.preventDefault()} onClick={() => { props.onNewNote?.(); closeMore(); }}>{zh ? "新建笔记" : "New note"}</button>}
             {props.onSaveEvidence && <button type="button" disabled={!props.ready || props.busy || props.evidenceSelectionNeeded} onMouseDown={(event) => event.preventDefault()} onClick={() => { props.onSaveEvidence?.(); closeMore(); }}>{zh ? "存为证据卡" : "Save as evidence card"}</button>}
           </div>
@@ -117,9 +121,7 @@ export function ReaderToolbar(props: ReaderToolbarProps) {
             <button type="button" onClick={() => openPanel("outline")}><ReaderIcon name="outline" />{zh ? "文档目录" : "Document outline"}</button>
             {props.hasAssistant && <button type="button" disabled={!props.ready} onMouseDown={(event) => event.preventDefault()} onClick={() => openPanel("ai")}><ReaderIcon name="assistant" />{zh ? "AI 助手" : "AI assistant"}</button>}
             {props.hasHighlights && <button type="button" onClick={() => openPanel("highlights")}><ReaderIcon name="highlight" />{zh ? "我的高亮" : "My highlights"}<small>{props.highlightCount}</small></button>}
-            {props.hasDeviceOcr && <button type="button" onClick={() => openPanel("device-ocr")}>{props.canScanOnDevice ? (zh ? "当前页OCR与结果" : "Current-page OCR and results") : (zh ? "本机 OCR 结果" : "On-device OCR results")}</button>}
-            {props.hasOcr && !props.canScanOnDevice && <button type="button" onClick={() => openPanel("ocr", "page")}>{zh ? "当前页OCR与结果" : "Current-page OCR and results"}</button>}
-            {(props.hasOcr || props.preferDeviceBook) && <button type="button" onClick={() => openPanel(props.preferDeviceBook ? "device-book" : "ocr", "book")}>{zh ? "整书OCR与进度" : "Whole-book OCR and progress"}</button>}
+            {props.ocrPanel && <button type="button" onClick={() => openPanel(props.ocrPanel!, props.ocrPanel === "device-book" ? "book" : "page")}><ReaderIcon name="recognition" />{zh ? "识别文字（OCR）" : "Recognize text (OCR)"}</button>}
           </div>
           <div className="pdf-reader__menu-section">
             <button type="button" disabled={!props.selection || props.busy} onMouseDown={(event) => event.preventDefault()} onClick={() => { props.onCopy(); closeMore(true); }}>{zh ? "复制选文" : "Copy selection"}</button>

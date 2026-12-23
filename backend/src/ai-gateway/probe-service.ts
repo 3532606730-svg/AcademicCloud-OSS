@@ -8,7 +8,7 @@ import type { Persistence } from "../persistence/contracts.js";
 import { aiDialect, aiRequestThinkingSupported, aiThinkingEnables, type AiCredentialVault, type AiThinkingControl, type ApprovedAiTarget } from "./contracts.js";
 import { AiConnectionError, isGeminiModelId } from "./connection-ports.js";
 import { AiGatewayError, aiIdentifier, aiRevision, exactAiInput, type AiGatewayRepository } from "./model.js";
-import { AiOperationAdmission } from "./operation-admission.js";
+import { AI_OPERATIONS, type AiOperationAdmission } from "./operation-admission.js";
 import { AI_PROBE_REASONS, AiProbeError, type AiProbeAttemptRecord, type AiProbeRepository } from "./probe-model.js";
 import { AI_PROBE_CAPABILITIES, probeAllowance, AI_PROBE_THINKING_SCOPES, aiProbeThinkingControl, aiProbeThinkingScope, type AiProbeOutputTokens, type AiProbeAttemptView, type AiProbeConsentInput, type AiProbeConsentView,
   type AiProbeCapability, type AiProbeRunInput, type AiProbeRunView, type AiProbeSettingsView } from "./probe-contracts.js";
@@ -254,7 +254,9 @@ export class AiProbeService {
         if (a.consentExpiresAt <= now.toISOString()) throw new AiProbeError("consent_expired");
         const source = this.source(accountId, profileId, a);
         if (a.adapterVersion !== this.version(source.dialect) || this.restriction(source,a)) throw new AiGatewayError("concurrent_change");
-        if (this.repository.countPending(accountId) || this.repository.countPending() >= 4) throw new AiConnectionError("connection_busy");
+        if (this.repository.countPending(accountId) >= AI_OPERATIONS.perAccount || this.repository.countPending() >= AI_OPERATIONS.total) {
+          throw new AiConnectionError("connection_busy");
+        }
         const pending: AiProbeAttemptRecord = { ...a, state: "pending", consentedAt: now.toISOString(),
           deadlineAt: new Date(Math.min(now.getTime() + aiProbeTimeLimit(a.capability), Date.parse(a.consentExpiresAt))).toISOString() };
         if (!this.repository.transition(pending, "quoted")) throw new AiGatewayError("concurrent_change");

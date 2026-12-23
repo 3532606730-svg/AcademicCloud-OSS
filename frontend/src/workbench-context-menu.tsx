@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 
-export interface WorkbenchMenuItem { label: string; danger?: boolean; onSelect: () => void }
+export interface WorkbenchMenuItem { label: string; danger?: boolean; onSelect: (trigger: HTMLElement) => void;
+  /** Starts a named group. */ group?: string }
 
 /** Only presentation: every action invokes the authenticated App controller. */
 export function WorkbenchContextMenu({ x, y, trigger, label, items, disabled, onClose }: {
@@ -30,6 +31,9 @@ export function WorkbenchContextMenu({ x, y, trigger, label, items, disabled, on
     buttons[next]?.focus();
   }
   return <div ref={ref} className="workbench-context-menu" role="menu" aria-label={label} style={{ left: position.x, top: position.y }} onKeyDown={keyDown}>
-    {items.map((item, index) => <button type="button" role="menuitem" key={`${index}-${item.label}`} disabled={disabled} className={item.danger ? "is-danger" : undefined} onClick={() => { close(); item.onSelect(); }}>{item.label}</button>)}
+    {items.map((item, index) => [
+      item.group && <span className="workbench-menu-group" role="presentation" key={`group-${item.group}`}>{item.group}</span>,
+      <button type="button" role="menuitem" key={`${index}-${item.label}`} disabled={disabled} className={item.danger ? "is-danger" : undefined} onClick={() => { close(); item.onSelect(trigger); }}>{item.label}</button>,
+    ])}
   </div>;
 }

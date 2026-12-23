@@ -8,9 +8,9 @@ import { sameResearchSource } from "../research-agent/project-scope.js";
 import { tokenize } from "../retrieval/document-retrieval.js";
 import { queryHighlights } from "../retrieval/text-index.js";
 import { listedDocuments, passageRange, RESEARCH_SEARCH_WINDOW, type DevicePassageRequest, type DevicePassageWindow, type SharedPassageWindow } from "../retrieval/indexed-passage-window.js";
-import { ResearchIndexedReadError } from "../research-agent/indexed-reader.js";
+import { ResearchIndexedReadError, type ResearchPageRequest } from "../research-agent/indexed-reader.js";
 import { ResearchToolError } from "../research-agent/tool-registry.js";
-import { TEXT_LIMITS } from "../retrieval/document-text-model.js";
+import { ownReading, TEXT_LIMITS } from "../retrieval/document-text-model.js";
 import { isSelectedHoldings } from "../drive/document-source.js";
 
 const id = (v: unknown): v is string => typeof v === "string" && /^[A-Za-z0-9_-]{1,128}$/u.test(v);
@@ -21,9 +21,16 @@ function validIndexedPage(row: ResearchIndexedPage | null | undefined, source: S
     && (["native_text","ocr_machine"].includes(row.derivation) || (row.derivation==="donated_transcription" && row.producerRevision===row.pageTextId && !!row.contributor)) && typeof row.producerRevision === "string" && typeof row.truncated === "boolean";
 }
 type Locator = { resourceId: string; sourceId: string };
+type PageReply = { source:SourceVersion; libraryId:string; page:ResearchIndexedPage|null; expiresAt:number; title?:string } | null | undefined;
+const pageKey = (source:SourceVersion, page:number, textId?:string) => JSON.stringify([source.resourceId,source.sourceId,page,textId ?? null]);
+/** Pages asked for at the same time. */
+const PAGE_LANES = 8;
 export type DevicePageAuthority = { source: SourceVersion; libraryId: string; expiresAt: number; correctionRevision?:number; physicalPage?:number; cachedPdfTitle?:string };
 export type DeviceEvidence = (accountId: string, kind: import("../research-agent/device-catalogue.js").DeviceCatalogueKind | "word_fonts" | "mcp_approval" | "source" | "source_locator" | "reader_page" | "indexed_passages" | "search" | "library_scope" | "catalogue_page" | "holdings_search" | "ocr_progress" | "document_coverage" | "library_text_states" | "library_text_start" | "library_text_status" | "library_cataloguing_start" | "library_cataloguing_status" | "project_link" | "project_grants" | "collection_sources" | "discussion" | import("../research-agent/device-shared-review.js").ReviewRequest | "named_task" | "evidence_versions" | "transcription_files" | "transcription_grants", input: unknown) => Promise<unknown>;
 export class DeviceAgentPages {
+  /** The researcher may correct or recognise a page again while an answer is being written. What was read stays readable for that answer. */
+  private readonly readings = new Map<string, ResearchIndexedPage>();
+  private readonly ahead = new AsyncLocalStorage<ReadonlyMap<string,Promise<PageReply>>>();
   private readonly scope = new AsyncLocalStorage<DevicePageAuthority>();
   private readonly library = new AsyncLocalStorage<string>();
   private readonly indexed = new AsyncLocalStorage<readonly { grant: DevicePageAuthority; page: ResearchIndexedPage }[]>();
@@ -80,10 +87,10 @@ export class DeviceAgentPages {
       !id(value.source.artifactId) || !id(value.source.artifactVersionId) || !id(value.libraryId) || !(value.expiresAt > Date.now())) return null;
     return value;
   }
-  currentIndexed = (account:string,library:string,source:SourceVersion,page:number) => {
+  currentIndexed = (account:string,library:string,source:SourceVersion,page:number,textId?:string) => {
     if (account !== this.accountId) return null;
     return this.indexed.getStore()?.findLast(entry => entry.grant.expiresAt > Date.now() && entry.grant.libraryId === library
-      && sameResearchSource(entry.grant.source,source) && entry.page.physicalPage === page)?.page ?? null;
+      && sameResearchSource(entry.grant.source,source) && entry.page.physicalPage === page && (!textId || entry.page.pageTextId === textId))?.page ?? null;
   };
   currentTitle = (account:string,library:string,source:SourceVersion,page:number) => {
     if (account !== this.accountId) return undefined;
@@ -102,15 +109,43 @@ export class DeviceAgentPages {
     return account===this.accountId && grant && grant.expiresAt>Date.now() && grant.libraryId===library &&
       sameResearchSource(grant.source,source) ? grant.cachedPdfTitle ?? null : null;
   }
-  async withIndexed<T>(account:string,source:SourceVersion,library:string,page:number,work:()=>T,onEmpty?:()=>T):Promise<T|null> {
+  private ask(source:SourceVersion,page:number,textId?:string):Promise<PageReply> {
+    return Promise.resolve(this.host?.(this.accountId,"reader_page",{resourceId:source.resourceId,sourceId:source.sourceId,page,...(textId && {textId})}) as Promise<PageReply>);
+  }
+  /** Fetch several pages side by side. `work` still opens and checks each of them with withIndexed, but no longer waits for one after the other. */
+  withPages<T>(account:string,pages:readonly ResearchPageRequest[],work:()=>Promise<T>):Promise<T> {
+    if (account !== this.accountId || pages.length < 2) return work();
+    const replies = new Map(this.ahead.getStore());
+    const waiting:(()=>void)[] = [];
+    let free = PAGE_LANES;
+    const fetch = async ({source,physicalPage,pageTextId}:ResearchPageRequest) => {
+      if (free) free--; else await new Promise<void>(resolve=>waiting.push(resolve));
+      try { return await this.ask(source,physicalPage,pageTextId); }
+      finally { const next=waiting.shift(); if (next) next(); else free++; }
+    };
+    for (const page of pages) {
+      const key = pageKey(page.source,page.physicalPage,page.pageTextId);
+      if (replies.has(key)) continue;
+      const reply = fetch(page);
+      reply.catch(()=>{ /* withIndexed reports it */ });
+      replies.set(key,reply);
+    }
+    return this.ahead.run(replies,work);
+  }
+  async withIndexed<T>(account:string,source:SourceVersion,library:string,page:number,work:()=>T,onEmpty?:()=>T,textId?:string):Promise<T|null> {
     if (account !== this.accountId || !id(library) || !Number.isSafeInteger(page) || page < 1 || page > TEXT_LIMITS.maxPages) return null;
-    const result = await this.host?.(account,"reader_page",{resourceId:source.resourceId,sourceId:source.sourceId,page}) as
-      {source:SourceVersion;libraryId:string;page:ResearchIndexedPage|null;expiresAt:number;title?:string} | null;
-    const row = result?.page;
+    const result = await (this.ahead.getStore()?.get(pageKey(source,page,textId)) ?? this.ask(source,page,textId));
+    const earlier = textId && result?.page?.pageTextId !== textId ? this.readings.get(textId) : undefined;
+    const row = earlier?.resourceId === source.resourceId && earlier.sourceId === source.sourceId && earlier.physicalPage === page ? earlier : result?.page;
     if (!result?.source || !Number.isSafeInteger(result.expiresAt) || result.expiresAt <= Date.now()
       || result.libraryId !== library || !sameResearchSource(result.source,source)) return null;
-    if (row === null) return onEmpty ? onEmpty() : null;
+    if (!row) return onEmpty ? onEmpty() : null;
     if (!validIndexedPage(row,source,page)) return null;
+    const fromDevice = ownReading(row.pageTextId) || row.producerRevision.startsWith("device-");
+    if (fromDevice && !this.readings.has(row.pageTextId)) {
+      if (this.readings.size >= 500) this.readings.delete(this.readings.keys().next().value!);
+      this.readings.set(row.pageTextId,row);
+    }
     // The caller uses this verified page only inside this operation. The ledger stores identifiers and digests.
     const grant = {source,libraryId:library,expiresAt:result.expiresAt,
       ...(typeof result.title === "string" && result.title.length <= 500 && {cachedPdfTitle:result.title})};
@@ -153,14 +188,15 @@ export class DeviceAgentPages {
         const hit=nativeHits[position];
         const result=await this.withIndexed(account,hit.source,hit.libraryId,hit.physicalPage,async ()=>{
           const page=this.currentIndexed(account,hit.libraryId,hit.source,hit.physicalPage);
-          if (!page || page.derivation!=="native_text" || page.textDigest!==hit.digest) throw new ResearchIndexedReadError("source_changed");
+          if (!page || page.textDigest!==hit.digest) throw new ResearchIndexedReadError("source_changed");
           entries.push({libraryId:hit.libraryId,source:hit.source,page,range:passageRange(page.text,0,page.text.length,literals,tokens)});
           return bind();
         });
         if (result===null) throw new ResearchIndexedReadError("source_changed");
         return result;
       };
-      return bind();
+      const wanted=nativeHits.slice(offset,offset+request.limit).map(hit=>({source:hit.source,physicalPage:hit.physicalPage}));
+      return this.withPages(account,wanted,bind);
     }
     if (!request.libraryId || request.resourceIds || request.cacheOnly) throw new ResearchIndexedReadError("context_unavailable");
     const window=reply?.window;
@@ -199,14 +235,16 @@ export class DeviceAgentPages {
       resource_id resourceId,source_id sourceId,artifact_id artifactId,artifact_version_id artifactVersionId,verified_library_id library,
       json_extract(location_json,'$.physicalPage') page,json_extract(origin_json,'$.pageTextId') pageId,json_extract(origin_json,'$.textDigest') digest
       FROM device_agent_source_reads WHERE account_id=? AND run_id=? AND json_extract(origin_json,'$.kind') IN ('native_text','shared_ocr')`).all(this.accountId,runId);
-    for (const proof of proofs) {
-      const library = proof.library ?? (target && sameResearchSource(target,proof) ? readerLibrary : null);
-      if (!library || !await this.withIndexed(this.accountId,proof,library,proof.page,() => {
-        const row = this.currentIndexed(this.accountId,library,proof,proof.page);
-        return row?.pageTextId === proof.pageId && row.textDigest === proof.digest;
-      })) return false;
-    }
-    return true;
+    return this.withPages(this.accountId,proofs.map(proof=>({source:proof,physicalPage:proof.page,pageTextId:proof.pageId})),async () => {
+      for (const proof of proofs) {
+        const library = proof.library ?? (target && sameResearchSource(target,proof) ? readerLibrary : null);
+        if (!library || !await this.withIndexed(this.accountId,proof,library,proof.page,() => {
+          const row = this.currentIndexed(this.accountId,library,proof,proof.page,proof.pageId);
+          return row?.pageTextId === proof.pageId && row.textDigest === proof.digest;
+        },undefined,proof.pageId)) return false;
+      }
+      return true;
+    });
   }
   async withRequest<T>(request: DeviceRequest, inject: () => Promise<T>): Promise<T|null> {
     const url = new URL(request.path,"https://workstation.invalid");

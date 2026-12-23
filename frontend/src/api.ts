@@ -845,7 +845,7 @@ export class ApiError extends Error {
   readonly requestId: string | undefined;
 
   constructor(status: number, code: string, requestId?: string, readonly recycledAttachment?: RecycledAttachment,
-    readonly automaticMembership = false) {
+    readonly automaticMembership = false, /** What an outside service itself answered. */ readonly detail?: string) {
     // English fallback message; the UI renders localized text by code via
     // describeError in i18n.ts. Backend error codes remain stable.
     const catalog: Readonly<Record<string, string>> = ERROR_MESSAGES.en;
@@ -1098,10 +1098,12 @@ export class DriveClient implements AcademicCloudApi {
     if (!response.ok) {
       let code = "request_failed";
       let attachment: RecycledAttachment | undefined;
+      let detail: string | undefined;
       try {
         const body = (await response.json()) as Partial<ApiErrorEnvelope>;
         if (typeof body.error === "string") {
           code = body.error;
+          if (typeof body.detail === "string") detail = body.detail.slice(0, 500);
           const link = body.recycledAttachment;
           if (response.status === 409 && code === "invalid_state" && link &&
             typeof link.fileId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(link.fileId) &&
@@ -1125,7 +1127,7 @@ export class DriveClient implements AcademicCloudApi {
       }
       const automaticMembership = response.status === 409 && code === "invalid_state" &&
         /^\/api\/libraries\/canonical-library\/members\/[^/?]+$/.test(path);
-      throw new ApiError(response.status, code, requestId, attachment, automaticMembership);
+      throw new ApiError(response.status, code, requestId, attachment, automaticMembership, detail);
     }
   }
 

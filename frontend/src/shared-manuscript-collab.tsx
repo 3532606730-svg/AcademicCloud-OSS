@@ -770,7 +770,7 @@ function SharedEditor({
         (!a.cellId || a.cellId===c?.cellId));
       if (!field || !Number.isInteger(a.start) || a.start<0 || a.start>field.value.length) continue;
       previews.set(s.id,s.kind!=="insert" ? <blockquote>
-        {s.kind==="move" && <small>{zh ? "原位 · 第 "+(index+1)+" 块" : "Original position · Block "+(index+1)}<br/></small>}
+        {s.kind==="move" && <small>{zh ? "原位 · 第 "+(index+1)+" 段" : "Original position · Paragraph "+(index+1)}<br/></small>}
         <WordReviewPosition value={field.value} start={a.start} zh={zh}/></blockquote> :
         passageContext(field.value.slice(0,a.start),field.value.slice(a.start),<ins>{s.proposedText}</ins>));
     }

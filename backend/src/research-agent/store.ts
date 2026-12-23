@@ -558,7 +558,7 @@ export class ResearchAgentStore {
           AND e.type='tool_state' AND json_extract(e.payload_json,'$.toolName') <> 'load_research_tools'
       )
     `).all(p.accountId,conversationId);
-    // Only completed investigations emit a count. Read their public events, never the private reports.
+    // Read the counts in the public events, never the private reports. A started investigation counts what is finished so far.
     const incompleteChecks = new Map<string, {missing:number; total:number}>();
     const investigations = this.sql<[string,string], {runId:string; summary:string}>(`
       SELECT r.id AS runId, json_extract(e.payload_json,'$.investigation') AS summary
@@ -566,7 +566,7 @@ export class ResearchAgentStore {
       WHERE r.account_id=? AND r.conversation_id=? AND EXISTS (
         SELECT 1 FROM research_agent_tool_calls c WHERE c.account_id=r.account_id AND c.run_id=r.id
           AND c.tool_name='investigate_sources' AND c.state='succeeded'
-      ) AND e.type='tool_state' AND json_type(e.payload_json,'$.investigation')='object'
+      ) AND e.type='tool_state' AND json_extract(e.payload_json,'$.state')='completed' AND json_type(e.payload_json,'$.investigation')='object'
     `).all(p.accountId,conversationId);
     for (const {runId,summary} of investigations) {
       const check:unknown = JSON.parse(summary);
@@ -1010,7 +1010,7 @@ export class ResearchAgentStore {
     if (input.type === "tool_state") {
       exact(payload, ["toolCallId", "toolName", "state"], ["code", "receiptIds", "investigation"]);
       if (payload.investigation !== undefined && (payload.toolName !== "investigate_sources" ||
-        payload.state !== "completed" || !isInvestigationSummary(payload.investigation))) fail("invalid_input");
+        payload.state === "failed" || !isInvestigationSummary(payload.investigation))) fail("invalid_input");
       id(payload.toolCallId); id(payload.toolName); one(payload.state, ["started", "completed", "failed"]);
       if (payload.code !== undefined) id(payload.code);
       if (payload.receiptIds !== undefined) ids(payload.receiptIds, 32);

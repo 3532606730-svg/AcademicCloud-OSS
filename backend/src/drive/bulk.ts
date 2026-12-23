@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import type { StoredFile } from "./file.js";
 import type { Folder } from "./folder.js";
 
-export const MAX_BULK_ITEMS = 100;
+export { MAX_BULK_ITEMS } from "./document-source.js";
 
 export type BulkResourceKind = "folder" | "file";
 export type BulkAction = "move" | "recycle" | "restore" | "favorite_add" | "favorite_remove";

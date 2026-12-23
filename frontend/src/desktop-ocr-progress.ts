@@ -1,5 +1,6 @@
 import type { DesktopOcrAnalysis, DesktopOcrStrategy } from "@academiccloud/compute-contracts";
 import type { DesktopLocalBookCoverage } from "./desktop-host.ts";
+import { ocrServiceMessage } from "./ocr-service-text.ts";
 
 export function readerOcrProgress(book: DesktopLocalBookCoverage | null | undefined, strategy: DesktopOcrStrategy) {
   const saved = book?.readerBookStrategy;
@@ -27,6 +28,8 @@ export function remainingOcrPages(book: DesktopLocalBookCoverage, language: stri
 }
 
 export function ocrRecoveryMessage(code: string | null, zh: boolean) {
+  const online = code !== "invalid_input" && ocrServiceMessage(code, zh);
+  if (online) return online;
   switch (code) {
     case "aborted":
     case null:
@@ -36,7 +39,7 @@ export function ocrRecoveryMessage(code: string | null, zh: boolean) {
     case "language_unavailable":
       return zh ? "所选语言不可用，请切换识别语言或在 Windows 中安装该语言。" : "Choose another OCR language or install the selected language in Windows.";
     case "engine_unavailable":
-      return zh ? "本机文字识别暂不可用，请检查 Windows 语言功能。" : "Text recognition is unavailable. Check Windows language features.";
+      return zh ? "这台电脑还没有可用的识别语言。可以在 Windows 设置里安装语言包，或添加在线识别服务。" : "This computer has no recognition language yet. Install a language pack in Windows, or add an online service.";
     case "session_changed":
       return zh ? "登录状态已变化，请重新登录后继续。" : "Your session changed. Sign in again to continue.";
     case "original_not_cached":

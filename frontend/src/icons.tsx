@@ -245,3 +245,31 @@ export function SparklesIcon(props: IconProps) {
   );
 }
 
+
+export function MenuIcon(props: IconProps) {
+  return <Icon {...props}><path d="M4 7h16M4 12h16M4 17h16" /></Icon>;
+}
+
+export function SidebarIcon(props: IconProps) {
+  return <Icon {...props}><rect x="3.5" y="4.5" width="17" height="15" rx="2" /><path d="M9.5 4.5v15" /></Icon>;
+}
+
+export function ChevronIcon(props: IconProps) {
+  return <Icon {...props}><path d="m9 6 6 6-6 6" /></Icon>;
+}
+
+export function SettingsIcon(props: IconProps) {
+  return <Icon {...props}><path d="M4 7h9M18 7h2M4 17h2M11 17h9" /><circle cx="15.5" cy="7" r="2.5" /><circle cx="8.5" cy="17" r="2.5" /></Icon>;
+}
+
+export function ToolsIcon(props: IconProps) {
+  return <Icon {...props}><rect x="4" y="4" width="6.5" height="6.5" rx="1.5" /><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5" /><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5" /><path d="M16.75 13.5v6.5M13.5 16.75H20" /></Icon>;
+}
+
+export function InboxIcon(props: IconProps) {
+  return <Icon {...props}><path d="M4 13.5 6.5 5h11L20 13.5V19H4z" /><path d="M4 13.5h4.5l1.5 2.5h4l1.5-2.5H20" /></Icon>;
+}
+
+export function TrashIcon(props: IconProps) {
+  return <Icon {...props}><path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l.8 12.5h9.4L17.5 7M10 10.5v5.5M14 10.5v5.5" /></Icon>;
+}

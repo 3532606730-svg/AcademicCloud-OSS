@@ -73,8 +73,8 @@ export const PROVIDER_STEP_LIMITS = { messages: 1024, parts: 256, tools: 128, re
   inputBytes: 16_777_216, outputBytes: 16_777_216, textChars: 2_000_000, events: 400_000,
   /** One step's thinking text; it is replayed to the provider, never shown as the answer. */
   reasoningChars: 4_000_000,
-  /** A sent step whose connection dropped is sent at most once more, after this pause (ADR-067 amendment). */
-  attempts: 2, retryDelayMs: 500 } as const;
+  /** A step that the model cannot have seen is sent again after a pause. Each attempt is its own ledger row (ADR-067 amendment). */
+  attempts: 5 } as const;
 export function providerObject(value: unknown, required: readonly string[], optional: readonly string[] = []): asserts value is Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value) || ![Object.prototype, null].includes(Object.getPrototypeOf(value) as object | null)) providerFail("invalid_input");
   const descriptors = Object.getOwnPropertyDescriptors(value);
@@ -213,6 +213,8 @@ export function checkedRegistry(value: ToolRegistry): ToolRegistry {
   if (!Array.isArray(result.tools) || !result.tools.length || result.tools.length > PROVIDER_STEP_LIMITS.tools) providerFail("invalid_input");
   const names = new Set<string>();
   for (const tool of result.tools) {
+    // Tools are written in this repository. Say which one breaks the size agreed with other installations.
+    if (typeof tool?.description === "string" && tool.description.length > 4000) throw new Error(`Description of ${tool.name} has ${tool.description.length} characters, at most 4000`);
     providerObject(tool,["name","version","description","inputSchema","outputSchema","effect","requiredPermissions","timeoutMs","maxOutputBytes","replay"]);
     providerId(tool.name); providerId(tool.version); providerString(tool.description,4000); providerInteger(tool.timeoutMs,1,120000); providerInteger(tool.maxOutputBytes,1,262144);
     if (names.has(tool.name) || typeof tool.effect !== "string" || !["read","propose","write"].includes(tool.effect)

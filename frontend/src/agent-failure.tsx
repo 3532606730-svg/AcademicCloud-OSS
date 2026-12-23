@@ -7,7 +7,7 @@ export const FAILURE: Record<string, [string, string]> = {
   tool_not_allowed: ["此操作在当前资料范围内不可用。", "This action is unavailable within the selected scope."],
   not_found_or_forbidden: ["当前账户无法访问这份资料。", "This account cannot access the requested source."],
   approval_required: ["请在模型设置里确认该连接的使用许可。", "Confirm usage for this connection in model settings."],
-  device_model_budget_required: ["请在「偏好设置 → AI 与模型」中核对资料外发授权。", "Review data sharing under Preferences → AI & Models."],
+  device_model_budget_required: ["这个模型还没有得到你的允许。请在「设置 › AI 与模型」里点「允许」，再继续。", "You have not allowed this model yet. Choose Allow under Settings › AI & Models, then continue."],
   device_core_unavailable: ["本机研究引擎暂时未就绪，请稍候片刻重试或重启应用。", "The local research engine is temporarily unavailable. Retry shortly or restart the app."],
   device_upgrade_in_progress: [ERROR_MESSAGES["zh-CN"].device_upgrade_in_progress, ERROR_MESSAGES.en.device_upgrade_in_progress],
   device_upgrade_backup_failed: [ERROR_MESSAGES["zh-CN"].device_upgrade_backup_failed, ERROR_MESSAGES.en.device_upgrade_backup_failed],

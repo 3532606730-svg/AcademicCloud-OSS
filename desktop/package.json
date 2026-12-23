@@ -41,6 +41,7 @@
     "src/local-research.mjs",
     "src/local-research-host.mjs",
     "src/local-search-index.mjs",
+    "src/page-reading.mjs",
     "src/search-page-samples.mjs",
     "src/compute-worker.mjs",
     "src/adaptive-ocr.mjs",

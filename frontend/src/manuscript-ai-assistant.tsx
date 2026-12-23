@@ -6,7 +6,7 @@ import { ThinkingModeControl, type ThinkingChoice } from "./thinking-mode-contro
 import type { ResearchThinkingAvailability } from "../../backend/src/research-agent/contracts.ts";
 import { AnswerMarkdown, citationTarget } from "./answer-markdown.tsx";
 import type { ReadPageBatch } from "../../backend/src/research-agent/session-service.ts";
-import { manuscriptSourceLocation, type ProjectSourceView } from "../../backend/src/contracts/manuscripts.ts";
+import { manuscriptSourceLocation, pdfPageLabel, type ProjectSourceView } from "../../backend/src/contracts/manuscripts.ts";
 import type { CitationRequest } from "./manuscript-project-citation.ts";
 import type { OpenSourcePageTarget } from "./writing-source-navigation.ts";
 import { agentWorkspace, dockSessionId } from "./agent-workspace.ts";
@@ -40,7 +40,7 @@ export function writingFootnote(answer: string, page: ReadPageBatch["pages"][num
   // Keep a title mentioned in the prose, or a reference to another page. Only an exact
   // title-and-page citation already present in the note can stand in for the link.
   const titlePattern = `(?:《${citedTitle}》|(?<![\\p{L}\\p{N}_])${citedTitle})`;
-  const locator = new RegExp(`${titlePattern}\\s*[,，]\\s*(?:(?:p\\.|(?:PDF )?physical page)\\s*${page.physicalPage}(?![0-9–-])|第\\s*${page.physicalPage}\\s*页)`, "u");
+  const locator = new RegExp(`${titlePattern}\\s*[,，]\\s*(?:(?:(?:PDF )?p\\.|(?:PDF )?physical page)\\s*${page.physicalPage}(?![0-9–-])|(?:PDF\\s*)?第\\s*${page.physicalPage}\\s*页)`, "u");
   if (parts.some(part => part.includes("ac://"))) return "";
   if (!parts.some(part => locator.test(part))) {
     const separator = !zh && /[\p{L}\p{N}.,;:!?"'”’\])}]$/u.test(parts[0]!) ? " " : "";
@@ -50,7 +50,8 @@ export function writingFootnote(answer: string, page: ReadPageBatch["pages"][num
     parts[1] = (hasTitle ? "" : separator + title) + (zh ? "，" : ", ") + location;
   } else if (mappedLocator && !parts.some(part => part.includes(location))) {
     // Preserve the proposed wording and keep the edition label beside the verified PDF position.
-    parts[1] = zh ? "（" + location + "）" : "(" + location + ")";
+    const both = [mappedLocator, pdfPageLabel(page.physicalPage, zh)].join(zh ? "；" : "; ");
+    parts[1] = zh ? "（" + both + "）" : "(" + both + ")";
   }
   return parts.join("").trim();
 }

@@ -1,24 +1,26 @@
 .ms-projects-layout.ms-projects-layout--research { display:flex; flex-direction:column; overflow:auto; min-width:0; }
-.ms-projects-layout--research .ms-project-main { flex:1 0 auto; overflow:visible; padding:clamp(16px,3vw,42px); }
-.project-directory,
-.ms-projects-layout--research > .project-directory + .ms-project-main {
-  box-sizing:border-box; width:min(100%,1000px); min-width:0; padding:clamp(16px,3vw,42px); align-self:center;
+.ms-projects-layout--research > :is(.project-directory, .ms-project-main) {
+  box-sizing:border-box; display:block; width:100%; max-width:1000px; min-width:0; margin:0 auto; padding:28px 44px 48px; overflow:visible;
 }
 /* Only the home directory has a sibling inbox. Its expanded toggle already names the section. */
-.ms-projects-layout--research > .project-directory + .ms-project-main { padding-block-start:0; }
+.ms-projects-layout--research > .project-directory { padding-block:36px 8px; }
+.ms-projects-layout--research > .project-directory + .ms-project-main { padding-block:0 48px; }
 .ms-projects-layout--research > .project-directory + .ms-project-main .ms-row-form:has(> button[aria-expanded="true"]) + .shared-project-inbox > div > h3 { display:none; }
-.project-directory-heading { display:flex; align-items:center; justify-content:space-between; gap:10px; }
-.project-directory-heading h2 { margin:0; font-weight:600; }
-.ms-projects-nav .project-directory-heading h2 { font-size:1rem; }
-.project-directory .ms-inline-form { max-width:36rem; margin-block:16px; }
-.project-directory-heading ~ .ms-inline-form label { display:grid; gap:4px; }
-.project-directory .ms-project-list { margin:18px 0; gap:0; }
-.project-directory .ms-project-item { display:grid; align-items:center; grid-template-columns:minmax(0,1fr) auto; border:0; border-bottom:1px solid var(--wb-line,var(--line)); border-radius:0; padding:12px 8px; }
-.project-directory .ms-project-item strong,.project-activity li strong { overflow-wrap:anywhere; }
-.project-directory .ms-project-item small { grid-column:1; }
+.project-directory-heading { display:flex; align-items:center; gap:8px; margin-bottom:14px; }
+.project-directory-heading h1 { flex:1; margin:0; color:var(--wb-text); font:700 28px/1.3 var(--wb-font); }
+.project-directory .ms-inline-form { display:grid; gap:12px; max-width:36rem; margin:4px 0 20px; padding:14px; border:1px solid var(--wb-line); border-radius:10px; }
+.project-directory .ms-inline-form label { display:grid; gap:5px; color:var(--wb-text-2); font-size:13px; }
+.project-directory .ms-inline-form .button { justify-self:start; }
+.project-directory .ms-project-list { display:block; margin:0; padding:0; }
+.project-directory .ms-project-list > li + li { border-top:1px solid var(--wb-line-soft); }
+html .project-directory .ms-project-item { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:0 16px; width:100%; min-height:54px; padding:6px 8px; border:0; border-radius:6px; color:var(--wb-text); background:none; font:inherit; }
+html .project-directory .ms-project-item:hover { background:var(--wb-row-hover); }
+.project-directory .ms-project-item strong { font-size:15px; font-weight:600; }
+.project-directory .ms-project-item small { grid-column:1; color:var(--wb-text-3); font-size:12.5px; }
 .project-directory .ms-project-item time { grid-column:2; grid-row:1/3; }
-.project-directory time,.project-overview time,.project-activity li small { color:var(--wb-text-2,var(--muted)); font-size:.8rem; }
-.project-directory-back { align-self:flex-start; }
+:is(.project-directory, .project-overview) time { color:var(--wb-text-3); font-size:12.5px; }
+.project-overview { display:block; }
+.project-overview > p { margin:0 0 10px; color:var(--wb-text-2); font-size:14px; }
 .project-sharing-layout { display:flex; flex-wrap:wrap; align-items:flex-start; gap:12px 24px; }
 .project-sharing-layout > * { min-width:0; flex:1 1 24rem; }
 .project-sharing-layout > div { flex-basis:100%; }
@@ -32,15 +34,25 @@
 .project-share-members small { color:var(--wb-text-2,var(--muted)); }
 .ms-project-header .shared-page-annotations { max-width:48rem; min-width:0; }
 .ms-project-header .member-discussion-messages { max-height:26rem; overflow:auto; padding-inline-start:1.5rem; overflow-wrap:anywhere; }
-.project-activity { margin-block:24px; }
-.project-activity h3 { font-size:1rem; font-weight:600; }
+.project-activity { margin-top:32px; }
+.project-overview .project-activity { margin-top:0; }
+.project-activity h2 { margin:0 0 6px; color:var(--wb-text-2); font:500 13px/1.5 var(--wb-font); }
+.project-overview .project-activity h2 { display:none; }
 .project-activity ul { list-style:none; padding:0; margin:0; }
-.project-activity li { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:9px 0; border-bottom:1px solid var(--wb-line,var(--line)); }
-.project-activity li > div { display:grid; min-width:0; gap:2px; }
-.project-activity li button { border:0; padding:0; font:inherit; text-align:start; color:var(--wb-accent,var(--forest)); background:transparent; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; cursor:pointer; }
-.project-activity li button:hover { text-decoration:underline; }
+.project-activity li { display:flex; align-items:center; gap:16px; min-height:40px; padding:0 8px; border-radius:6px; }
+.project-activity li:hover { background:var(--wb-row-hover); }
+.project-activity li + li { box-shadow:0 -1px 0 var(--wb-line-soft); }
+.project-activity li > div { display:flex; align-items:baseline; flex:1; gap:12px; min-width:0; }
+.project-activity li small { flex:none; max-width:40%; overflow:hidden; color:var(--wb-text-3); font-size:12.5px; text-overflow:ellipsis; white-space:nowrap; }
+.project-activity li :is(button, strong) { min-width:0; padding:0; border:0; overflow:hidden; color:var(--wb-text); background:none; font:500 14px/1.6 var(--wb-font); text-align:start; text-overflow:ellipsis; white-space:nowrap; }
+.project-activity li button { cursor:pointer; }
+.project-activity li button:hover { text-decoration:underline; text-decoration-color:var(--wb-line-strong); text-underline-offset:3px; }
 .project-activity li time { flex-shrink:0; }
-@media (max-width:700px) { .project-directory .ms-project-item { grid-template-columns:1fr; } .project-directory .ms-project-item time { grid-column:auto; grid-row:auto; } }
+@media (max-width:700px) {
+  .ms-projects-layout--research > :is(.project-directory, .ms-project-main) { padding-inline:20px; }
+  html .project-directory .ms-project-item { grid-template-columns:1fr; }
+  .project-directory .ms-project-item time { grid-column:auto; grid-row:auto; }
+}
 
 .project-invite-line { display:flex; flex-wrap:wrap; align-items:flex-end; gap:8px; }
 .project-invite-line label { flex:1 1 15em; margin:0; }

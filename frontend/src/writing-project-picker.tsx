@@ -1,4 +1,4 @@
-import { ProjectTarget } from "./bibliography-project-target.tsx";
+import { ProjectTarget, rememberWritingProject } from "./bibliography-project-target.tsx";
 import { useRef, useState, type FormEvent } from "react";
 import { ApiError, type AcademicCloudApi } from "./api.ts";
 import type { Language } from "./i18n.ts";
@@ -93,11 +93,7 @@ export function WritingProjectPicker({
           await api.manuscripts.createEvidence(selectedProjectId, { ...evidence, projectSourceId: linkedSourceId });
         }
       }
-      try {
-        window.sessionStorage?.setItem("academiccloud.writing.lastProjectId", selectedProjectId);
-      } catch {
-        // Ignore storage restriction
-      }
+      rememberWritingProject(selectedProjectId);
       onCompleted?.({
         projectId: selectedProjectId,
         projectTitle: chosen?.title ?? "",
@@ -130,16 +126,16 @@ export function WritingProjectPicker({
       className="ms-picker-dialog"
       aria-label={
         mode === "save_evidence"
-          ? zh ? "存为研究项目证据卡" : "Save as Research Evidence Card"
-          : zh ? "将文献送入写作项目" : "Send Holding to Writing Project"
+          ? zh ? "存为证据卡" : "Save as Research Evidence Card"
+          : zh ? "把文献加入课题" : "Send Holding to Writing Project"
       }
     >
       <div className="ms-dialog-topbar">
         <div className="ms-dialog-title">
           <strong>
             {mode === "save_evidence"
-              ? zh ? "存为研究项目证据卡" : "Save as Evidence Card"
-              : zh ? "关联文献到研究与写作项目" : "Link Holding to Research Project"}
+              ? zh ? "存为证据卡" : "Save as evidence card"
+              : zh ? "把文献加入课题" : "Add document to a project"}
           </strong>
         </div>
         <button type="button" className="button button--quiet" disabled={submitting} onClick={onClose}>
@@ -164,7 +160,8 @@ export function WritingProjectPicker({
 
         {mode === "save_evidence" && (
           <>
-            <div className="ms-row-form">
+            <div className="ms-row-form ms-picker-kind">
+              <span>{zh ? "记录类型" : "Note type"}</span>
               <select disabled={submitting} aria-label={zh ? "记录类型" : "Note type"} value={evidenceKind} onChange={(e) => setEvidenceKind(e.target.value as EvidenceKind)}>
                 <option value="primary_quote">{zh ? "原始引文" : "Primary quote"}</option>
                 <option value="translation">{zh ? "译文" : "Translation"}</option>
@@ -206,22 +203,22 @@ export function WritingProjectPicker({
         )}
 
         <div className="ms-picker-actions">
-          <button type="submit" className="button button--quiet" disabled={!selectedProjectId || submitting}>
-            {submitting
-              ? zh ? "保存中…" : "Saving…"
-              : mode === "save_evidence"
-                ? zh ? "仅保存证据卡" : "Save evidence card"
-                : zh ? "仅关联到项目" : "Link to project"}
-          </button>
           <button
             type="button"
-            className="button"
+            className="button button--quiet"
             disabled={!selectedProjectId || submitting}
             onClick={() => void submit(true)}
           >
             {mode === "save_evidence"
-              ? zh ? "保存并前往写作工作台" : "Save & open Writing"
-              : zh ? "关联并打开写作工作台" : "Link & open Writing"}
+              ? zh ? "保存并打开写作" : "Save & open Writing"
+              : zh ? "加入并打开写作" : "Link & open Writing"}
+          </button>
+          <button type="submit" className="button button--primary" disabled={!selectedProjectId || submitting}>
+            {submitting
+              ? zh ? "保存中…" : "Saving…"
+              : mode === "save_evidence"
+                ? zh ? "保存证据卡" : "Save evidence card"
+                : zh ? "加入课题" : "Link to project"}
           </button>
         </div>
       </form>

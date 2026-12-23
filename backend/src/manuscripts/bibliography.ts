@@ -1,5 +1,5 @@
 import { manuscriptBlockRuns } from "@academiccloud/compute-contracts/manuscript-types";
-import { manuscriptSourceLocation } from "../contracts/manuscripts.js";
+import { manuscriptNoteText } from "../contracts/manuscripts.js";
 import type { AuthenticatedAccount } from "../auth/auth-service.js";
 import type { CanonicalMetadataService, MetadataDetail } from "../metadata/metadata-service.js";
 import { metadataDetailToCsl } from "../citation/csl-mapping.js";
@@ -187,8 +187,8 @@ export function renderManuscriptBibliography(options: {
       }
     }
 
-    const location = link && manuscriptSourceLocation(link.physicalPage, link.locator, style !== "chicago");
-    if (renderedCitation && location) renderedCitation += " · " + location;
+    if (renderedCitation && link && (link.physicalPage || link.locator?.trim()))
+      renderedCitation = manuscriptNoteText(renderedCitation, link.physicalPage, link.locator, style !== "chicago");
     renderedFootnotes.push({
       number: idx + 1,
       id: fn.id,

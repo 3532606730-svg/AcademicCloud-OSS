@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type { AgentSessionApi } from "./agent-session.ts";
 import { isAgentToolName } from "./agent-tool-labels.ts";
 import Markdown, { defaultUrlTransform } from "react-markdown";
 import type { Element, Root } from "hast";
 import remarkGfm from "remark-gfm";
 import { cjkEmphasis } from "./markdown-cjk-emphasis.ts";
+import { mentionsPages, pageMentions, type AnswerPage } from "./answer-page-mentions.ts";
 
 // Core issues UUIDs for approvals and receipts. Leave DOI and URL paths alone.
 export const bareUuid = /(?:^|[^\w/#=])[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}\b/iu;
@@ -119,19 +120,34 @@ function ambiguousPages(text: string) {
 }
 
 type ReadPages = NonNullable<AgentSessionApi["readPages"]>;
-function useCitationTitles(text: string, runId?: string, load?: ReadPages) {
-  const [result, setResult] = useState<{runId: string; load: ReadPages; titles: Map<string, string>}>();
+/** An answer far up in a long conversation asks for its pages only when it is scrolled into view. */
+function useSeen(element: RefObject<HTMLElement | null>): boolean {
+  const [seen, setSeen] = useState(typeof IntersectionObserver === "undefined");
+  useEffect(() => {
+    if (seen || !element.current) return;
+    const observer = new IntersectionObserver(entries => { if (entries.some(entry => entry.isIntersecting)) setSeen(true); });
+    observer.observe(element.current);
+    return () => observer.disconnect();
+  }, [seen, element]);
+  return seen;
+}
+
+/** The pages this answer read: their titles tell editions apart, and pages named in plain words become links. */
+function useAnswerPages(text: string, seen: boolean, runId?: string, load?: ReadPages) {
+  const [result, setResult] = useState<{runId: string; load: ReadPages; titles: Map<string, string>; pages: AnswerPage[]}>();
   useEffect(() => {
     setResult(undefined);
-    if (!runId || !load) return;
-    const pending = ambiguousPages(text);
-    if (!pending.size) return;
+    if (!runId || !load || !seen) return;
+    const pending = ambiguousPages(text), mentions = mentionsPages(text);
+    if (!pending.size && !mentions) return;
     const stop = new AbortController();
     const verified = new Map<string, string>();
+    const pages: AnswerPage[] = [];
     void (async () => {
       let offset: number | null = 0;
-      while (offset !== null && pending.size && !stop.signal.aborted) {
+      while (offset !== null && offset < 128 && (pending.size || mentions) && !stop.signal.aborted) {
         const batch: Awaited<ReturnType<ReadPages>> = await load(runId, offset, stop.signal);
+        pages.push(...batch.pages);
         for (const page of batch.pages) {
           const href = `ac://page/${page.resourceId}/${page.sourceId}/${page.physicalPage}`;
           if (pending.delete(href) && page.title?.trim()) verified.set(href, page.title.trim());
@@ -153,11 +169,11 @@ function useCitationTitles(text: string, runId?: string, load?: ReadPages) {
           verified.set(href, `${index + 1} · ${title}`);
         }
       }
-      setResult({runId, load, titles:verified});
+      setResult({runId, load, titles:verified, pages});
     })().catch(() => { /* Leave original links intact. Clicks still revalidate access. */ });
     return () => stop.abort();
-  }, [text, runId, load]);
-  return result && result.runId === runId && result.load === load ? result.titles : undefined;
+  }, [text, seen, runId, load]);
+  return result && result.runId === runId && result.load === load ? result : undefined;
 }
 
 /**
@@ -168,9 +184,11 @@ export function AnswerMarkdown({ text, streaming = false, onOpenSource, approved
   text: string; streaming?: boolean; onOpenSource?: OpenSourcePage | undefined; approvedExternalUrls?: readonly string[];
   runId?: string | undefined; readPages?: ReadPages | undefined;
 }) {
-  const titles = useCitationTitles(text, runId, readPages);
-  return <div className="ga-markdown" dir="auto">
-    <Markdown remarkPlugins={[remarkGfm, cjkEmphasis]} rehypePlugins={[[foldSystemFields,{streaming}]]} skipHtml disallowedElements={["img", "input"]}
+  const root = useRef<HTMLDivElement>(null);
+  const read = useAnswerPages(text, useSeen(root), runId, readPages), titles = read?.titles;
+  const plugins = useMemo(() => [remarkGfm, cjkEmphasis, ...(read?.pages.length ? [pageMentions(read.pages)] : [])], [read]);
+  return <div className="ga-markdown" dir="auto" ref={root}>
+    <Markdown remarkPlugins={plugins} rehypePlugins={[[foldSystemFields,{streaming}]]} skipHtml disallowedElements={["img", "input"]}
       urlTransform={url => citationTarget(url) ? url : defaultUrlTransform(url)} components={{
         a: ({ children, href }) => {
           const citation = citationTarget(href);

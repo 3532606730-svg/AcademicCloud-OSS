@@ -46,26 +46,4 @@ html .tt-statusbar {
   border-top: 1px solid var(--wb-line); font: 12px/1.4 var(--wb-font, system-ui); font-variant-numeric: tabular-nums;
 }
 html .tt-statusbar .ms-save-btn { min-height: 24px; padding: 2px 8px; font-size: 12px; }
-.ms-document-tabs {
-  display: flex; flex-wrap: wrap; align-items: stretch; flex: none; min-height: 34px; min-width: 0; max-width: 100%;
-  padding: 4px 8px; gap: 2px 5px; color: var(--wb-text-2); background: var(--wb-surface); border-bottom: 1px solid var(--wb-line-soft);
-}
-.ms-document-tabs [role="tablist"] { display: flex; flex: 1 1 180px; align-items: stretch; gap: 2px; min-width: 0; overflow-x: auto; scrollbar-width: thin; }
-.ms-document-tabs [role="tablist"]:empty { display: none; }
-.ms-document-tabs .ms-document-tab { display: flex; align-items: center; flex: 0 0 auto; max-width: min(260px, 100%); border-radius: var(--wb-radius); }
-html .ms-document-tabs button { font: 13px/1.35 var(--wb-font, system-ui); background: transparent; border: 0; color: inherit; min-height: 32px; padding: 2px 8px; border-radius: var(--wb-radius); }
-.ms-document-tabs .ms-directory-tab { flex: none; padding-inline: 10px; }
-.ms-document-tab [role="tab"] { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: start; }
-.ms-document-tab [role="tab"] + button { flex: none; width: 24px; min-height: 24px; margin-inline-end: 4px; padding: 0; color: var(--wb-text-3); border-radius: var(--wb-radius-sm); }
-.ms-document-tab:hover, .ms-document-tabs > button:hover, .ms-document-tabs > :not([role="tablist"]) button:hover { background: var(--wb-hover); color: var(--wb-text); }
-.ms-document-tab[data-active="true"], .ms-document-tabs .ms-directory-tab[aria-current="page"] { background: var(--wb-sunken); color: var(--wb-text); }
-.ms-document-tab[data-active="true"] [role="tab"], .ms-document-tabs .ms-directory-tab[aria-current="page"] { font-weight: 600; }
-.ms-document-tab [role="tab"] + button:hover { color: var(--wb-text); background: color-mix(in srgb, currentColor 10%, transparent); }
-@media (max-width: 900px) {
-  .ms-document-tab [role="tab"] + button { width: 36px; min-height: 36px; }
-}
-@media screen and (max-height: 620px) {
-  .ms-workbench-embedded .ms-document-tabs { padding-block: 2px; }
-  .ms-workbench-embedded .ms-document-tabs .ms-directory-tab { padding-inline: 5px; }
-  .ms-workbench-embedded .ms-document-tabs [role="tablist"] { flex-basis: 112px; }
-}
+

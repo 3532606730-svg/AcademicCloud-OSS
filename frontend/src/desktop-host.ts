@@ -19,7 +19,7 @@ export interface WatchedBibliographyFile {
 
 export type DesktopPageOcr = (
   | { state: "unavailable" | "empty"; savedRegions?: ReaderOcrRegion[] }
-  | { state: "ready"; engine?: "paddle_ppocrv6_small_local" | "paddle_cyrillic_v5_local"; modelVersion?: string; savedRegions?: ReaderOcrRegion[]; region?: ReaderOcrRegion; physicalPage: number; text: string; language: string; engineVersion: string; truncated: boolean; geometry?: { imageWidth: number; imageHeight: number; rotation: number; lineBoxes: ReaderTextBox[] }; revision?:number; correctedText?:string; correctedAt?:string }
+  | { state: "ready"; engine?: string; modelVersion?: string | null; service?: { id: string; name: string; host: string; revision: number }; savedRegions?: ReaderOcrRegion[]; region?: ReaderOcrRegion; physicalPage: number; text: string; language: string; engineVersion: string; truncated: boolean; geometry?: { imageWidth: number; imageHeight: number; rotation: number; lineBoxes: ReaderTextBox[] }; revision?:number; correctedText?:string; correctedAt?:string }
 ) & { analysis?: DesktopOcrAnalysis; strategy?: DesktopOcrStrategy;
   emptyRescan?: { missingWindowsLanguages?: string[]; text?: string; strategy: DesktopOcrStrategy; engine: string; engineVersion: string } };
 
@@ -184,6 +184,8 @@ export interface DesktopLocalBookCoverage {
   reviewPages?: number[];
   reviewPageCount?: number;
   remainingPages?: number;
+  /** Pages that an online service did not return. They are asked for again with the next run. */
+  failedPages?: number;
   truncatedPages: number;
   totalBytesRead: number;
   elapsedMs: number;
@@ -259,6 +261,8 @@ export type SubscribeDownload = (callback:(event:{key:string;state:DesktopDownlo
 type DesktopWorkstation =
   | { kind: "workspace"; firstRun?: boolean; open(section: import("../../desktop/src/workstation-commands.mjs").PreferenceSection): Promise<boolean>;
     setTheme?(mode: import("./theme.tsx").ThemeMode): void;
+    /** Present where the page draws the title row itself: opens the application menu at this place. */
+    menu?(x: number, y: number): Promise<void>;
     setAvailableCommands?(ids: string[], paletteShortcut?: string, language?: "zh-CN" | "en"): void;
     subscribeFontCheck?(check: (names:string[]) => Promise<boolean[]>): () => void;
     subscribeDownload?: SubscribeDownload;
@@ -267,9 +271,9 @@ type DesktopWorkstation =
     subscribeDownload?: SubscribeDownload;
     openSystemSettings?(target: "fonts" | "language" | "apps"): Promise<boolean>;
     subscribeSession(callback: () => void): () => void; run(id: string): Promise<boolean>;
-    openPage(target: { resourceId: string; sourceId: string; page: number }): Promise<boolean>;
+    openPage(target: { resourceId: string; sourceId: string; page?: number }): Promise<boolean>;
     diagnostics?(): Promise<DesktopDiagnosticEntry[] | null>;
-    checkUpdate?(): Promise<DesktopUpdateResult | null>; installUpdate?(version: string): Promise<DesktopUpdateResult | null>;
+    checkUpdate?(): Promise<DesktopUpdateResult | null>; installUpdate?(version: string): Promise<DesktopUpdateResult | null>; downloadUpdate?(): Promise<boolean>;
     info(): Promise<{ version: string; electron: string; origin: string } | null>; zoom(factor?: number): Promise<number | null> };
 
 type DeviceReply<T> = { ok: true; value: T } | { ok: false; code: string };
@@ -304,7 +308,8 @@ interface DesktopHostBridge {
   };
   workstation?: DesktopWorkstation;
   readerLink?: {
-    pending(): Promise<{ id: number; resourceId: string; sourceId: string; physicalPage: number } | null>;
+    /** Without a page the document opens where it was left. */
+    pending(): Promise<{ id: number; resourceId: string; sourceId: string; physicalPage: number | null } | null>;
     seen(id: number): void;
     subscribe(onAvailable: () => void): () => void;
   };
@@ -367,13 +372,15 @@ interface DesktopHostBridge {
     ocr?(key: string, language: string): Promise<{ ok: true; coverage: DesktopLocalBookCoverage } | { ok: false; code: string }>;
     cachedOcr?(action: "status" | "start" | "resume" | "stop" | "undo", languageOrUndoToken?: string): Promise<CachedOcrStatus | null>;
     cancelOcr?(jobId: string): Promise<boolean>;
-    recognizeReaderBook?(handle: string, strategy: string | DesktopOcrStrategy): Promise<{ ok: true; coverage: DesktopLocalBookCoverage } | { ok: false; code: string }>;
+    recognizeReaderBook?(handle: string, strategy: string | DesktopOcrStrategy): Promise<{ ok: true; coverage: DesktopLocalBookCoverage; failedPages?: number; failure?: string } | { ok: false; code: string }>;
     readerBookCoverage?(handle: string): Promise<DesktopLocalBookCoverage | null>;
     cancelReaderBook?(handle: string): Promise<boolean>;
     recognizeReaderPage?(handle: string, physicalPage: number, strategy: string | DesktopOcrStrategy, region?: ReaderOcrRegion): Promise<{ ok: true } | { ok: false; code: string }>;
     readPageOcr?(handle: string, physicalPage: number, region?: ReaderOcrRegion): Promise<DesktopPageOcr>;
+    /** The recognised pages of an opened original. A supplement only adds what the PDF's own text lacks. */
+    readBookOcr?(handle: string): Promise<{ page: number; text: string; supplement?: true }[] | null>;
     correctPageOcr?(handle:string,physicalPage:number,revision:number,correctedText:string,region?: ReaderOcrRegion):Promise<{ok:true;revision:number}|{ok:false;code:string}>;
-    retentionPages?(key: string): Promise<{ physicalPage: number; language: string; engineVersion: string }[] | null>;
+    retentionPages?(key: string): Promise<{ physicalPage: number; language: string; engine?: string; engineVersion: string; corrected?: true }[] | null>;
     retainOcr?(key: string, requestId: string): Promise<{ ok: true } | { ok: false; code: string }>;
     agentOcrReport?(preferred?: (import("../../backend/src/drive/document-source.ts").SelectedHolding & { libraryId: string | null })[]): Promise<import("../../backend/src/research-agent/desktop-ocr.ts").DesktopOcrReport | null>;
     runApprovedOcr?(proposalId: string, onProgress?: (progress: { saved:number; total:number }) => void): Promise<{ ok: true; savedPages: number; searchablePages: number; reviewPages?: number } | { ok: false; code: string }>;
@@ -385,7 +392,8 @@ interface DesktopHostBridge {
     list(): Promise<DesktopOfflineList>;
     open(key: string): Promise<DesktopOriginalResult>;
     citation?(handle: string, request: { style: CitationStyleId; locators: CitationLocator[] }): Promise<CitationResult | null>;
-    retry(): Promise<void>;
+    /** Returns to the workstation, to the page being read if there is one. */
+    retry(reading?: { key: string; page: number }): Promise<void>;
     show?(): Promise<void>;
     notes?(handle: string): Promise<{ items: DesktopOfflineNote[]; more: boolean } | null>;
     saveNote?(handle: string, draft: DesktopNoteDraft): Promise<boolean>;

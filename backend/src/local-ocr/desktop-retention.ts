@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 
+import { isDesktopPageEngine, WINDOWS_PAGE_ENGINE } from "@academiccloud/compute-contracts";
 import type { Persistence } from "../persistence/contracts.js";
 import type { SqliteDatabase } from "../persistence/sqlite/database.js";
 import { LocalOcrError } from "./model.js";
@@ -22,10 +23,14 @@ export interface DesktopRetentionInput {
   engineVersion: string;
   language: string;
   physicalPages: number[];
+  /** What read the pages. Clients before 0.5.3 only backed up Windows OCR and do not say so. */
+  engine?: string | undefined;
+  /** Pages whose text is the researcher's own correction. */
+  correctedPages?: number[] | undefined;
   consent: true;
 }
 export interface DesktopRetentionPage { physicalPage: number; text: string; truncated: boolean }
-interface Manifest { engineVersion: string; language: string; physicalPages: number[] }
+interface Manifest { engineVersion: string; language: string; physicalPages: number[]; engine?: string; correctedPages?: number[] }
 interface RequestRow {
   id: string; account_id: string; auth_revision: number; client_request_id: string; file_id: string; source_id: string;
   manifest_json: string; state: State; requested_at: string; expires_at: string;
@@ -33,7 +38,6 @@ interface RequestRow {
 }
 const fail = (code: ConstructorParameters<typeof LocalOcrError>[0]): never => { throw new LocalOcrError(code); };
 const manifest = (row: RequestRow): Manifest => JSON.parse(row.manifest_json) as Manifest;
-const engine = "windows_media_ocr" as const;
 const live = (row: RequestRow, now: string) => row.expires_at > now;
 const perRequestPages = DESKTOP_RETENTION_LIMITS.pagesPerRequest;
 
@@ -67,7 +71,7 @@ export class DesktopOcrRetention {
   }
 
   private memberView(row: RequestRow, now: string) {
-    return { id: row.id, resourceId: row.file_id, sourceId: row.source_id, engine, ...manifest(row),
+    return { id: row.id, resourceId: row.file_id, sourceId: row.source_id, engine: WINDOWS_PAGE_ENGINE, ...manifest(row),
       state: (row.state === "pending" || row.state === "approved") && !live(row, now) ? "expired" as const : row.state,
       requestedAt: row.requested_at, expiresAt: row.expires_at, reviewedAt: row.reviewed_at,
       storedAt: row.stored_at, withdrawnAt: row.withdrawn_at };
@@ -79,7 +83,10 @@ export class DesktopOcrRetention {
     if (!physicalPages.length || physicalPages.length > perRequestPages ||
       new Set(physicalPages).size !== physicalPages.length ||
       !physicalPages.every(page => Number.isSafeInteger(page) && page >= 1 && page <= 1_000_000)) return fail("invalid_request");
-    const details = JSON.stringify({ engineVersion: input.engineVersion, language: input.language, physicalPages });
+    const { engine = WINDOWS_PAGE_ENGINE } = input, correctedPages = [...new Set(input.correctedPages)].sort((a, b) => a - b);
+    if (!isDesktopPageEngine(engine) || !correctedPages.every(page => physicalPages.includes(page))) return fail("invalid_request");
+    const details = JSON.stringify({ engineVersion: input.engineVersion, language: input.language, physicalPages,
+      ...(engine !== WINDOWS_PAGE_ENGINE && { engine }), ...(correctedPages.length && { correctedPages }) } satisfies Manifest);
     return this.persistence.runInTransaction(() => {
       const account = this.actor(accountId);
       this.localOcr.resolveAuthorizedPdfFile(account.id, input.resourceId, input.sourceId);
@@ -199,9 +206,9 @@ export class DesktopOcrRetention {
           ORDER BY r.stored_at DESC, r.id DESC LIMIT 1`,
       ).get(account.id, resourceId, sourceId, physicalPage);
       if (!row) return null;
-      const { engineVersion, language } = JSON.parse(row.manifest_json) as Manifest;
+      const { engineVersion, language, engine = WINDOWS_PAGE_ENGINE, correctedPages } = JSON.parse(row.manifest_json) as Manifest;
       return { id: row.id, resourceId, sourceId, physicalPage, text: row.text, truncated: row.truncated === 1,
-        origin: "desktop_ocr_unverified", engine, engineVersion, language, storedAt: row.stored_at };
+        origin: correctedPages?.includes(physicalPage) ? "researcher_correction" as const : "desktop_ocr_unverified" as const, engine, engineVersion, language, storedAt: row.stored_at };
     });
   }
 }

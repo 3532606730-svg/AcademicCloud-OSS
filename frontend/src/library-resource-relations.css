@@ -8,7 +8,7 @@
 .resource-relations bdi:lang(bo) { font-family: "Microsoft Himalaya", "Noto Serif Tibetan", serif; font-size: 20px; line-height: 1.8; }
 .resource-relations bdi:lang(ar) { font-family: "Segoe UI", "Noto Naskh Arabic", sans-serif; }
 .resource-relations button { font: inherit; color: inherit; background: transparent; border: 1px solid var(--border, #cfd5de); border-radius: 3px; padding: 4px 6px; cursor: pointer; }
-.resource-relations button:hover:not(:disabled), .resource-relations button[aria-pressed=true] { background: #e6edf9; }
+.resource-relations button:hover:not(:disabled), .resource-relations button[aria-pressed=true] { background: var(--theme-selected); }
 .resource-relations button:disabled { opacity: .55; cursor: default; }
 .resource-relations-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0; }
 .resource-relations-actions label { display: flex; align-items: center; gap: 4px; }
@@ -18,7 +18,7 @@
 .resource-relations-form input, .resource-relations-form select { width: 100%; min-width: 0; box-sizing: border-box; font: inherit; padding: 5px; }
 .resource-relations-candidates { max-height: 190px; overflow: auto; }
 .resource-relations-candidates button { width: 100%; }
-.resource-relations-guard { border: 1px solid #b67c22; padding: 6px; }
+.resource-relations-guard { border: 1px solid var(--theme-warning); padding: 6px; }
 @media (max-width: 700px) {
   .resource-relations button, .resource-relations-form input, .resource-relations-form select, .resource-relations-actions label { min-height: 44px; }
   .resource-relations button { min-width: 44px; }

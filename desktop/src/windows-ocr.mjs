@@ -4,10 +4,12 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 const script = new URL("./windows-ocr.ps1", import.meta.url);
-export async function ocrContract() {
-  const packaged = new URL("../compute-runtime/node_modules/@academiccloud/compute-contracts/dist/ocr-engine.js", import.meta.url);
-  return import(existsSync(packaged) ? packaged : new URL("../../compute-contracts/dist/ocr-engine.js", import.meta.url));
-}
+const contract = name => {
+  const packaged = new URL("../compute-runtime/node_modules/@academiccloud/compute-contracts/dist/" + name, import.meta.url);
+  return import(existsSync(packaged) ? packaged : new URL("../../compute-contracts/dist/" + name, import.meta.url));
+};
+export const ocrContract = () => contract("ocr-engine.js");
+export const ocrServicesContract = () => contract("ocr-services.js");
 
 const errorWithCode = code => Object.assign(new Error(code), { code });
 

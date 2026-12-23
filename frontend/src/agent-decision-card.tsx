@@ -264,8 +264,8 @@ function wordReviewDetails(edit: Record<string, unknown>, change: Record<string,
   const rows: ReviewRows = [];
   if (typeof blockIndex === "number") {
     const range = typeof endBlockIndex === "number" && endBlockIndex !== blockIndex;
-    const location = range ? text(`第 ${blockIndex}–${endBlockIndex} 块`, `Blocks ${blockIndex}–${endBlockIndex}`)
-      : text(`第 ${blockIndex} 块`, `Block ${blockIndex}`);
+    const location = range ? text(`第 ${blockIndex}–${endBlockIndex} 段`, `Paragraphs ${blockIndex}–${endBlockIndex}`)
+      : text(`第 ${blockIndex} 段`, `Paragraph ${blockIndex}`);
     const cells=reviewCellLocation(change,1,text);
     rows.push([text("位置", "Location"), cells ? location+" · "+cells : location]);
   }
@@ -371,7 +371,10 @@ function workspaceDetails(before: Record<string, unknown>, after: Record<string,
   }
   const project = text("项目", "Project"), manuscript = text("文稿", "Manuscript");
   const source = text("文献", "Source"), locator = text("文献位置", "Source location");
-  const paragraph = typeof after.blockIndex === "number" ? text(`第 ${after.blockIndex} 个文稿块`, `Block ${after.blockIndex}`) : null;
+  const paragraph = typeof after.blockIndex === "number" ? text(`第 ${after.blockIndex} 段`, `Paragraph ${after.blockIndex}`) : null;
+  const ending = (words: string) => { const characters = [...words]; return (characters.length > 24 ? "…" : "") + characters.slice(-24).join(""); };
+  const removedNotes = (notes: unknown) => Array.isArray(notes) && notes.length
+    ? "\n" + text(`一并删除其中 ${notes.length} 条脚注：`, `Its ${notes.length} notes are removed as well: `) + notes.map(note => "“" + note + "”").join(text("；", "; ")) : "";
   const sourcePage = (value: unknown) => typeof value === "number" ? text(`PDF 第 ${value} 页`, `PDF page ${value}`) : null;
   const locationOf = ({physicalPage, locator}: Record<string, unknown>) => {
     const page = sourcePage(physicalPage);
@@ -457,7 +460,9 @@ function workspaceDetails(before: Record<string, unknown>, after: Record<string,
     case "insert_manuscript_footnote": {
       const link = record(after.sourceLink);
       const location = [link.citationLabel, locationOf(link)].filter(Boolean).join(" · ");
-      return [[manuscript, after.manuscriptTitle], [text("插入位置", "Insertion point"), paragraph],
+      return [[manuscript, after.manuscriptTitle], [text("插入位置", "Insertion point"), typeof after.afterText === "string"
+          ? paragraph + text(`，紧跟“${ending(after.afterText)}”之后`, `, right after “${ending(after.afterText)}”`)
+          : paragraph + text("末尾", ", at the end")],
         [text("段落摘录", "Excerpt"), before.blockPreview, true], [text("新增脚注", "New footnote"), after.footnoteText, true], [locator, location]];
     }
     case "patch_manuscript_text":
@@ -517,13 +522,13 @@ function workspaceDetails(before: Record<string, unknown>, after: Record<string,
           const edit = record(item);
           const sectionKind = record(before.sectionBreaks)[String(edit.blockIndex)];
           const toc = record(before.tablesOfContents)[String(edit.blockIndex)];
-          const where = text(`第 ${edit.blockIndex} 块`, `Block ${edit.blockIndex}`) + (toc
+          const where = text(`第 ${edit.blockIndex} 段`, `Paragraph ${edit.blockIndex}`) + (toc
             ? text(" 动态目录", " table of contents") + " (" + tocSummary(record(toc)) + ")" : typeof sectionKind === "string"
             ? text(" 分节符"," section break") + " (" + manuscriptStyle(sectionKind,text) + ")" : "");
           const excerpt = sameDraft && typeof edit.after==="number" && edit.after>0 && (edit.op==="insert" || edit.op==="move")
             ? context.wordExcerpt?.(edit.after) : undefined;
           const afterBlock = edit.after === 0 ? text("文首", "the start") :
-            text(`原第 ${edit.after} 块之后`, `after original block ${edit.after}`) + (excerpt ? " · “" + excerpt + "”" : "");
+            text(`原第 ${edit.after} 段之后`, `after original paragraph ${edit.after}`) + (excerpt ? " · “" + excerpt + "”" : "");
           const label = `${i + 1}. `;
           const review = record(record(after.researchChanges)[String(i)]);
           if (!review.rows && sharedPatch && (edit.op === "research" || (edit.op === "insert" && record(edit.block).type === "research_table")))
@@ -587,7 +592,7 @@ function workspaceDetails(before: Record<string, unknown>, after: Record<string,
             const description = text(" 图片"," figure") + " (" + figureSummary(figure.before) + ")";
             if (edit.op === "insert") {
               const source = record(edit.block).sourceBlockIndex;
-              return label + text(`复制原第 ${source} 块的图片`, `Copy figure from original block ${source}`) +
+              return label + text(`复制原第 ${source} 段的图片`, `Copy figure from original paragraph ${source}`) +
                 " · " + afterBlock + "\n" + figureSummary(figure.after);
             }
             if (edit.op === "move") return label + where + description + " → " + afterBlock;
@@ -612,13 +617,25 @@ function workspaceDetails(before: Record<string, unknown>, after: Record<string,
               if (typeof value==="string") return label + (edit.target==="selection" ? text("更新所选引用","Update selected reference") : text("更新引用","Update reference")) + " · " +
                 edit.expectedText + " → " + value + " (" + part + ")";
               return label + where + " · " + edit.expectedText + " → " +
-                text(`引用原第 ${edit.sourceBlockIndex} 块的${part}`, `${part} from original block ${edit.sourceBlockIndex}`);
+                text(`引用原第 ${edit.sourceBlockIndex} 段的${part}`, `${part} from original paragraph ${edit.sourceBlockIndex}`);
             }
             case "replace": return label + where + " · " + edit.expectedText + " → " + (edit.replacementText || text("删除", "Remove"));
             case "cell": return label + where + text(` 第 ${edit.row} 行第 ${edit.column} 列`, ` row ${edit.row}, column ${edit.column}`) + " · " + edit.expectedText + " → " + edit.replacementText;
             case "heading": return label + where + " → " + (edit.level ? text(`标题 ${edit.level}`, `Heading ${edit.level}`) : text("正文", "Body"));
             case "move": return label + where + " → " + afterBlock;
-            case "remove": return label + text("删除", "Remove ") + where + (sectionKind || toc ? "" : " · " + (edit.expectedText || text("空段落或分页符", "Blank paragraph or page break")));
+            case "remove": {
+              const removed = record(record(after.removals)[String(i)]);
+              const size = removed.rows ? text(`（整张表格，${removed.rows} 行 ${removed.columns} 列）`, ` (whole table, ${removed.rows} rows, ${removed.columns} columns)`) : "";
+              return label + text("删除", "Remove ") + where + size + (sectionKind || toc ? "" : " · " + (edit.expectedText || text("空段落或分页符", "Blank paragraph or page break"))) + removedNotes(removed.notes);
+            }
+            case "list": return label + where + " · " + (edit.ordered === true ? text("编号列表", "Numbered list") : edit.ordered === false ? text("项目列表", "Bulleted list") : text("列表", "List")) + "\n" +
+              text("原有各条", "Current entries") + "\n" + edit.expectedText + "\n" + text("改为", "New entries") + "\n" +
+              (Array.isArray(edit.items) ? edit.items.map(item => "- " + item).join("\n") : "") + removedNotes(record(record(after.removals)[String(i)]).notes);
+            case "block_quotation": return label + where + " → " + (edit.enabled ? text("缩进引文", "Indented quotation") : text("正文段落", "Paragraph"));
+            case "remove_note": {
+              const note = record(notes.get(edit.noteId));
+              return label + text("删除", "Remove ") + (note.placement === "endnote" ? text("尾注", "endnote") : text("脚注", "footnote")) + " " + (note.number ?? "?") + " · “" + edit.expectedText + "”";
+            }
             case "toc": return label + where + " → " + tocSummary(record(edit.settings));
             case "section": return label + where + " → " + (edit.settings === null
               ? text("恢复普通分页，移除此分节设置","Change to page break and remove section settings")
@@ -632,8 +649,9 @@ function workspaceDetails(before: Record<string, unknown>, after: Record<string,
               const kind = block.type === "page_break" ? text("分页符", "Page break") :
                 block.type === "heading" ? text(`标题 ${block.level}`, `Heading ${block.level}`) :
                 block.type === "blockquote" ? text("引文", "Quotation") :
+                block.type === "list" ? (block.ordered ? text("编号列表", "Numbered list") : text("项目列表", "Bulleted list")) :
                 block.type === "table" ? (block.headerRow ? text("含表头的表格", "Table with header") : text("表格", "Table")) : text("段落", "Paragraph");
-              const body = Array.isArray(block.rows) ? block.rows.map(row => Array.isArray(row) ? row.join(" | ") : "").join("\n") : block.text;
+              const body = Array.isArray(block.rows) ? block.rows.map(row => Array.isArray(row) ? row.join(" | ") : "").join("\n") : Array.isArray(block.items) ? block.items.map(item => "- " + item).join("\n") : block.text;
               const layout = block.paragraphFormat || block.align
                 ? " · " + manuscriptStyle({align:block.align,paragraphFormat:block.paragraphFormat},text) : "";
               return label + text("插入", "Insert ") + kind + " · " + afterBlock + layout + (body ? "\n" + body : "");
@@ -647,7 +665,7 @@ function workspaceDetails(before: Record<string, unknown>, after: Record<string,
                 return label + series + " → " + record(edit.typography).fontSizePt + text(" 磅", " pt") + changed +
                   text("，保留注号、交叉引用和注内表格的独立字号。", ". Keep note markers, cross-references and separate table font sizes.");
               }
-              const scope = typeof target === "number" ? text(`第 ${target} 块`, `Block ${target}`) : manuscriptStyle(target, text);
+              const scope = typeof target === "number" ? text(`第 ${target} 段`, `Paragraph ${target}`) : manuscriptStyle(target, text);
               return label + scope + " · " + manuscriptStyle(settings, text);
             }
             case "note_text": {
@@ -680,7 +698,7 @@ function workspaceDetails(before: Record<string, unknown>, after: Record<string,
           [after.edits.every(edit => record(edit).op === "page") ? text("排版变更", "Layout changes")
             : after.edits.every(edit => record(edit).op === "note_text") ? text("注释正文变更", "Note text changes")
             : after.edits.every(edit => record(edit).op === "reference_caption") ? text("交叉引用变更", "Cross-reference changes")
-            : text("按原文稿编号依次应用", "Apply in order using original block numbers"), changes.join("\n\n"), true]];
+            : text("依次修改（段号按现在的文稿）", "Changes in order (paragraph numbers of the current draft)"), changes.join("\n\n"), true]];
         if (citedNotes.size) rows.push([text("引用本稿已有注释", "Existing notes cited"), [...citedNotes.values()].join("\n"), true]);
         if (evidence.length) rows.push([text("本次引用的证据（编号对应上方单元格）","Evidence cited in this change (numbers match the cells above)"),
           evidence.map((note,i) => "[" + (i+1) + "] " + note.text).join("\n\n"), true]);

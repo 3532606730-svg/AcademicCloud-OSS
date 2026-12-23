@@ -51,18 +51,22 @@ export function useWorkbenchCollections(api: WorkspaceApi | undefined, accountId
 }
 export type WorkbenchCollectionsState = ReturnType<typeof useWorkbenchCollections>;
 
-export function WorkbenchCollectionsNavigation({ api, state, accountId, language, canNavigate, onOpen, onManage }: {
+export function WorkbenchCollectionsNavigation({ api, state, accountId, language, canNavigate, onOpen, onManage, rail = false, activeId }: {
   api?: WorkspaceApi; state: WorkbenchCollectionsState; accountId: string; language: Language;
   canNavigate?: () => boolean;
-  onOpen: (collection: ResearchCollection) => void; onManage: () => void;
+  /** In the sidebar the tree hangs directly under its place, without a heading of its own. */
+  rail?: boolean; activeId?: string | undefined;
+  onOpen: (collection: ResearchCollection) => void; onManage?: () => void;
 }) {
   const zh = language === "zh-CN";
-  const [expanded, setExpanded] = useState(() => readViewPreference<unknown>(accountId, "workbench-collections-expanded", true) !== false);
+  const [unfolded, setExpanded] = useState(() => readViewPreference<unknown>(accountId, "workbench-collections-expanded", true) !== false);
+  const expanded = rail || unfolded;
   const [collapsed, setCollapsed] = useState(() => {
     const value = readViewPreference<unknown>(accountId, "collection-tree-collapsed", []);
     return new Set<string>(Array.isArray(value) ? value.slice(0, 200).filter((id): id is string => typeof id === "string") : []);
   });
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [chosenId, setSelectedId] = useState<string | null>(null);
+  const selectedId = rail ? activeId ?? null : chosenId;
   const [menu, setMenu] = useState<{ collection: ResearchCollection; trigger: HTMLElement; x: number; y: number } | null>(null);
   const [editor, setEditor] = useState<{ collection?: ResearchCollection; parentId: string | null; trigger: HTMLElement | null } | null>(null);
   useEffect(() => { setEditor(null); setMenu(null); }, [api, accountId]);
@@ -94,13 +98,13 @@ export function WorkbenchCollectionsNavigation({ api, state, accountId, language
     }
   };
   const empty = !!api && state.error === null && !state.items.length;
-  return <section className="workbench-collections" data-empty={empty || undefined} aria-busy={state.loading} aria-label={zh ? "我的收藏集" : "My collections"}>
+  return <section className={rail ? "workbench-collections workbench-collections--rail" : "workbench-collections"} data-empty={empty || undefined} aria-busy={state.loading} aria-label={zh ? "我的收藏集" : "My collections"}>
     {empty && state.loading && <span role="status" className="visually-hidden">{zh ? "正在加载收藏集…" : "Loading collections…"}</span>}
-    {!empty && <button className="workbench-collections-heading" type="button" aria-expanded={expanded} onClick={() => setExpanded((value) => { writeViewPreference(accountId, "workbench-collections-expanded", !value); return !value; })}>
+    {!empty && !rail && <button className="workbench-collections-heading" type="button" aria-expanded={expanded} onClick={() => setExpanded((value) => { writeViewPreference(accountId, "workbench-collections-expanded", !value); return !value; })}>
       <span aria-hidden="true">{expanded ? "⌄" : "›"}</span><span>{zh ? "我的收藏集" : "My collections"}</span>
     </button>}
     {!empty && expanded && <>
-      {state.loading && <p role="status">{zh ? "正在加载…" : "Loading…"}</p>}
+      {state.loading && !(rail && rows.length) && <p role="status">{zh ? "正在加载…" : "Loading…"}</p>}
       {state.error !== null && <div role="alert"><span>{zh ? "收藏集暂未加载" : "Collections unavailable"}</span><button type="button" onClick={state.reload}>{zh ? "重试" : "Retry"}</button></div>}
       <ul ref={tree} role="tree" aria-label={zh ? "收藏集" : "Collections"}>{rows.map(({ collection, depth, hasChildren }, index) => <li role="none" key={collection.id} className="collection-tree-row">
         {hasChildren && <button type="button" className="collection-tree-toggle" style={{ insetInlineStart: `${depth * 14 + 6}px` }} aria-label={`${collapsed.has(collection.id) ? (zh ? "展开" : "Expand") : (zh ? "折叠" : "Collapse")}: ${collection.name}`} onClick={() => { focus(index); toggle(collection.id, !collapsed.has(collection.id)); }}>{collapsed.has(collection.id) ? "›" : "⌄"}</button>}
@@ -108,8 +112,8 @@ export function WorkbenchCollectionsNavigation({ api, state, accountId, language
           <FolderIcon size={16} /><bdi dir="auto" data-script={/\p{Script=Mongolian}/u.test(collection.name) ? "mongolian" : undefined}>{collection.name}</bdi><small>{collection.itemCount}</small>
         </button>
       </li>)}</ul>
-      {!state.loading && state.error === null && !state.items.some((item) => !item.archivedAt) && <p>{zh ? "还没有收藏集" : "No collections yet"}</p>}
-      <button className="workbench-collections-manage" type="button" onClick={onManage}>{zh ? "管理收藏集…" : "Manage collections…"}</button>
+      {!rail && !state.loading && state.error === null && !state.items.some((item) => !item.archivedAt) && <p>{zh ? "还没有收藏集" : "No collections yet"}</p>}
+      {onManage && <button className="workbench-collections-manage" type="button" onClick={onManage}>{zh ? "管理收藏集…" : "Manage collections…"}</button>}
     </>}
     {api && (empty || expanded) && <button className={empty ? "collection-empty-action" : "workbench-collections-manage"} type="button"
       onClick={(event) => { if (canNavigate?.() !== false) setEditor({ parentId: null, trigger: event.currentTarget }); }}>
@@ -147,7 +151,7 @@ export function WorkbenchCollectionPicker({ api, state, resourceIds, language, r
   }, [busy]);
   const close = useHistoryDialog(onClose, { canClose: () => !busyRef.current });
   const dialog = useModalDialog(close, false, returnFocus);
-  const ids = [...new Set(resourceIds)].slice(0, 100);
+  const ids = [...new Set(resourceIds)];
   const submit = async () => {
     if (busyRef.current || !selected || state.loading || state.error !== null || !ids.length) return;
     busyRef.current = true;

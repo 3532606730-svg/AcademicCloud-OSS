@@ -38,6 +38,8 @@ export class AiConnectionError extends Error {
   beforeRequest?: true;
   /** The local model sent response headers, then closed before its HTTP body was complete. */
   interruptedDeviceResponse?: true;
+  /** How long a busy service asked to be left alone. */
+  retryAfterMs?: number;
   /** httpStatus is set when the provider refused an operation with a status, before any generation. */
   constructor(readonly code: AiConnectionErrorCode, readonly httpStatus?: number) { super(code); this.name = "AiConnectionError"; }
 }

@@ -26,9 +26,24 @@ export const CITATION_STYLE_TO_CSL = {
 } as const satisfies Record<ManuscriptCitationStyle, string>;
 
 /** The saved PDF position and the scholar's edition locator are independent. */
+/** The printed page where it is known, with the page of the file behind it: 第 159 页（PDF 第 179 页）. */
 export function manuscriptSourceLocation(physicalPage: number | null, locator: string | null, zh: boolean): string {
-  const pdf = physicalPage ? (zh ? `PDF 物理第 ${physicalPage} 页` : `PDF physical page ${physicalPage}`) : "";
-  return [locator?.trim(), pdf].filter(Boolean).join(" · ");
+  const pdf = physicalPage ? pdfPageLabel(physicalPage, zh) : "", printed = locator?.trim();
+  return !printed ? pdf : pdf ? printed + (zh ? `（${pdf}）` : ` (${pdf})`) : printed;
+}
+
+export function pdfPageLabel(physicalPage: number, zh: boolean): string {
+  return zh ? `PDF 第 ${physicalPage} 页` : `PDF p. ${physicalPage}`;
+}
+
+/** A source note as one sentence, for example 《书名》，第 159 页（PDF 第 179 页）。 The basis says what kind of text was quoted. */
+export function manuscriptNoteText(citation: string, physicalPage: number | null, locator: string | null, zh: boolean, basis = ""): string {
+  const work = citation.trim().replace(zh ? /[。．.]$/u : /(?<!\bet al)(?<!\b\p{Lu})\.$/u, "");
+  const pdf = physicalPage ? pdfPageLabel(physicalPage, zh) : "", printed = locator?.trim() ?? "";
+  const main = [work, printed || pdf].filter(Boolean).join(zh ? "，" : ", ");
+  if (!main) return "";
+  const extra = [printed && pdf, basis.trim()].filter(Boolean).join(zh ? "；" : "; ");
+  return main + (extra && (zh ? `（${extra}）` : ` (${extra})`)) + (zh ? "。" : /\.$/u.test(main) && !extra ? "" : ".");
 }
 
 export type SourceFreshnessStatus = "current" | "source_changed" | "unavailable" | "fileless";

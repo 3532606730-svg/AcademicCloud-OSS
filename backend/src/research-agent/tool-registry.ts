@@ -13,6 +13,8 @@ import { SCHOLARLY_V2_TOOL_NAMES, scholarlyV2ToolScopeAllows } from "./scholarly
 import type { SqliteDatabase } from "../persistence/sqlite/database.js";
 import { AGENT_ERROR_CODES as CODES, isInvestigationSummary, selectedWholeSource, freezeSnapshot as frozen, RESEARCH_INVALID_ARGUMENTS_KEY, type AgentErrorCode, type AgentRunState, type CoreExecutionContext, type CoreToolPort, type ExplicitScope, type Json, type SourceReadReceipt,
   type RunEnvelope, type ToolDefinition, type ToolRegistry, type ToolResult, type WorkspaceContext } from "./contracts.js";
+import { ManuscriptError } from "../manuscripts/validation.js";
+import { refusalKey, refusalReason, type RefusalReason } from "./refusal-reasons.js";
 import { checkedRegistry, providerDigest, providerId, providerJson, TOOL_CALL_RECEIPTS } from "./provider-model.js";
 import type { ResearchResolvedToolResult } from "./provider-model.js";
 import { ResearchAgentStoreError, type ResearchAgentPrincipal, type ResearchAgentStore } from "./store.js";
@@ -37,12 +39,11 @@ export interface ResearchToolEvidence {
 }
 /** An interrupted composite read remains pending for the next lease. */
 export class ResearchReadPaused extends Error {}
-export class InvestigationInterrupted extends ResearchReadPaused {}
 export class ResearchToolError extends Error {
-  constructor(readonly code: AgentErrorCode) { super(code); this.name = "ResearchToolError"; }
+  constructor(readonly code: AgentErrorCode, readonly reason?: RefusalReason) { super(code); this.name = "ResearchToolError"; }
 }
 function fail(code: AgentErrorCode): never { throw new ResearchToolError(code); }
-const failure = (code: AgentErrorCode): ToolResult<Json> => ({ok:false,error:{code,retry:code === "outcome_unknown" ? "same_idempotency_key" : "never",messageKey:`research_agent.${code}`}});
+const failure = (code: AgentErrorCode, reason?: RefusalReason): ToolResult<Json> => ({ok:false,error:{code,retry:code === "outcome_unknown" ? "same_idempotency_key" : "never",messageKey:refusalKey(code,reason)}});
 /** Tools that read Library-wide state (the catalogue and the shared text pipeline) rather than chosen sources. */
 const LIBRARY_WIDE_TOOLS: ReadonlySet<string> = new Set([CATALOGUE_DISCOVERY_TOOL, LIBRARY_PDF_STATES_TOOL,"start_library_ocr","read_library_ocr_status","start_library_cataloguing","read_library_cataloguing_status"]);
 function scopeAllows(version: string, scope: ExplicitScope, definition: ToolDefinition, workspace?: WorkspaceContext, webEnabled = false, desktopOcr = false): boolean {
@@ -133,6 +134,9 @@ function errorCode(error: unknown): AgentErrorCode {
   if (error && typeof error === "object" && "code" in error && CODES.includes(error.code as AgentErrorCode)) return error.code as AgentErrorCode;
   return "provider_failure";
 }
+function errorReason(error: unknown): RefusalReason | undefined {
+  return error instanceof ResearchToolError || error instanceof ManuscriptError ? error.reason : undefined;
+}
 interface CallRow {
   run_id:string;account_id:string;call_id:string;registry_version:string;tool_name:string;tool_version:string;effect:ToolDefinition["effect"];
   request_digest:string;lease_epoch:number;state:"running"|"succeeded"|"failed"|"outcome_unknown";reason_code:string|null;
@@ -188,7 +192,7 @@ export class ResearchToolRegistry implements CoreToolPort {
     }else if(value.ok===false){
       if(keys!=="error,ok" || !value.error || Object.keys(value.error).sort().join(",")!=="code,messageKey,retry"
         || !CODES.includes(value.error.code) || !["never","new_run","same_idempotency_key","reauthorize"].includes(value.error.retry)
-        || value.error.messageKey!==`research_agent.${value.error.code}`)fail("invalid_input");
+        || (value.error.messageKey!==refusalKey(value.error.code) && !refusalReason(value.error.code,value.error.messageKey)))fail("invalid_input");
     }else fail("invalid_input");
     return frozen(value);
   }
@@ -317,9 +321,8 @@ export class ResearchToolRegistry implements CoreToolPort {
         return result;
       });
     }catch(error){
-      if (error instanceof ResearchReadPaused && handler.definition.effect === "read" &&
-        (context.pauseRequested?.() || (error instanceof InvestigationInterrupted && handler.definition.name === "investigate_sources"))) throw error;
-      const result=failure(errorCode(error));
+      if (error instanceof ResearchReadPaused && handler.definition.effect === "read" && context.pauseRequested?.()) throw error;
+      const result=failure(errorCode(error),errorReason(error));
       // Caller cancellation/lease loss fences publication. A late handler cannot
       // turn the pending ledger record into a successful current result.
       try{

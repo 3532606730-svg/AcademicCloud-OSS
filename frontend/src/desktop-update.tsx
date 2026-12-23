@@ -8,8 +8,8 @@ const messages: Record<DesktopUpdateState, [string, string]> = {
   unavailable: ["无法完成更新请求，请检查网络并稍后重试。", "The update request failed. Check your connection and try again."],
   current: ["本机版本与官方发布版本一致。", "Your version matches the official release."],
   "older-release": ["本机版本高于官方发布版本，已保留当前版本。", "Your version is newer than the published release and will be kept."],
-  "manual-install": ["此副本需要手动升级。请从 AcademicCloud 云盘的客户端下载入口取得正式签名安装包。", "This copy requires a manual upgrade. Use the signed installer from AcademicCloud Drive."],
-  "unsigned-client": ["Windows 无法验证此副本的发布者。请通过 AcademicCloud 云盘取得正式签名安装包。", "Windows could not verify this copy’s publisher. Obtain the signed installer from AcademicCloud Drive."],
+  "manual-install": ["有新版本，需要手动升级：下载安装包，退出 AcademicCloud 后运行一次，资料和设置都会保留。", "A newer version is available. Download the installer, quit AcademicCloud and run it once. Your material and settings are kept."],
+  "unsigned-client": ["有新版本。这份客户端没有数字签名，不能自动更新：下载安装包，退出 AcademicCloud 后运行一次，资料和设置都会保留。", "A newer version is available. This copy is not signed, so it cannot update itself. Download the installer, quit AcademicCloud and run it once. Your material and settings are kept."],
   "verification-failed": ["Windows 发布者验证失败，请稍后重新检查。", "Windows publisher verification failed. Check again later."],
   available: ["发现新版本。", "A newer release is available."],
   "invalid-release": ["发布文件格式或大小无法验证，请稍后重试。", "The published file has an invalid format or size. Try again later."],
@@ -23,9 +23,10 @@ const messages: Record<DesktopUpdateState, [string, string]> = {
   started: ["Windows 已启动安装程序。重新打开应用后可在此核对版本。", "Windows started the installer. Reopen the app to check the installed version."],
 };
 
-export function DesktopUpdate({ check, install, zh }: {
+export function DesktopUpdate({ check, install, download, zh }: {
   check?: (() => Promise<DesktopUpdateResult | null>) | undefined;
   install?: ((version: string) => Promise<DesktopUpdateResult | null>) | undefined;
+  download?: (() => Promise<boolean>) | undefined;
   zh: boolean;
 }) {
   const [result, setResult] = useState<DesktopUpdateResult | null>(null);
@@ -40,6 +41,7 @@ export function DesktopUpdate({ check, install, zh }: {
     } catch { setResult({ state: "unavailable" }); }
     finally { setPending(null); }
   }
+  const manual = result?.state === "manual-install" || result?.state === "unsigned-client";
   const status = pending === "check" ? (zh ? "正在检查官方版本清单…" : "Checking the official release list…")
     : pending === "install" ? (zh ? "正在等待确认、下载并验证安装包…" : "Confirm the update, then wait while the installer downloads and is verified…")
     : result ? messages[result.state][zh ? 0 : 1] : "";
@@ -48,6 +50,9 @@ export function DesktopUpdate({ check, install, zh }: {
       {zh ? "检查更新" : "Check for updates"}</button>
     {result?.state === "available" && result.version && <button type="button" className="button" disabled={!!pending}
       onClick={() => void run("install")}>{zh ? "下载并安装" : "Download and install"} {result.version}</button>}
+    {manual && result.version && download && <button type="button" className="button button--primary" disabled={!!pending}
+      onClick={() => void download().then(opened => { if (!opened) setResult({ state: "unavailable" }); }, () => setResult({ state: "unavailable" }))}>
+      {zh ? "下载安装包" : "Get the installer"} {result.version}</button>}
     <p role="status">{status} {!pending && result?.version && ["available", "manual-install", "unsigned-client"].includes(result.state) &&
       (zh ? `发布版本 ${result.version}` : `Published version ${result.version}`)}</p>
   </div>;

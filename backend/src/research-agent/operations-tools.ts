@@ -13,6 +13,7 @@ import {
 } from "./manuscript-tools-contract.js";
 import { parseResearchBookResumeInspection, parseResearchOperation, parseResearchPageRetryInspection, ResearchOperationError, type ResearchAgentOperations, type ResearchOperationInput, type ResearchOperationReceipt, type ResearchWorkspaceWriteInput } from "./operations.js";
 import { providerId, providerJson } from "./provider-model.js";
+import { refusalKey } from "./refusal-reasons.js";
 import { ResearchAgentStoreError } from "./store.js";
 import { ResearchToolError, type RegisteredResearchTool } from "./tool-registry.js";
 
@@ -115,7 +116,8 @@ function sameResult(actual: ToolResult<Json>, expected: ToolResult<Json>): void 
 }
 export function operationFailure(error: unknown): ToolResult<Json> {
     if (error instanceof ResearchOperationError || error instanceof ResearchAgentStoreError || error instanceof ResearchToolError) return { ok: false, error: {
-      code: error.code, retry: error.code === "outcome_unknown" ? "same_idempotency_key" : "never", messageKey: `research_agent.${error.code}`,
+      code: error.code, retry: error.code === "outcome_unknown" ? "same_idempotency_key" : "never",
+      messageKey: refusalKey(error.code, "reason" in error ? error.reason : undefined),
     } };
     throw error;
 }
@@ -554,7 +556,7 @@ export function createResearchWorkspaceWriteTools(operations: ResearchAgentOpera
   const insertManuscriptFootnoteTool = makeWorkspaceProposalTool(
     PROPOSE_MANUSCRIPT_FOOTNOTE_TOOL,
     "insert_manuscript_footnote",
-    "Prepare appending a footnote to a specific 1-based text block (heading, paragraph, or blockquote) in one of the researcher's own private Manuscripts, protected by expectedRevision CAS. Always call read_manuscript_content first to read the current revision and blockIndex. Prepare several footnotes from the same read with the same expectedRevision, one call each. Each is confirmed and written on its own.",
+    "Prepare a new footnote in one of the researcher's own private Manuscripts, protected by expectedRevision CAS. Always call read_manuscript_content first to read the current revision and blockIndex. Name the exact words the note belongs to in afterText, for example the quotation with its closing mark, and the mark is placed right after them. Without afterText it stands at the end of the block. Prepare several footnotes from the same read with the same expectedRevision, one call each. Each is confirmed and written on its own.",
     {
       type: "object",
       additionalProperties: false,
@@ -562,7 +564,8 @@ export function createResearchWorkspaceWriteTools(operations: ResearchAgentOpera
       properties: {
         manuscriptId: identifierSchema,
         expectedRevision: { type: "integer", minimum: 1 },
-        blockIndex: { type: "integer", minimum: 1, maximum: 100_000 },
+        blockIndex: { type: "integer", minimum: 1, maximum: 100_000, description: "1-based number of a heading, paragraph, quotation or list." },
+        afterText: { type: "string", minLength: 1, maxLength: 40_000, description: "Exact words of this block that the note mark follows, copied from read_manuscript_content and occurring once. End with the last character before the mark." },
         text: { type: "string", minLength: 1, maxLength: 20_000 },
         sourceLink: {
           anyOf: [

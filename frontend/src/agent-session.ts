@@ -16,6 +16,8 @@ export interface AgentRunView {
   transient?: true;
   pauseRequested?: true;
   modelQueued?: true;
+  /** The service turned the request away or could not be reached. The same step goes out again by itself. */
+  modelRetry?: "busy" | "unreachable";
 }
 export type { AgentConversationSummary } from "../../backend/src/research-agent/contracts.ts";
 export interface AgentConversationPage { conversations: AgentConversationSummary[]; nextCursor?: string | null }
@@ -267,7 +269,7 @@ export async function pollAgentRun(api: AgentSessionApi, state: AgentSessionStat
   const conversation = TERMINAL_AGENT_STATES.has(snapshot.run.status) ? await api.getConversation(state.conversation.conversationId, signal) : state.conversation;
   const events = [...state.events, ...fresh].sort((left, right) => left.sequence - right.sequence);
   const allowOutput = !snapshot.run.transient || (showTemporary && Date.parse(snapshot.temporaryUntil ?? "") > Date.now());
-  const statusOnly = allowOutput && snapshot.run.status === "running" && !snapshot.run.modelQueued && snapshot.draft?.text === "";
+  const statusOnly = allowOutput && snapshot.run.status === "running" && !snapshot.run.modelQueued && !snapshot.run.modelRetry && snapshot.draft?.text === "";
   return { ...state, conversation, pointer, reasoningActive: statusOnly && snapshot.draft?.reasoningActive === true,
     writingActive: statusOnly && snapshot.draft?.writingActive === true, run: snapshot.run, output: allowOutput ? snapshot.output.content : "", draft: snapshot.draft?.text ?? "", events,
     modelReasoningSteps: snapshot.modelReasoningSteps,

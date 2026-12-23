@@ -374,18 +374,24 @@ function Publisher({api,account,zh,project,onOpen,fullApi,online}:Base & Open & 
   </section>;
 }
 
-export function SharedProjectsPanel({api,account,project,zh,onOpen,fullApi}:Base & Open & {project?:Project}) {
-  const [view,setView]=useState<"share"|"inbox"|null>(null),[online,setOnline]=useState(navigator.onLine);
+export type SharingView = "share" | "inbox" | null;
+/** Whether this project holds a quotation that can be offered to a project shared by someone else. */
+export const canContribute = (cards: Project["cards"]) => cards.some(card=>!card.archivedAt && card.evidenceKind==="primary_quote");
+
+export function SharedProjectsPanel({api,account,project,zh,onOpen,fullApi,view:chosen,onView}:Base & Open & {project?:Project;
+  /** The project page opens the parts from its own header. */ view?:SharingView; onView?:(view:SharingView)=>void}) {
+  const [ownView,setOwnView]=useState<SharingView>(null),[online,setOnline]=useState(navigator.onLine);
+  const view=onView ? chosen ?? null : ownView, setView=onView ?? setOwnView;
   useEffect(()=>{
     const change=()=>setOnline(navigator.onLine);
     window.addEventListener("online",change);window.addEventListener("offline",change);
     return ()=>{window.removeEventListener("online",change);window.removeEventListener("offline",change);};
   },[]);
   return <div className="ms-section-body">
-    {online && <div className="ms-row-form">
+    {online && !onView && <div className="ms-row-form">
     {project && <button type="button" className="button" aria-expanded={view==="share"} onClick={()=>setView(view==="share" ? null : "share")}>
       {zh?"共享当前课题":"Share this project"}</button>}
-    {(!project || project.cards.some(card=>!card.archivedAt && card.evidenceKind==="primary_quote")) &&
+    {(!project || canContribute(project.cards)) &&
       <button type="button" className="button button--quiet" aria-expanded={view==="inbox"} onClick={()=>setView(view==="inbox" ? null : "inbox")}>
         {project ? (zh?"向获邀课题提供原引":"Contribute a quotation") : (zh?"收到的共享课题":"Project sharing")}</button>}
     </div>}

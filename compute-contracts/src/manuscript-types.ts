@@ -53,14 +53,18 @@ export interface ManuscriptFootnoteRun {
   readonly sourceLink?: ManuscriptFootnoteSourceLink | null;
 }
 
-/** Plain-text proposals cannot edit a citation, a NOTEREF or rich content. */
+/** A note whose wording can be replaced as plain text. A linked citation keeps its link to the source.
+ * Tables, linked labels inside a note and NOTEREF markers need the editor. */
 export function canEditManuscriptNoteText(note: ManuscriptFootnoteRun): boolean {
-  return !note.referenceTo && !note.layout && !note.sourceLink;
+  return !note.referenceTo && !note.layout?.some(block => block.type !== "paragraph" || block.links);
 }
 
 export function replaceManuscriptNoteText(note: ManuscriptFootnoteRun, text: string, layout?: ManuscriptFootnoteRun["layout"]) {
-  if (note.referenceTo || (note.layout && !layout)) return undefined;
-  return { ...note, text, ...(layout && { layout }) };
+  if (note.referenceTo) return undefined;
+  if (!note.layout || layout) return { ...note, text, ...(layout && { layout }) };
+  if (!canEditManuscriptNoteText(note)) return undefined;
+  // One line of the new wording is one Word paragraph, as in the text the model and the researcher read.
+  return { ...note, text, layout: text.split("\n").map(line => ({ type: "paragraph" as const, text: line })) };
 }
 
 export type ManuscriptInlineNode = ManuscriptTextRun | ManuscriptFootnoteRun;

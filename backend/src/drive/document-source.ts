@@ -17,6 +17,8 @@ export type SelectedHolding = Omit<SourceVersion, "sourceId"> & { sourceId: stri
 const holdingId = /^[A-Za-z0-9_-]{1,128}$/u;
 export const SELECTED_HOLDING_KEYS = ["resourceId", "artifactId", "artifactVersionId", "sourceId"] as const;
 export const MAX_SELECTED_HOLDINGS = 100;
+/** Files and folders one selection can move, delete, restore or collect. */
+export const MAX_BULK_ITEMS: number = 1_000;
 export function isSelectedHoldings(value:unknown): value is SelectedHolding[] {
   if (!Array.isArray(value) || !value.length || value.length > MAX_SELECTED_HOLDINGS) return false;
   const seen = new Set<string>();

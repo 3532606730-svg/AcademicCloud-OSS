@@ -41,6 +41,7 @@ declare module "fastify" {
     /** Internal Core composition for the research runtime. No HTTP grant. */
     researchAgentCore?: () => Promise<ResearchAgentCore>;
     deviceResearchApplication?: () => Promise<FastifyInstance>;
+    ocrServices?: import("../ocr-services/service.js").OcrServicesService;
   }
 }
 

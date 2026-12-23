@@ -12,7 +12,7 @@ import { freezeRun } from '../contracts.js';
 import { fitMessageCount } from '../context-budget.js';
 import { PROVIDER_STEP_LIMITS, checkedRegistry, MAX_STEP_OUTPUT_TOKENS, MAX_THINKING_SIGNATURE, providerDigest, providerId, providerInteger, providerJson, providerObject, providerStepDiagnostic, providerString, ResearchProviderError } from '../provider-model.js';
 import type { ResearchProviderService } from '../provider-service.js';
-import { advertisedResearchTools, InvestigationInterrupted, ResearchReadPaused, ResearchToolError, type ResearchToolRegistry } from '../tool-registry.js';
+import { advertisedResearchTools, ResearchReadPaused, ResearchToolError, type ResearchToolRegistry } from '../tool-registry.js';
 import type { ResearchAgentStore } from '../store.js';
 import { refusalForModel } from '../tool-refusal.js';
 import type { ResearchAgentOperations, ResearchOperationReceipt } from '../operations.js';
@@ -170,9 +170,9 @@ export function createCoreToolLoopSession(ports: CoreToolLoopPorts, claimed: Cor
   // The SDK may convert a thrown tool error into a tool result. Keep the pause local to this
   // invocation and exit before any subsequent tool or model dispatch, including on replay.
   const pause = new Error('pause_requested');
-  let yielding = false, interrupted = false;
+  let yielding = false;
   const pauseAtBoundary = () => {
-    if (interrupted || (!envelope.devicePageOcr && !fatal && ports.pauseRequested?.())) {
+    if (!envelope.devicePageOcr && !fatal && ports.pauseRequested?.()) {
       yielding = true;
       throw pause;
     }
@@ -219,7 +219,6 @@ export function createCoreToolLoopSession(ports: CoreToolLoopPorts, claimed: Cor
       fatal = new ResearchProviderError(failure);
     return stored.result;
     } catch(error) {
-      if (error instanceof InvestigationInterrupted) interrupted = true;
       if (error instanceof ResearchReadPaused) pauseAtBoundary();
       fatal = error instanceof ResearchProviderError ? error : new ResearchProviderError(
         error && typeof error === 'object' && 'code' in error ? error.code as AgentErrorCode : 'provider_failure');
@@ -496,11 +495,11 @@ export function createCoreToolLoopSession(ports: CoreToolLoopPorts, claimed: Cor
         return { status, text: ports.store.privateOutput(principal, envelope.runId).content, modelSteps: checkpoint!.nextModelStep - 1 };
       } catch (error) {
         if (yielding && checkpoint) {
-          if (waitingApproval && !interrupted) {
+          if (waitingApproval) {
             persist({ ...checkpoint, phase: 'waiting_approval' }, 'waiting_approval');
             return { status: 'waiting_approval', text: ports.store.privateOutput(principal, envelope.runId).content, modelSteps: checkpoint.nextModelStep - 1 };
           }
-          persist(checkpoint, 'paused', undefined, interrupted ? 'outcome_unknown' : undefined);
+          persist(checkpoint, 'paused');
           return { status: 'paused', text: ports.store.privateOutput(principal, envelope.runId).content, modelSteps: checkpoint.nextModelStep - 1 };
         }
         if (mayPersistFailure && checkpoint && checkpoint.phase !== 'completed' && checkpoint.phase !== 'partial') {

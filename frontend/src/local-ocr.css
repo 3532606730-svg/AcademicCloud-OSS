@@ -6,9 +6,9 @@
 .pdf-reader__ocr { flex: 0 1 auto; min-height: 0; max-height: min(38dvh, 22rem); overflow: auto; }
 .pdf-reader__ocr .local-ocr__panel { max-height: none; overflow: visible; }
 .local-ocr__panel label, .local-ocr-dialog label { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; min-width: 0; }
-.local-ocr__panel textarea, .local-ocr__panel select, .local-ocr-dialog input { width: 100%; max-width: 100%; box-sizing: border-box; padding: 8px; border: 1px solid #bcc9c4; border-radius: 6px; color: inherit; background: #fff; }
+.local-ocr__panel textarea, .local-ocr__panel select, .local-ocr-dialog input { width: 100%; max-width: 100%; box-sizing: border-box; padding: 8px; border: 1px solid var(--theme-border-strong); border-radius: 6px; color: inherit; background: var(--theme-surface); }
 .local-ocr__panel textarea { resize: vertical; }
-.local-ocr__panel button, .local-ocr-dialog button { min-height: 32px; padding: 5px 9px; border: 1px solid #bcc9c4; border-radius: 6px; background: #fff; color: inherit; cursor: pointer; }
+.local-ocr__panel button, .local-ocr-dialog button { min-height: 32px; padding: 5px 9px; border: 1px solid var(--theme-border-strong); border-radius: 6px; background: var(--theme-surface); color: inherit; cursor: pointer; }
 .local-ocr button:disabled, .local-ocr-dialog button:disabled { opacity: .55; cursor: default; }
 .local-ocr__hint { color: var(--muted, #586b64); font-size: .8rem; }
 .local-ocr pre, .local-ocr-dialog pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .82rem; }
@@ -17,12 +17,12 @@
 .local-ocr__result li small { display: block; color: var(--muted, #586b64); }
 .local-ocr__frame { position: relative; width: 100%; margin: 8px 0; line-height: 0; }
 .local-ocr__frame img { width: 100%; height: auto; }
-.local-ocr__frame span { position: absolute; border: 1px solid #b02a2a; box-sizing: border-box; background: rgb(245 230 70 / 12%); }
-.local-ocr__conflict { padding: 10px; background: #fff4d6; border-radius: 6px; }
-.local-ocr__cloud-box { padding: 10px 12px; margin: 8px 0; background: #f3f7f5; border: 1px solid #cddad5; border-radius: 8px; }
+.local-ocr__frame span { position: absolute; border: 1px solid var(--theme-danger); box-sizing: border-box; background: rgb(245 230 70 / 12%); }
+.local-ocr__conflict { padding: 10px; background: var(--theme-warning-soft); border-radius: 6px; }
+.local-ocr__cloud-box { padding: 10px 12px; margin: 8px 0; background: var(--theme-subtle); border: 1px solid var(--theme-border); border-radius: 8px; }
 .local-ocr__range-row { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 10px; margin: 6px 0; }
 .local-ocr__range-row label { margin: 0; flex: 0 1 110px; }
-.local-ocr__range-row input { width: 100%; box-sizing: border-box; padding: 6px 8px; border: 1px solid #bcc9c4; border-radius: 6px; background: #fff; color: inherit; }
+.local-ocr__range-row input { width: 100%; box-sizing: border-box; padding: 6px 8px; border: 1px solid var(--theme-border-strong); border-radius: 6px; background: var(--theme-surface); color: inherit; }
 .local-ocr__panel label.local-ocr__consent { flex-direction: row; align-items: flex-start; gap: 8px; font-size: .82rem; cursor: pointer; }
 .local-ocr__panel label.local-ocr__consent input { width: auto; margin-top: 2px; }
 .local-ocr__online-tab { display: flex; flex-direction: column; gap: 10px; }

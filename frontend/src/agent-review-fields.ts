@@ -21,7 +21,7 @@ export function reviewCellLocation(anchor:Fields, base:0|1, text:Text) {
 export function revisionContext(rows:ReviewRows,location:unknown,change:Fields,text:Text,showBlock:boolean) {
   const {blockIndex,prefix,suffix}=record(location);
   if (typeof blockIndex!=="number" || typeof prefix!=="string" || typeof suffix!=="string") return;
-  if (showBlock) rows.push([text("位置","Location"),text(`第 ${blockIndex} 块`,`Block ${blockIndex}`)]);
+  if (showBlock) rows.push([text("位置","Location"),text(`第 ${blockIndex} 段`,`Paragraph ${blockIndex}`)]);
   if (change.kind==="comment") {
     rows.push([text("批注位置","Comment position"),text("〔此处〕","[Here]"),true,{prefix,suffix}]);
     return;
@@ -37,7 +37,7 @@ export function revisionContext(rows:ReviewRows,location:unknown,change:Fields,t
 export function moveDecision(rows:ReviewRows,change:Fields,location:unknown,accept:boolean,text:Text) {
   const {blockIndex,prefix,suffix}=record(record(location).from);
   if (typeof blockIndex==="number" && typeof prefix==="string" && typeof suffix==="string") {
-    rows.push([text("原位 · 第 "+blockIndex+" 块","Original position · Block "+blockIndex),text("〔此处〕","[Here]"),true,{prefix,suffix}]);
+    rows.push([text("原位 · 第 "+blockIndex+" 段","Original position · Paragraph "+blockIndex),text("〔此处〕","[Here]"),true,{prefix,suffix}]);
   } else rows.push([text("原位","Original position"),text("请回到文稿核对","Check the manuscript")]);
   rows.push([text("移动文字","Moved text"),change.proposedText ?? change.text,true],
     [text("确认后","On approval"),accept ? text("接受移动，文字留在现位","Accept the move and keep the text here")
@@ -166,7 +166,7 @@ export function researchReview(name: unknown, before: Fields, input: Fields, tex
     };
     if (edit) {
       const index=before.blockIndex;
-      if (typeof index==="number" && index>0) add("位置","Location",text(`第 ${index} 块`,`Block ${index}`));
+      if (typeof index==="number" && index>0) add("位置","Location",text(`第 ${index} 段`,`Paragraph ${index}`));
       if (typeof anchor.item==="number") add("列表项","List item",anchor.item+1);
       if (change.detached) add("位置","Location",text("原位置已失效","Original location unavailable"));
       else if (exact) {

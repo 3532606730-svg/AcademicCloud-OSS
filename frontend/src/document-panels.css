@@ -200,7 +200,7 @@
 .document-panel .metadata-suggestions-status::before { content: ""; width: .4rem; height: .4rem; flex: 0 0 auto; border-radius: 50%; background: currentColor; }
 .document-panel .metadata-suggestions-state--applied,
 .document-panel .metadata-suggestions-state--ai_succeeded_reviewable { color: var(--forest-deep, #304e7a); }
-.document-panel .metadata-suggestions-state--failed { color: #a14335; }
+.document-panel .metadata-suggestions-state--failed { color: var(--theme-danger); }
 .document-panel .metadata-suggestions-status .activity-error { flex-basis: 100%; }
 .document-panel .ai-bibliographic-record { display: grid; gap: .95rem; min-width: 0; padding: 1rem; border: 1px solid var(--line); border-radius: .4rem; background: var(--paper); }
 .document-panel .ai-bibliographic-record .eyebrow { margin: 0 0 .35rem; color: var(--forest); font-size: .72rem; }

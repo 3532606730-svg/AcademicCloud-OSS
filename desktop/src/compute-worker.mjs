@@ -10,8 +10,8 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { originalFileIdentity, sameOriginalFile } from "./original-cache.mjs";
 import { pageWindowLimit } from "./search-page-samples.mjs";
-import { openWindowsOcr } from "./windows-ocr.mjs";
-import { recognizeFrame, reviewSample, sampleSources, columnResult, sampleExcerpt } from "./adaptive-ocr.mjs";
+import { ocrServicesContract, openWindowsOcr } from "./windows-ocr.mjs";
+import { recognizeFrame, reviewSample, sampleSources, columnResult, sampleExcerpt, serviceResult } from "./adaptive-ocr.mjs";
 import { readChineseColumn, readLocalPage, runningLocalCompute, hasCyrillicModel, paddle, cyrillic } from "./column-ocr.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -99,6 +99,22 @@ function parentRange(jobId, begin, end, signal) {
   });
 }
 
+/** Ask the main process to have one page read by the chosen service. Address, key and connection stay outside this worker. */
+const pendingServicePages = new Map();
+function servicePage(jobId, page, frame, signal) {
+  signal.throwIfAborted();
+  const id = ++rangeSequence;
+  const reply = Promise.withResolvers();
+  const abort = () => reply.reject(signal.reason);
+  signal.addEventListener("abort", abort, {once:true});
+  pendingServicePages.set(id, { jobId, resolve:reply.resolve });
+  send({type:"ocr_service",jobId,id,page,image:Buffer.from(frame.image).toString("base64"),width:frame.imageWidth,height:frame.imageHeight});
+  return reply.promise.finally(() => {
+    signal.removeEventListener("abort", abort);
+    pendingServicePages.delete(id);
+  });
+}
+
 const activeControllers = new Map();
 const pendingCheckpoints = new Map();
 let searchIndex;
@@ -156,6 +172,62 @@ function compactFrame(result) {
   }
 }
 
+/**
+ * Several pages wait for the service at the same time and are saved in page order. A page that could not be read is reported and left
+ * open; the book stops when the next pages would fail for the same reason.
+ */
+async function recognizeWithService(runtime, document, count, fileHandle, message, signal) {
+  const { jobId, pages, identity, service, region, strategy } = message;
+  const { stopsOcrBook } = await ocrServicesContract();
+  const unchanged = async () => {
+    if (!sameOriginalFile(identity, originalFileIdentity(await fileHandle.stat()))) {
+      throw Object.assign(new Error("source_unavailable"), { code: "source_unavailable" });
+    }
+  };
+  let drawing = Promise.resolve();
+  const read = async page => {
+    const gaps = strategy.scope === "missing" ? message.gaps?.[page] : undefined;
+    // One page is drawn at a time. Only the waiting overlaps.
+    const drawn = drawing.then(() => document.capture(page, signal, region?.slice(0, 4), gaps)).catch(() => null);
+    drawing = drawn;
+    const frame = await drawn;
+    signal.throwIfAborted();
+    await unchanged();
+    // A damaged page does not end the book.
+    if (!frame) return { code: "page_image_unavailable" };
+    const reply = await servicePage(jobId, page, frame, signal);
+    if (reply.code) return { code: reply.code };
+    const result = await serviceResult(reply.page, frame, service.engine, runtime.readingOrder);
+    if (gaps) result.analysis.supplementalRegions = gaps;
+    if (region) delete result.geometry;
+    else compactFrame(result);
+    return result;
+  };
+  const reading = new Map();
+  let failedInARow = 0;
+  for (const [index, page] of pages.entries()) {
+    for (const ahead of pages.slice(index, index + service.lanes)) {
+      if (reading.has(ahead)) continue;
+      const work = read(ahead);
+      work.catch(() => {});
+      reading.set(ahead, work);
+    }
+    const result = await reading.get(page);
+    reading.delete(page);
+    signal.throwIfAborted();
+    if (result.code) {
+      if (message.readerPage) throw Object.assign(new Error(result.code), { code: result.code });
+      failedInARow++;
+      await checkpoint(jobId, page, { code: result.code }, signal, "ocr_page_failed");
+      if (stopsOcrBook(result.code) || failedInARow >= 5) throw Object.assign(new Error(result.code), { code: result.code });
+      continue;
+    }
+    failedInARow = 0;
+    await unchanged();
+    await checkpoint(jobId, page, { ...result, pageCount: count }, signal);
+  }
+}
+
 async function recognizePages(runtime, source, fileHandle, message, signal) {
   const { jobId, pages, identity, language } = message;
   if (!Array.isArray(pages) || pages.length < 1 || pages.length > 500 || typeof language !== "string") {
@@ -178,6 +250,10 @@ async function recognizePages(runtime, source, fileHandle, message, signal) {
     const count = await document.openRange(source, signal, "page");
     if (new Set(pages).size !== pages.length || pages.some(page => !Number.isSafeInteger(page) || page < 1 || page > count)) {
       throw Object.assign(new Error("invalid_input"), { code: "invalid_input" });
+    }
+    if (message.service) {
+      await recognizeWithService(runtime, document, count, fileHandle, message, signal);
+      return;
     }
     const cells = single && message.strategy?.layout !== "horizontal" && message.region?.[4];
     const region = single && message.region ? message.region.slice(0, cells ? 5 : 4) : undefined;
@@ -264,6 +340,11 @@ async function handleMessage(raw) {
     if (pending?.jobId === message.jobId) pending.finish(message.bytes);
     return;
   }
+  if (message.type === "ocr_service_result") {
+    const pending = pendingServicePages.get(message.id);
+    if (pending?.jobId === message.jobId) pending.resolve(message);
+    return;
+  }
   if (message.type === "search_clear") { clearSearch(); return; }
   if (message.type === "search_native" || message.type === "search_load" || message.type === "search_matches" || message.type === "search_hits") {
     await handleSearch(message);
@@ -276,7 +357,7 @@ async function handleMessage(raw) {
   if (message.type === "page_saved" || message.type === "ocr_decided") {
     const pending = pendingCheckpoints.get(message.jobId);
     const deciding = message.type === "ocr_decided";
-    if (pending?.page === message.page && pending.type === (deciding ? "ocr_decision" : "ocr_page")) {
+    if (pending?.page === message.page && (pending.type === "ocr_decision") === deciding) {
       pending.resolve(deciding ? message.value : message.profile);
     }
     return;

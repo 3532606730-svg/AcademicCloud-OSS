@@ -1,3 +1,4 @@
+import { MAX_BULK_ITEMS } from "../../backend/src/drive/document-source.ts";
 import { RecycledAttachmentNotice } from "./recycled-attachment.tsx";
 import { isImeKey } from "./ime-key.ts";
 import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
@@ -83,6 +84,9 @@ import { WorkstationFrame } from "./workstation-shell.tsx";
 import { holdingAttachment, ShareHoldingDialog, type ShareHoldingRequest } from "./share-holding.tsx";
 import { WorkstationCommunication, WorkstationNotifications, type CommunicationTarget } from "./workstation-communication.tsx";
 import { WorkbenchTopTabs } from "./workbench-top-tabs.tsx";
+import { InTitleBar, WorkbenchTabsSlot } from "./workbench-tabs-slot.tsx";
+import { RailList, useWorkbenchResearch } from "./workbench-research-nav.tsx";
+import { ManuscriptTabStrip, useManuscriptTabList } from "./manuscript-tabs.tsx";
 import { useWorkbenchCollections, WorkbenchCollectionsNavigation, WorkbenchCollectionPicker } from "./workbench-collections.tsx";
 import type { ResearchRouteContext } from "./workspace.tsx";
 import type { RecoverableFileHandle } from "./file-source-recovery.ts";
@@ -104,7 +108,7 @@ import { workstationCommands } from "../../desktop/src/workstation-commands.mjs"
 import { desktopSettingsChanged, openDesktopPreferences, paletteShortcuts, useDesktopPreference } from "./desktop-preference-state.ts";
 import { DesktopSplitter } from "./desktop-splitter.tsx";
 import { CommandPalette, CommandPaletteTrigger } from "./command-palette.tsx";
-import { workspacePaletteItems, type WorkspaceCommandActions } from "./workspace-command-palette.ts";
+import { workspacePaletteItems, workspaceTools, type WorkspaceCommandActions } from "./workspace-command-palette.ts";
 import { ProjectCitationRegistration, type ProjectCitationCommand } from "./project-citation-command.ts";
 import { withViewTransition } from "./motion.ts";
 import { createWorkstationApi } from "./workstation-api-client.ts";
@@ -502,10 +506,17 @@ function WorkstationShell({
   const researchRequest = researchPage?.request ?? null;
   const readerDocument = researchPage?.location.resourceId ? researchPage.location : null;
   const readerDocumentOpen = readerDocument !== null;
-  const desktopSplit = !!desktop && readerDocumentOpen && view === "writing" && !researchRequest?.returnToManuscript;
+  const [writingTarget, setWritingTarget] = useState<{ projectId?: string | null; manuscriptId?: string | null } | null>(null);
+  const [writingContext, setWritingContext] = useState<ManuscriptWorkbenchContext>({ projectId: null, projectTitle: null, manuscriptId: null, manuscriptTitle: null });
+  const desktopSplit = !!desktop && readerDocumentOpen && view === "writing" && !researchRequest?.returnToManuscript &&
+    !!(writingContext.manuscriptId ?? writingTarget?.manuscriptId);
+  const lastDocument = useRef<string | null>(null);
+  useEffect(() => { if (readerDocument) lastDocument.current = readerDocument.resourceId ?? null; }, [readerDocument]);
   const researchOverview = useMemo(() => readResearchOverview(account.id), [account.id, researchRequest]);
   const researchTabs = useResearchDocumentTabs(api.workspace, account.id, workbench);
-  const workbenchCollections = useWorkbenchCollections(api.workspace, account.id, workbench, researchRequest === null);
+  const workbenchCollections = useWorkbenchCollections(api.workspace, account.id, workbench, true);
+  const [tabSlot, setTabSlot] = useState<HTMLElement | null>(null);
+  const draftTabs = useManuscriptTabList(account.id);
   const [collectionPicker, setCollectionPicker] = useState<{ resourceIds: string[]; returnFocus: HTMLElement | null } | null>(null);
   useEffect(() => {
     const product = desktop ? "AcademicCloud Desktop" : "AcademicCloud";
@@ -577,8 +588,8 @@ function WorkstationShell({
     return true;
   }
   const lastDesktopReaderLink = useRef(0);
-  const openDesktopReaderLink = useEffectEvent((link: { id: number; resourceId: string; sourceId: string; physicalPage: number }) => {
-    openResearch({ resourceId: link.resourceId, sourceId: link.sourceId, readerPage: link.physicalPage, readerLinkId: link.id, returnFocus: null });
+  const openDesktopReaderLink = useEffectEvent((link: { id: number; resourceId: string; sourceId: string; physicalPage: number | null }) => {
+    openResearch({ resourceId: link.resourceId, sourceId: link.sourceId, ...(link.physicalPage ? { readerPage: link.physicalPage } : {}), readerLinkId: link.id, returnFocus: null });
   });
   useEffect(() => {
     const readerLink = desktop && api.workspace ? desktopHost()?.readerLink : undefined;
@@ -647,10 +658,18 @@ function WorkstationShell({
   const [newProjectRequest, requestNewProject] = useState(0);
   const [newDraftRequest, requestNewDraft] = useState(0);
   const [researchHomeRevision, setResearchHomeRevision] = useState(0);
-  const [writingTarget, setWritingTarget] = useState<{ projectId?: string | null; manuscriptId?: string | null } | null>(null);
   const [writingRevision, setWritingRevision] = useState(0);
   const [bibliographyRequest, setBibliographyRequest] = useState(0);
-  const [writingContext, setWritingContext] = useState<ManuscriptWorkbenchContext>({ projectId: null, projectTitle: null, manuscriptId: null, manuscriptTitle: null });
+  const [researchRevision, setResearchRevision] = useState(0);
+  const noteResearchChange = useCallback(() => setResearchRevision(value => value + 1), []);
+  const ownResearch = useWorkbenchResearch(api, workbench, `${researchRevision}:${writingRevision}:${researchHomeRevision}`);
+  const setDraftTabs = draftTabs.setTabs;
+  useEffect(() => { // Tabs restored at start only know their identifiers.
+    setDraftTabs(tabs => tabs.some(tab => !tab.title) ? tabs.map(tab => {
+      const title = tab.title ?? ownResearch.drafts.find(draft => draft.id === tab.id)?.title;
+      return title ? { ...tab, title } : tab;
+    }) : tabs);
+  }, [ownResearch.drafts, setDraftTabs]);
   const [citationCommand, setCitationCommand] = useState<ProjectCitationCommand | null>(null);
   const [writingPickerRequest, setWritingPickerRequest] = useState<{
     mode: "link_source" | "save_evidence";
@@ -1146,7 +1165,7 @@ function WorkstationShell({
     setSelectedKeys((current) => {
       const next = new Set(current);
       if (next.has(key)) next.delete(key);
-      else if (next.size < 100) next.add(key);
+      else if (next.size < MAX_BULK_ITEMS) next.add(key);
       return next;
     });
   }
@@ -1190,18 +1209,12 @@ function WorkstationShell({
     setError(null);
     setNotice("");
     try {
-      for (const entry of selectedEntries) {
-        if (entry.scope === "account_folder") {
-          const active = favoriteFolderIds.has(entry.item.id);
-          if (active !== favorite) await api.setFolderFavorite(entry.item.id, favorite);
-        } else if (entry.scope === "account_file") {
-          const active = favoriteFileIds.has(entry.item.id);
-          if (active !== favorite) await api.setFileFavorite(entry.item.id, favorite);
-        } else if (entry.scope === "library_holding") {
-          const active = favoriteFileIds.has(entry.item.file.id);
-          if (active !== favorite) await api.setFileFavorite(entry.item.file.id, favorite);
-        }
-      }
+      const changes = selectedEntries.flatMap((entry) => {
+        if (entry.scope === "account_folder") return favoriteFolderIds.has(entry.item.id) === favorite ? [] : [() => api.setFolderFavorite(entry.item.id, favorite)];
+        const fileId = entry.scope === "account_file" ? entry.item.id : entry.scope === "library_holding" ? entry.item.file.id : null;
+        return fileId === null || favoriteFileIds.has(fileId) === favorite ? [] : [() => api.setFileFavorite(fileId, favorite)];
+      });
+      while (changes.length) await Promise.all(changes.splice(0, 6).map((change) => change()));
       setSelectedKeys(new Set());
       setNotice(t("bulk.completed", { count: selectedEntries.length }));
       refresh();
@@ -1326,10 +1339,12 @@ function WorkstationShell({
     }
   }
 
-  function goToView(next: WorkspaceView, project?: NonNullable<typeof writingTarget>): boolean {
-    const besideReader = next === "writing" && !project && desktop && readerDocumentOpen && !desktopSplit;
+  function goToView(next: WorkspaceView, project?: NonNullable<typeof writingTarget>, beside = false): boolean {
+    const besideReader = next === "writing" && desktop && readerDocumentOpen && !desktopSplit && (beside || (!project && !!writingContext.manuscriptId));
     const leaveResearch = researchRequest !== null && !besideReader;
-    if (projectWorkspace && (next !== view || project) && !writingGuardRef.current()) return false;
+    // 写作 always leads to the drafts. The open one stays within reach as a tab, or returns beside the source.
+    const drafts = next === "writing" && !project && !besideReader;
+    if (projectWorkspace && (next !== view || project || drafts) && !writingGuardRef.current()) return false;
     if (leaveResearch && !researchGuardRef.current()) return false;
     if (!leaveWorkbenchDetails()) return false;
     const apply = () => {
@@ -1337,9 +1352,8 @@ function WorkstationShell({
       previewRequest.current++;
       if (leaveResearch) setResearchPage(null);
       if (next === "projects") setWritingTarget(project ?? null);
-      if (next === "writing" && (project || next !== view)) {
-        setWritingTarget(project ?? (writingContext.projectId ? { projectId: writingContext.projectId, manuscriptId: writingContext.manuscriptId } : null));
-      }
+      if (next === "writing") setWritingTarget(project ?? (drafts ? { projectId: null, manuscriptId: null }
+        : { projectId: writingContext.projectId, manuscriptId: writingContext.manuscriptId }));
       if (next === "recycle" && view !== "recycle") {
         setLoading(true);
         setLibraryRecycleLoading(true);
@@ -2012,6 +2026,7 @@ function WorkstationShell({
       <AccountMenu
         accountName={account.loginName}
         nativeMenu={!!workstation}
+        wide={workbench}
         owner={account.role === "owner"}
         busy={busyId === "logout"}
         {...(!workstation && workbench && { onAppearance: setAppearanceTrigger })}
@@ -2092,9 +2107,8 @@ function WorkstationShell({
         requestNewProject(value => value + 1);
       }
     } : undefined,
-    "new-draft": api.manuscripts && writingContext.projectId ? () => {
-      const projectId = writingContext.projectId;
-      if (projectId && goToView("writing", {projectId, manuscriptId:null})) requestNewDraft(value => value + 1);
+    "new-draft": api.manuscripts ? () => {
+      if (goToView("writing", { projectId: writingContext.projectId, manuscriptId: null })) requestNewDraft(value => value + 1);
     } : undefined,
     "cite-project-excerpt": view === "writing" && (!researchRequest || desktopSplit) && !preview &&
       citationCommand && citationCommand.manuscriptId === writingContext.manuscriptId ? citationCommand.open : undefined,
@@ -2124,6 +2138,7 @@ function WorkstationShell({
     } : undefined,
     "sync-status": desktop?.localCore ? () => syncButton.current?.click() : undefined,
     "desktop-offline": desktop?.offline?.show ? openOffline : undefined,
+    "nav-downloads": workstation ? () => openDesktopPreferences("storage") : desktop?.offline?.show ? openOffline : undefined,
     "theme-light": () => setThemeMode("light"),
     "theme-dark": () => setThemeMode("dark"),
     "theme-system": () => setThemeMode("system"),
@@ -2132,7 +2147,9 @@ function WorkstationShell({
     "close-document": documentCanClose ? closeActiveDocument : undefined,
     "find-in-document": readerCommandReady ? () => { window.dispatchEvent(new Event("academiccloud-reader-find")); } : undefined,
     "focus-reading": readerDocumentOpen && readerCommandReady ? () => { window.dispatchEvent(new Event("academiccloud-reader-focus")); } : undefined,
-    "bibliography": api.manuscripts ? () => { if (goToView("writing")) setBibliographyRequest(value => value + 1); } : undefined,
+    "bibliography": api.manuscripts ? () => {
+      if (goToView("projects", { projectId: writingContext.projectId, manuscriptId: null })) setBibliographyRequest(value => value + 1);
+    } : undefined,
     "toggle-assistant": assistantBroker?.available ? () => assistantBroker.setPresentation(assistantBroker.presentation === "closed" ? "dock" : "closed") : undefined,
     "toggle-details": workbenchLibrary && (!researchRequest || desktopSplit) ? toggleDocumentDetails : undefined,
     "reset-layout": workbench ? () => {
@@ -2193,6 +2210,7 @@ function WorkstationShell({
       returnFocus: document.activeElement instanceof HTMLElement ? document.activeElement : null,
     }) } : {}),
     ...(api.researchSources ? { openResearchSources: () => openResearchSources(document.activeElement as HTMLElement) } : {}),
+    ...(api.v1Workstation ? { openChangeHistory: () => setActivityTab("history") } : {}),
   }, 0);
   async function openWritingSource(target: OpenSourcePageTarget) {
     const request = ++previewRequest.current;
@@ -2229,7 +2247,20 @@ function WorkstationShell({
           retryDownload={activity => void performDownload(activity, activity.id)}
           dismissDownload={(id) => setDownloadActivities((current) => current.filter((item) => item.id !== id))}
         />;
+  const bodyVisible = !researchRequest || desktopSplit;
+  const openDrafts = draftTabs.tabs.filter((tab): tab is typeof tab & { title: string } => !!tab.title);
+  // One button puts the document read last beside the draft written last, and takes it away again.
+  const currentDraft = openDrafts.find(tab => tab.id === writingContext.manuscriptId) ?? openDrafts.at(-1);
+  const currentDocument = researchTabs.tabs.find(tab => tab.resource.resourceId === lastDocument.current) ?? researchTabs.tabs.at(-1);
+  const writingAlone = view === "writing" && !researchRequest && !!writingContext.manuscriptId;
+  const toggleSplit = !desktop ? undefined
+    : desktopSplit ? () => void goToView("writing", { projectId: writingContext.projectId, manuscriptId: writingContext.manuscriptId })
+    : readerDocumentOpen && currentDraft ? () => void goToView("writing", { projectId: currentDraft.projectId, manuscriptId: currentDraft.id }, true)
+    : writingAlone && currentDocument ? () => openResearch({ resourceId: currentDocument.resource.resourceId, sourceId: currentDocument.resource.sourceId, returnFocus: null })
+    : undefined;
   const body = <>
+    {workbench && api.manuscripts && (view !== "writing" || !bodyVisible) && <InTitleBar><ManuscriptTabStrip tabs={openDrafts} zh={language === "zh-CN"}
+      open={tab => goToView("writing", { projectId: tab.projectId, manuscriptId: tab.id })} close={draftTabs.remove}/></InTitleBar>}
     <WritingSourceOpen value={!!researchRequest && !desktopSplit}>
     <div className={`app-shell${workbench ? " app-shell--workbench" : ""}${workbenchLibrary ? " workbench-library" : ""}${workbenchLibrary && workbenchInspectorOpen && !narrowWorkbench ? " has-workbench-inspector" : ""}${inlineDetails ? " has-inline-details" : ""}${desktop ? " desktop-workbench" : ""}${desktopSplit ? " desktop-writing-split" : ""}`} style={workbench ? { "--workbench-inspector-width": `${workbenchInspectorWidth}px` } as CSSProperties : undefined} hidden={researchRequest !== null && !desktopSplit} inert={preview !== null || (resourceDetailsRequest !== null && !inlineDetails) || (researchRequest !== null && !desktopSplit) || citationRequest !== null || batchNamingRequest !== null || batchCatalogRequest !== null || metadataRecoveryRequest !== null || moveRequest !== null || collectionPicker !== null || writingPickerRequest !== null || administration !== null || aiSettingsTrigger !== null || sourcesTrigger !== null || databasesTrigger !== null || paletteTrigger !== null}>
       {!workbench && <><a className="skip-link" href="#main-content">{t("nav.skip")}</a>
@@ -2245,7 +2276,7 @@ function WorkstationShell({
             onOpenCachedPage={target => openResearch({
               resourceId: target.resourceId,
               sourceId: target.sourceId,
-              readerPage: target.page,
+              ...(target.page ? { readerPage: target.page } : {}),
               returnFocus: null,
             })}
           />
@@ -2283,9 +2314,8 @@ function WorkstationShell({
         onDragLeave={view === "library" ? onWorkspaceDragLeave : undefined}
         onDrop={view === "library" ? onWorkspaceDrop : undefined}
       >
-        {workbench && !researchRequest && <WorkbenchTopTabs documentTabs={researchTabs} fallbackFocus={() => navigationRef.current?.querySelector<HTMLElement>('[data-destination="library"]')?.focus()}
-          onOpenDocument={(resource, returnFocus) => openResearch({ resourceId: resource.resourceId, sourceId: resource.sourceId, returnFocus })} />}
-        {desktopSplit && <button className="button button--quiet" type="button" onClick={() => { if (researchGuardRef.current()) closeResearch(); }}>{language === "zh-CN" ? "关闭原件" : "Close source"}</button>}
+        {workbench && !researchRequest && <InTitleBar><WorkbenchTopTabs documentTabs={researchTabs} fallbackFocus={() => navigationRef.current?.querySelector<HTMLElement>('[data-destination="library"]')?.focus()}
+          onOpenDocument={(resource, returnFocus) => openResearch({ resourceId: resource.resourceId, sourceId: resource.sourceId, returnFocus })} /></InTitleBar>}
         {view === "communication" && <WorkstationCommunication {...ocrInbox} api={api} account={account.id} target={discussionTarget} onOpen={openWritingSource} />}
         {view === "notifications" && <WorkstationNotifications {...ocrInbox} api={api} revision={announcementRevision} account={account.id}
           onOpenDiscussion={target => { if (goToView("communication")) setDiscussionTarget(target); }} />}
@@ -2348,10 +2378,6 @@ function WorkstationShell({
                 <PlusIcon size={16} />
                 <span>{t("workspace.newFolder")}</span>
               </button>}
-              {workstation && api.researchInbox && api.manuscripts && <button type="button" className="button button--quiet"
-                onClick={event => openInbox(event.currentTarget)}>
-                {language === "zh-CN" ? "待整理" : "To organize"}
-              </button>}
               <button className="button button--primary upload-button" type="button" onClick={addLiterature}>
                 <UploadIcon size={17} />
                 {workbench ? language === "zh-CN" ? "添加文献" : "Add literature" : t("workspace.uploadResources")}
@@ -2404,7 +2430,9 @@ function WorkstationShell({
             onOpenReadingWorkspace={() => openResearch({ section: "reading", returnFocus: document.activeElement as HTMLElement })}
             key={`writing-workbench:${account.id}`}
             accountId={account.id}
-            bibliographyRequest={bibliographyRequest} newProjectRequest={newProjectRequest} onNewProjectOpened={() => requestNewProject(0)} newDraftRequest={newDraftRequest}
+            bibliographyRequest={bibliographyRequest} newProjectRequest={newProjectRequest} onNewProjectOpened={() => requestNewProject(0)}
+            newDraftRequest={newDraftRequest} onNewDraftOpened={() => requestNewDraft(0)}
+            tabList={draftTabs} tabsVisible={bodyVisible} onResearchChanged={noteResearchChange}
             api={api}
             {...(api.v1Workstation ? { v1Api: api.v1Workstation } : {})}
             language={language}
@@ -2425,11 +2453,9 @@ function WorkstationShell({
             {workbench && !researchRequest && !librarySearchActive && <div className="workstation-library-home">
               <RecentReadingShelf workspace={api.workspace} api={api} accountId={account.id} onOpen={(resource, readerPage, returnFocus) => openResearch({ resourceId: resource.resourceId, sourceId: resource.sourceId, readerPage, returnFocus })}
               />
-              {api.workspace && <aside className="workstation-library-organize"><WorkbenchCollectionsNavigation key={account.id} api={api.workspace} state={workbenchCollections} accountId={account.id} language={language} onOpen={(collection) => openResearch({ section: "collections", collectionId: collection.id, returnFocus: null })} onManage={() => openResearch({ section: "collections", returnFocus: null })} />
-                {api.workspace.tags && libraryCatalogue.library && <PrivateResourceTags api={api.workspace} accountId={account.id}
-                  language={language} presentation="browse" refreshKey={revision} registerGuard={registerTagGuard}
-                  onFilterTag={tag => { if (leaveWorkbenchDetails()) setLibrarySearchRequest(tag ? { query: "", personalTag: { id: tag.id, name: tag.name } } : { query: "" }); }} />}
-              </aside>}
+              {api.workspace?.tags && libraryCatalogue.library && <PrivateResourceTags api={api.workspace} accountId={account.id}
+                language={language} presentation="browse" refreshKey={revision} registerGuard={registerTagGuard}
+                onFilterTag={tag => { if (leaveWorkbenchDetails()) setLibrarySearchRequest(tag ? { query: "", personalTag: { id: tag.id, name: tag.name } } : { query: "" }); }} />}
             </div>}
             <SharedLibraryPanel
               api={api}
@@ -2477,7 +2503,7 @@ function WorkstationShell({
                           const next = new Set(intent?.additive ? visibleSelectableEntries.filter(isAccountEntry).map(keyForEntry).filter((key) => current.has(key)) : []);
                           // At the shared limit, additions must not evict an already selected entry.
                           const orderedKeys = intent?.additive ? [...holdingKeys.filter((key) => current.has(key)), ...holdingKeys.filter((key) => !current.has(key))] : holdingKeys;
-                          for (const key of orderedKeys) { if (next.size >= 100) break; next.add(key); }
+                          for (const key of orderedKeys) { if (next.size >= MAX_BULK_ITEMS) break; next.add(key); }
                           return next;
                         });
                         // At narrow widths the Inspector is modal and would block the context menu.
@@ -2770,7 +2796,7 @@ function WorkstationShell({
                         type="checkbox"
                         aria-label={t("bulk.selectAria", { name: folder.name })}
                         checked={selectedKeys.has(selectionKey("account_folder", folder.id))}
-                        disabled={busyId === "bulk" || (selectedKeys.size >= 100 && !selectedKeys.has(selectionKey("account_folder", folder.id)))}
+                        disabled={busyId === "bulk" || (selectedKeys.size >= MAX_BULK_ITEMS && !selectedKeys.has(selectionKey("account_folder", folder.id)))}
                         onChange={() => toggleSelection({ scope: "account_folder", item: folder })}
                       />
                       <span className="entry-select-box" aria-hidden="true" />
@@ -2793,7 +2819,7 @@ function WorkstationShell({
                         type="checkbox"
                         aria-label={t("bulk.selectAria", { name: file.displayName })}
                         checked={selectedKeys.has(selectionKey("account_file", file.id))}
-                        disabled={busyId === "bulk" || (selectedKeys.size >= 100 && !selectedKeys.has(selectionKey("account_file", file.id)))}
+                        disabled={busyId === "bulk" || (selectedKeys.size >= MAX_BULK_ITEMS && !selectedKeys.has(selectionKey("account_file", file.id)))}
                         onChange={() => toggleSelection({ scope: "account_file", item: file })}
                       />
                       <span className="entry-select-box" aria-hidden="true" />
@@ -2825,7 +2851,7 @@ function WorkstationShell({
                           type="checkbox"
                           aria-label={t("bulk.selectAria", { name: displayTitle })}
                           checked={selectedKeys.has(key)}
-                          disabled={busyId === "bulk" || (selectedKeys.size >= 100 && !selectedKeys.has(key))}
+                          disabled={busyId === "bulk" || (selectedKeys.size >= MAX_BULK_ITEMS && !selectedKeys.has(key))}
                           onChange={() => toggleSelection({
                             scope: "library_recycle_holding",
                             library: recycleLibrary,
@@ -2903,6 +2929,7 @@ function WorkstationShell({
         returnFocus={researchRequest.returnFocus} onClose={closeResearch}
         onWriting={!workbench && api.manuscripts ? () => goToView("writing") : undefined}
         onSendToEvidence={api.manuscripts ? (payload) => setWritingPickerRequest({ mode: "save_evidence", ...payload }) : undefined}
+        onQuoteToDraft={desktopSplit && citationCommand?.manuscriptId === writingContext.manuscriptId ? citationCommand?.quote : undefined}
         {...(canSendHolding && {onShare: (resource: WorkspaceResource, physicalPage:number, trigger:HTMLElement) => {
           if (resource.libraryId) setShareHolding({title:resource.title,returnFocus:trigger,
             target:{libraryId:resource.libraryId,fileId:resource.resourceId,sourceId:resource.sourceId,physicalPage,
@@ -3035,6 +3062,7 @@ function WorkstationShell({
         zh={language === "zh-CN"} />}
       {api.scholarlyV2 && studioTab && <Suspense fallback={null}>{"tab" in studioTab ? <ScholarlyStudioDialog
         api={api} open={true} initialTab={studioTab.tab} initialProjectId={studioTab.projectId}
+        onOpenManuscript={(projectId, manuscriptId) => { goToView("writing", { projectId, manuscriptId }); }}
         onClose={() => setStudioTab(null)} zh={language === "zh-CN"} /> : <ResearchTaskHistoryDialog
           v2={api.scholarlyV2} scope={studioTab} onClose={() => setStudioTab(null)} zh={language === "zh-CN"}/>}</Suspense>}
       {!inlineDetails && detailsSurface}
@@ -3140,8 +3168,8 @@ function WorkstationShell({
             setNotice(
               language === "zh-CN"
                 ? writingPickerRequest.mode === "save_evidence"
-                  ? `已保存证据卡至写作项目「${projectTitle}」`
-                  : `已关联至写作项目「${projectTitle}」`
+                  ? `证据卡已存入课题「${projectTitle}」`
+                  : `已加入课题「${projectTitle}」`
                 : writingPickerRequest.mode === "save_evidence"
                   ? `Saved evidence card to "${projectTitle}"`
                   : `Linked to writing project "${projectTitle}"`,
@@ -3187,13 +3215,35 @@ function WorkstationShell({
       )}
     </>;
   if (!workbench) return <>{body}{dialogs}</>;
-  return <WorkstationFrame active={researchRequest && !desktopSplit ? readerDocumentOpen ? "library" : "research" : view === "projects" ? "research" : view === "notifications" ? null : view === "communication" || view === "writing" ? view : "library"}
+  const zh = language === "zh-CN";
+  const activeCollection = researchRequest?.section === "collections" ? researchRequest.collectionId : undefined;
+  const collections = api.workspace && <WorkbenchCollectionsNavigation rail key={account.id} api={api.workspace} state={workbenchCollections} accountId={account.id} language={language}
+    activeId={activeCollection} onOpen={collection => openResearch({ section: "collections", collectionId: collection.id, returnFocus: null })}/>;
+  const places = {
+    library: collections,
+    research: ownResearch.projects.length > 0 && <RailList label={zh ? "课题" : "Projects"} items={ownResearch.projects} more={zh ? "全部课题" : "All projects"}
+      activeId={view === "projects" && bodyVisible ? writingContext.projectId : null}
+      onOpen={project => goToView("projects", { projectId: project.id, manuscriptId: null })} onMore={trigger => commands["nav-research"]?.(trigger)}/>,
+    writing: ownResearch.drafts.length > 0 && <RailList label={zh ? "文稿" : "Drafts"} items={ownResearch.drafts} more={zh ? "全部文稿" : "All drafts"}
+      activeId={view === "writing" && bodyVisible ? writingContext.manuscriptId : null}
+      onOpen={draft => goToView("writing", { projectId: draft.projectId, manuscriptId: draft.id })} onMore={trigger => commands["nav-writing"]?.(trigger)}/>,
+  };
+  const create = {
+    library: commands["import-files"] && { label: zh ? "新增文献到资料库" : "Add to Library", run: commands["import-files"] },
+    research: commands["new-project"] && { label: zh ? "新课题" : "Add project", run: commands["new-project"] },
+    writing: commands["new-draft"] && { label: zh ? "写新文稿" : "Write a new draft", run: commands["new-draft"] },
+  };
+  return <WorkstationFrame tabsRef={setTabSlot} places={places} create={create} tools={workspaceTools(commands, t, zh)} inbox={commands["nav-inbox"]} recycle={commands["nav-recycle"]}
+    crowded={desktopSplit && assistantBroker?.presentation === "dock"} split={toggleSplit && { on: desktopSplit, toggle: toggleSplit }}
+    settings={workstation ? () => openDesktopPreferences("appearance") : undefined}
+    nativeMenu={workstation?.menu && (trigger => { const at = trigger.getBoundingClientRect(); void workstation.menu!(at.left, at.bottom + 4); })}
+    active={researchRequest && !desktopSplit ? readerDocumentOpen ? "library" : "research" : view === "projects" ? "research" : view === "notifications" ? null : view === "communication" || view === "writing" ? view : "library"}
     activities={!activityExpanded && activities} navigationRef={navigationRef} navigate={{
       library: commands["nav-library"], research: commands["nav-research"], writing: commands["nav-writing"],
       communication: commands["nav-communication"],
     }} toggleAssistant={commands["toggle-assistant"]} notifications={() => goToView("notifications")} search={setPaletteTrigger} shortcut={shortcut}
     sync={desktop?.localCore && <DesktopSyncControl buttonRef={syncButton} accountId={account.id} bridge={desktop.localCore} zh={language === "zh-CN"}/>}
-    accountMenu={accountMenu} dialogs={<>{activityExpanded && activities}{dialogs}</>}>{body}</WorkstationFrame>;
+    accountMenu={accountMenu} dialogs={<>{activityExpanded && activities}{dialogs}</>}><WorkbenchTabsSlot value={tabSlot}>{body}</WorkbenchTabsSlot></WorkstationFrame>;
 }
 
 export function ScholarlyRecordsDialog({
@@ -3828,7 +3878,7 @@ function EntryTable({
                 type="checkbox"
                 aria-label={t("bulk.selectAria", { name: folder.name })}
                 checked={selectedKeys.has(selectionKey("account_folder", folder.id))}
-                disabled={selectionDisabled || (selectedKeys.size >= 100 && !selectedKeys.has(selectionKey("account_folder", folder.id)))}
+                disabled={selectionDisabled || (selectedKeys.size >= MAX_BULK_ITEMS && !selectedKeys.has(selectionKey("account_folder", folder.id)))}
                 onChange={() => onToggleSelected({ scope: "account_folder", item: folder })}
               />
               <span className="entry-select-box" aria-hidden="true" />
@@ -3876,7 +3926,7 @@ function EntryTable({
                 type="checkbox"
                 aria-label={t("bulk.selectAria", { name: displayTitle })}
                 checked={selectedKeys.has(key)}
-                disabled={selectionDisabled || (selectedKeys.size >= 100 && !selectedKeys.has(key))}
+                disabled={selectionDisabled || (selectedKeys.size >= MAX_BULK_ITEMS && !selectedKeys.has(key))}
                 onChange={() => onToggleSelected({ scope: "library_holding", library, item: holding })}
               />
               <span className="entry-select-box" aria-hidden="true" />
@@ -3963,7 +4013,7 @@ function EntryTable({
                 type="checkbox"
                 aria-label={t("bulk.selectAria", { name: file.displayName })}
                 checked={selectedKeys.has(selectionKey("account_file", file.id))}
-                disabled={selectionDisabled || (selectedKeys.size >= 100 && !selectedKeys.has(selectionKey("account_file", file.id)))}
+                disabled={selectionDisabled || (selectedKeys.size >= MAX_BULK_ITEMS && !selectedKeys.has(selectionKey("account_file", file.id)))}
                 onChange={() => onToggleSelected({ scope: "account_file", item: file })}
               />
               <span className="entry-select-box" aria-hidden="true" />

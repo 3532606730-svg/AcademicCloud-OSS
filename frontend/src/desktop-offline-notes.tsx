@@ -87,7 +87,7 @@ export function OfflineNoteSync({ result, busy, onSync }: { result: DesktopNoteS
     {remaining > 0 ? <>
       <h2>{zh ? `${remaining} 条页注待导入工作站` : `${remaining} notes to import`}</h2>
       <button className="button button--small" type="button" disabled={busy} onClick={() => onSync()}>{zh ? "重试导入" : "Retry import"}</button>
-    </> : <p role="status">{zh ? "页注已保存到本机工作站。" : "Page notes are saved in this workstation."}</p>}
+    </> : <p role="status">{zh ? "离线时写的页注都已并入工作台。" : "Notes written offline are in the workstation."}</p>}
     {result.pending.filter(item => !result.conflicts.some(conflict => conflict.local.id === item.id)).map(item => <article className="research-note" key={item.id}>
       <h3>{item.title}</h3><p className="research-note-body">{item.body}</p>
       {item.issue === "blocked" && <p className="muted">{zh ? "原件已变更或不可访问。本机笔记仍可复制。" : "The original changed or is unavailable. You can copy the saved text."}</p>}

@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { manuscriptSourceLocation, type ManuscriptFootnoteSourceLink } from "../../backend/src/contracts/manuscripts.ts";
+import { manuscriptSourceLocation, pdfPageLabel, type ManuscriptFootnoteSourceLink } from "../../backend/src/contracts/manuscripts.ts";
 import { matchesImageCitation } from "../../backend/src/directory/collection-image.ts";
 import type { EvidenceCardView, ProjectSourceView } from "./manuscript-api.ts";
 import { BibliographySourceLink } from "./bibliography-source-link.tsx";
@@ -48,7 +48,9 @@ function missingSourceText(link: ManuscriptFootnoteSourceLink, text: string, zh:
   if (label && !contains(label)) parts.push(label);
   if (locator && !contains(locator)) parts.push(locator);
   const page = manuscriptSourceLocation(link.physicalPage, null, zh);
-  if (page && !contains(page) && !contains(manuscriptSourceLocation(link.physicalPage, null, !zh))) parts.push(page);
+  // Notes written before 0.5.3 say "PDF 物理第 9 页" or "PDF physical page 9".
+  const known = link.physicalPage ? [page, pdfPageLabel(link.physicalPage, !zh), `PDF 物理第 ${link.physicalPage} 页`, `PDF physical page ${link.physicalPage}`] : [];
+  if (page && !known.some(contains)) parts.push(page);
   return parts.join(" · ");
 }
 

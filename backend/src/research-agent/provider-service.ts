@@ -6,7 +6,7 @@ import { FORMAT_SCHOLARLY_CITATION_TOOL } from "./scholarly-tools-contract.js";
 import { wordSelectionForRead, type VerifiedDraft } from "./word-location.js";
 import { READ_MANUSCRIPT_CONTENT_TOOL } from "./manuscript-tools-contract.js";
 import { usesV40Tools } from "./research-instructions.js";
-import { INVESTIGATE, investigate, investigationPrefix, investigationReads, type InvestigationResult } from "./investigation.js";
+import { INVESTIGATE, investigate, investigationLanes, investigationReads, RequestLanes, type InvestigationResult } from "./investigation.js";
 import { refusalForModel } from "./tool-refusal.js";
 import type { ResearchToolRegistry } from "./tool-registry.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -42,7 +42,8 @@ import type { ResearchDraftStore } from "./drafts.js";
 import { assistantModeInstruction, researchMemoryProjectId, withResearchWorkspace } from "./workspace-prompt.js";
 import { SCOPED_DIALOGUE_INSTRUCTION_ID } from "./scoped-dialogue.js";
 import { isStrictEvidenceScope } from "./contracts.js";
-import { advertisedResearchTools, InvestigationInterrupted, ResearchReadPaused, EXTERNAL_ONLY_INSTRUCTION_ID, NO_DOCUMENT_INSTRUCTION_ID, SCOPED_TOOLS_INSTRUCTION_ID } from "./tool-registry.js";
+import { ownReading } from "../retrieval/document-text-model.js";
+import { advertisedResearchTools, ResearchReadPaused, EXTERNAL_ONLY_INSTRUCTION_ID, NO_DOCUMENT_INSTRUCTION_ID, SCOPED_TOOLS_INSTRUCTION_ID } from "./tool-registry.js";
 import { CATALOGUE_DISCOVERY_TOOL, CATALOGUING_STATUS, START_CATALOGUING, READ_LIBRARY_TEXT, START_LIBRARY_TEXT } from "./catalogue-contract.js";
 import { checkedRegistry, parseProviderStep, providerDigest, providerWireDigest, providerFail, providerId, providerInteger, providerJson, providerObject,
   invalidResponse, providerStepDiagnostic, providerString, replyModelIdentity, PROVIDER_STEP_LIMITS, MAX_STEP_OUTPUT_TOKENS, MAX_THINKING_SIGNATURE, CHAT_REASONING_SIGNATURE, ResearchProviderError, type ResearchCodecTarget, type ResearchNativeCodecState, type ResearchPreparedStep, type ResearchProviderAuthority, type ResearchProviderCodec } from "./provider-model.js";
@@ -83,8 +84,8 @@ export interface ResearchProviderServicePorts {
   probeAdapterVersions: Readonly<Record<AiDialect,string> & Partial<Record<AiAgentDialect,string>>>;
   egress?: AiAgentEgressPort;
   transport?: AiAgentTransport;
-  /** AR6 qualification makes at most one transport attempt per Core step. */
-  retryBeforeRequest?: boolean;
+  /** Tests shorten the wait before a step goes out again. */
+  resendDelay?: (milliseconds: number) => number;
   /** ADR-072: where a streamed step's text is shown while it is written. Never Core output until the step settles. */
   drafts?: Pick<ResearchDraftStore, "begin" | "reasoningStarted" | "append" | "settle" | "discard">;
   /** Catalogue facts of documents the account can open, so read results name their source. */
@@ -109,6 +110,7 @@ export function modelReadResults(reads: readonly EvidenceRead[], titles: Readonl
   return reads.map(read => {
     const { source, location, visibility, accountId, runId, id, origin, contentSha256 } = read.receipt;
     const indexed = origin.kind === "native_text" || origin.kind === "shared_ocr";
+    const own = origin.kind === "shared_ocr" && ownReading(origin.pageTextId);
     // A collection can span multiple libraries. The open tab is not a passage locator.
     const deviceLibrary = visibility === "source_inherited" ? store?.deviceReceiptLibrary(accountId,runId,id) : null;
     const record = titles.get(source.resourceId);
@@ -130,9 +132,9 @@ export function modelReadResults(reads: readonly EvidenceRead[], titles: Readonl
       ...(label?.date ? { date: label.date } : {}),
       ...(location.kind === "page_text" ? { page: location.physicalPage } : { kind: location.kind }),
       ...(citation && { citation, provenance: "Library PDF passage" }),
-      ...(origin.kind === "shared_ocr" && origin.corrected && { contributor:origin.contributor, reviewedTranscription:true }),
-      ...(labelText && location.kind==="page_text" && ["native_text","shared_ocr","private_ocr"].includes(read.receipt.origin.kind)
-        ? {representation:read.receipt.origin.kind} : {}),
+      ...(origin.kind === "shared_ocr" && origin.corrected && { ...(!own && { contributor:origin.contributor }), reviewedTranscription:true }),
+      ...(own ? { representation: origin.corrected ? "own_corrected_transcription" : "own_ocr_unverified" }
+        : labelText && location.kind==="page_text" && ["native_text","shared_ocr","private_ocr"].includes(origin.kind) ? {representation:origin.kind} : {}),
       // A partial read and a truncated index have different remedies. Keep the actual
       // range for continuation without disclosing text outside the authorized passage.
       ...(read.representation?.truncated && { truncated: true }),
@@ -167,18 +169,24 @@ function reviewBranchQuotes(answer:string, page:string):string {
   return output+answer.slice(start);
 }
 
+const INTERRUPTED_READING: Readonly<Record<string,string>> = {
+  outcome_unknown: "The connection broke off before the reply arrived. Nothing was established for this question.",
+  provider_failure: "The model service did not answer this question. Nothing was established for it.",
+  invalid_provider_output: "The reply to this question could not be read. Nothing was established for it.",
+  timeout: "This question ran out of time. Nothing was established for it.",
+};
 function investigationSummary(result:Extract<ToolResult<Json>, {ok:true}>, reads:ReadonlyMap<string,EvidenceRead>) {
   const {reports,mode}=result.value as InvestigationResult;
   const scheduling = reports.length===1 ? "One independent assignment." :
     mode==="serial" ? "These assistants ran one after another. Never describe them as running in parallel." :
     mode==="parallel" ? "The assignments were dispatched concurrently." : "Timing was not recorded. Do not claim concurrency.";
   return { scheduling, provenance: "Library readings only. No external database searched by these assistants.",
-    instructionsForReview: "All assistants have stopped. An incomplete report is final and may lack evidence. Read missing passages yourself or explain the gap. Check each report against the numbered results. Cite the original title and page. Do not repeat internal codes or introduce claims beyond the text.",
-    reports: reports.map(({calls,evidence,...report})=>{
+    instructionsForReview: "All assistants have stopped. An incomplete report is final and may lack evidence. Read missing passages yourself, ask that question again or explain the gap. Check each report against the numbered results. Cite the original title and page. Do not repeat internal codes or introduce claims beyond the text.",
+    reports: reports.map(({calls,evidence,problem,...report})=>{
       const passages=evidence.map(id=>result.receiptIds.indexOf(id)+1).filter(position=>position>0);
       const source=evidence.length===1 && passages.length===1 ? reads.get(evidence[0]!) : undefined;
       const answer=source?.receipt.location.kind==="page_text" ? reviewBranchQuotes(report.answer,source.text) : report.answer;
-      return {...report,answer,observations:calls.length,passages};
+      return {...report,answer,...(problem && {problem:INTERRUPTED_READING[problem] ?? INTERRUPTED_READING.provider_failure!}),observations:calls.length,passages};
     })};
 }
 
@@ -220,6 +228,26 @@ function reason(error: unknown, meta?: { runId?: string; requestId?: string; ste
     : error.code === "connection_timeout" ? "timeout" : error.code === "egress_denied" ? "egress_denied" : "provider_failure";
   if (error && typeof error === "object" && "code" in error && ["source_changed","not_found_or_forbidden","capability_unavailable","budget_exhausted"].includes(String(error.code))) return error.code as AgentErrorCode;
   return "provider_failure";
+}
+/** Rows one step may have, over every time the researcher continues it. */
+const STEP_ROWS = 50;
+/** Requests of one delegated investigation. */
+interface RequestGroup { attempts: Set<string>; lanes: RequestLanes }
+/** A request that never left this computer, or that the service turned away with an error status, produced nothing and costs nothing. */
+const unbilled = (error: unknown) => error instanceof AiConnectionError && (error.beforeRequest === true
+  || (error.httpStatus !== undefined && ((error.httpStatus >= 300 && error.httpStatus < 500) || BUSY.has(error.httpStatus))));
+/** Too many requests, temporarily unavailable, overloaded. */
+const BUSY: ReadonlySet<number> = new Set([429, 503, 529]);
+/** A question that was only just asked reports a dead connection soon. Work under way waits out a short break of the network. */
+const UNREACHABLE_PAUSES = [500, 3_000], OUTAGE_PAUSES = [500, 3_000, 15_000, 45_000];
+const BUSY_PAUSES = [2_000, 8_000, 20_000, 40_000], LONGEST_PAUSE = 60_000;
+/** How long to wait before the same step goes out again. Null when the model may have seen it, or when waiting would not help. */
+export function resendPause(error: unknown, attempt: number, underWay = false): number | null {
+  if (!(error instanceof AiConnectionError)) return null;
+  if (error.beforeRequest === true) return error.code === "connection_failed" || error.code === "connection_timeout"
+    ? (underWay ? OUTAGE_PAUSES : UNREACHABLE_PAUSES)[attempt - 1] ?? null : null;
+  const pause = error.httpStatus !== undefined && BUSY.has(error.httpStatus) ? BUSY_PAUSES[attempt - 1] : undefined;
+  return pause === undefined || (error.retryAfterMs ?? 0) > LONGEST_PAUSE ? null : Math.max(pause, error.retryAfterMs ?? 0);
 }
 const failure = (code: AgentErrorCode): ProviderEvent => ({ kind: "error", error: { code, retry: "never", messageKey: `research_agent.${code}` } });
 const obj = (v: unknown): v is Record<string,unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -385,7 +413,7 @@ export class ResearchProviderService implements ProviderAdapter {
     });
   }
   private async hydrate(context: CoreExecutionContext, input: ProviderStep, delegated = false) {
-    this.current(context,input.envelope,undefined,undefined,input.systemInstructionId);
+    const live = this.current(context,input.envelope,undefined,undefined,input.systemInstructionId);
     if(input.envelope.scope.kind==="shared_task"){
       let checked=false;
       try {checked=!!await this.ports.verifyTask?.(context.authenticatedAccountId,input.envelope.scope);} catch { /* unavailable */ }
@@ -404,8 +432,13 @@ export class ResearchProviderService implements ProviderAdapter {
     const step = JSON.parse(providerJson(input)) as ProviderStep;
     const signedHistory = step.envelope.provider.dialect === "google_gemini";
     const definitions = new Map(advertised.map(tool => [tool.name,tool]));
+    // Explain a refusal with the signature the model was given. Some tools receive scope-specific fields.
+    let signatures: ReadonlyMap<string, Json> | undefined;
+    const signature = (name: string) => (signatures ??= new Map(modelTools(advertised, step.envelope, this.ports.researchMode?.(live.run) ?? "off",
+      live.memberDevice === true, this.ports.selectedSourcesOnly?.(live.run)).map(tool => [tool.name, tool.inputSchema]))).get(name);
     const calls = new Map<string,Extract<ProviderStep["messages"][number]["parts"][number],{kind:"tool_call"}>>();
     const receiptIds: string[] = [], results = new Set<string>();
+    let origins: ReturnType<ResearchModelStepRepository["calls"]> | undefined;
     const externalGrants = new Set<string>();
     const withReads: { result: Extract<ToolResult<Json>, { ok: true }>; toolName: string }[] = [];
     const documented: Extract<ToolResult<Json>, { ok: true }>[] = [];
@@ -506,13 +539,13 @@ export class ResearchProviderService implements ProviderAdapter {
           providerObject(result,["ok","error"]); providerObject(result.error,["code","retry","messageKey"]);
           providerString(result.error.code,128); providerString(result.error.retry,64); providerString(result.error.messageKey,256);
           // Say what to correct. A bare code makes a model repeat the same call or give up.
-          Object.assign(result, { error: refusalForModel(result.error, call.input, definition.inputSchema, stored.redacted === true) });
+          Object.assign(result, { error: refusalForModel(result.error, call.input, signature(part.name) ?? definition.inputSchema, stored.redacted === true) });
         } else providerFail("invalid_input");
-        if (signedHistory) {
-          const origin = this.ports.steps.call(context.authenticatedAccountId,context.runId,part.callId);
-          if (!origin || origin.name !== call.name) providerFail("source_changed");
-          call.input = origin.input;
-        } else call.input = JSON.parse(providerJson(stored.input)) as Json;
+        // Core keeps a call in its own terms. Shown those, a model takes internal fields for its own and repeats them.
+        const origin = stored.redacted ? undefined : (origins ??= this.ports.steps.calls(context.authenticatedAccountId,context.runId)).get(part.callId);
+        if (origin?.name === call.name) call.input = origin.input;
+        else if (signedHistory) providerFail("source_changed");
+        else call.input = JSON.parse(providerJson(stored.input)) as Json;
         part.result = result; results.add(part.callId);
       }
     }
@@ -650,14 +683,17 @@ export class ResearchProviderService implements ProviderAdapter {
   modelQueued(accountId: string, runId: string, leaseEpoch: number) {
     return this.ports.admission.isWaiting(accountId, runId, leaseEpoch);
   }
-  private async admit(context: CoreExecutionContext, groupDeadline?: string | null) {
-    const { authenticatedAccountId, runId, leaseEpoch, signal, pauseSignal } = context;
+  private readonly resends = new Map<string, "busy" | "unreachable">();
+  /** Why the current step waits before it goes out again. */
+  modelResend(runId: string, leaseEpoch: number) { return this.resends.get(runId + ":" + leaseEpoch); }
+  private async admit(context: CoreExecutionContext, enter: (waiting: AbortSignal) => Promise<() => void>, groupDeadline?: string | null) {
+    const { signal, pauseSignal } = context;
     // Single steps already carry the deadline on their controller. A composite
     // read waits for one shared slot before its individual step timers exist.
     const deadline = groupDeadline ? AbortSignal.timeout(Math.max(1, Date.parse(groupDeadline) - this.now().getTime())) : null;
     const waiting = AbortSignal.any([signal, ...(pauseSignal ? [pauseSignal] : []), ...(deadline ? [deadline] : [])]);
     try {
-      const release = await this.ports.admission.wait(authenticatedAccountId, runId, leaseEpoch, waiting);
+      const release = await enter(waiting);
       if (!waiting.aborted) return release;
       release();
       throw waiting.reason;
@@ -667,34 +703,36 @@ export class ResearchProviderService implements ProviderAdapter {
       throw error;
     }
   }
+  /** A model on this computer answers one run after another. An online service answers several. */
+  private slot(context: CoreExecutionContext, local: boolean) {
+    const { authenticatedAccountId, runId, leaseEpoch } = context;
+    return (waiting: AbortSignal) => this.ports.admission.wait(authenticatedAccountId, runId, leaseEpoch, waiting, local);
+  }
   /** One account admission for the entire group. Only reservations created inside
    * this invocation may coexist. Their token and step reservations always count. */
   async investigateSources(context: CoreExecutionContext, questions: string[], tools: ResearchToolRegistry) {
-    const { run } = this.current(context);
+    const { run, memberDevice } = this.current(context);
     const mode = this.ports.researchMode?.(run) ?? "off";
     if (mode === "off" || !["auto","project","library"].includes(run.envelope.scope.kind)
       || !this.registry.tools.some(tool => tool.name === INVESTIGATE)) providerFail("tool_not_allowed");
-    const release = await this.admit(context, run.envelope.budget.deadline);
-    const siblings = new Set<string>();
+    const release = await this.admit(context, this.slot(context, memberDevice === true), run.envelope.budget.deadline);
+    const lanes = investigationLanes(memberDevice === true || !this.ports.deviceModel);
+    const group: RequestGroup = { attempts: new Set(), lanes: new RequestLanes(lanes) };
     try {
       this.current(context, run.envelope);
-      const { authenticatedAccountId: account, runId, leaseEpoch } = context;
-      this.ports.store.inRunTransaction(context, () => this.ports.steps.retireInvestigation(
-        account, runId, investigationPrefix(context.toolCallId), leaseEpoch, this.now().toISOString()));
-      const result = await investigate(context, run.envelope, questions, tools,
-        (step, branch) => this.performStep({...context,toolCallId:step.stepId}, step, siblings, mode === "parallel" ? branch : 0), mode);
-      // Preserve the pending read until explicit continuation. Completed reports replay
-      // from the ledger and only unsent siblings may still run.
-      this.ports.store.inRunTransaction(context, () => {
-        if (this.ports.steps.usage(account, runId, leaseEpoch).unresolved) throw new InvestigationInterrupted();
-      });
-      return result;
+      const { toolCallId } = context;
+      const report = (finished: number) => { if (questions.length > 1) this.ports.store.appendEvent(context, { type:"tool_state",
+        payload:{ toolCallId,toolName:INVESTIGATE,state:"started",investigation:{ total:questions.length,reported:finished,mode:"parallel" } } }); };
+      report(0);
+      return await investigate(context, run.envelope, questions, tools,
+        (step, branch) => this.performStep({...context,toolCallId:step.stepId}, step, group, branch), lanes, report);
     } finally { release(); }
   }
   streamStep(context: CoreExecutionContext, input: ProviderStep): AsyncIterable<ProviderEvent> {
     return this.performStep(context, input);
   }
-  private async *performStep(context: CoreExecutionContext, input: ProviderStep, siblings?: Set<string>, branch = 0): AsyncIterable<ProviderEvent> {
+  private async *performStep(context: CoreExecutionContext, input: ProviderStep, group?: RequestGroup, branch = 0): AsyncIterable<ProviderEvent> {
+    const siblings = group?.attempts;
     let release: (() => void) | undefined;
     let record: ResearchModelStepRecord | null = null, dispatched = false;
     let codecPreparation: {codec:ResearchProviderCodec;prepared:ResearchPreparedStep}|null=null;
@@ -713,12 +751,13 @@ export class ResearchProviderService implements ProviderAdapter {
       const deadline = initial.run.envelope.budget.deadline;
       const deadlineAt = deadline === null ? null : Date.parse(deadline);
       if (deadlineAt !== null) timer = setTimeout(() => controller.abort(new ResearchProviderError("timeout")), Math.max(1, deadlineAt - this.now().getTime()));
-      if (!siblings) release = await this.admit(scoped);
+      const enter = () => this.admit(scoped, group ? waiting => group.lanes.enter(waiting) : this.slot(scoped, initial.memberDevice === true));
+      release = await enter();
       const step = parseProviderStep(input);
       if (step.continuationId !== null) providerFail("capability_unavailable");
       const selected = this.current(scoped,step.envelope);
       const mode = this.ports.researchMode?.(selected.run) ?? "off";
-      if (siblings && (mode === "off" || (branch > 0 && (mode !== "parallel" || !selected.memberDevice)))) providerFail("tool_not_allowed");
+      if (siblings && mode === "off") providerFail("tool_not_allowed");
       const assertModel = (stream?: boolean) => this.current(scoped,step.envelope,stream,selected.codecTarget,step.systemInstructionId);
       // The accounting policy is chosen for the shape this run will actually send: the frozen mode's, or the profile's saved one.
       const codec = await bounded(controller.signal,() => this.codec(step.envelope.provider,selected.codecTarget,this.streamAllowed(scoped,selected.codecTarget),
@@ -834,9 +873,12 @@ export class ResearchProviderService implements ProviderAdapter {
         ...(wire.dialect === "google_gemini" ? { stream:wire.stream } : {}),
         codecVersion:codec.version,systemInstructionId:step.systemInstructionId,receiptIds:hydrated.receiptIds });
       const digest = digestOf(wire.body);
-      // ADR-067 amendment (dropped connections): a sent step whose connection dropped is sent once more as its own ledger row.
+      // ADR-067 amendment: a step that the model cannot have seen goes out again as its own ledger row.
       const attemptStepId = (attempt: number) => attempt === 1 ? step.stepId : `${step.stepId}-retry${attempt - 1}`;
-      const maxAttempts = !siblings && !step.envelope.devicePageOcr && this.ports.retryBeforeRequest !== false && step.stepId.length <= 120 ? PROVIDER_STEP_LIMITS.attempts : 1;
+      const maxAttempts = !step.envelope.devicePageOcr && step.stepId.length <= 120 ? PROVIDER_STEP_LIMITS.attempts : 1;
+      // Siblings hold more than they will spend. While others are under way, wait for one to settle before calling the amount used up.
+      const crowded = (error: unknown) => !!group && !!error && typeof error === "object" && "code" in error && error.code === "budget_exhausted" && group.lanes.narrow();
+      const makeRoom = async () => { release!(); release = undefined; release = await enter(); };
       const reserve = (run: AgentRunState, stepId: string): ResearchModelStepRecord => {
         const live = assertModel(prepared.stream);
         if (nativeState && this.ports.nativeContinuity!.countForRun(scoped) !== nativeState.length) providerFail("context_conflict");
@@ -853,7 +895,9 @@ export class ResearchProviderService implements ProviderAdapter {
           started_at:this.now().toISOString(),deadline_at:deadline,dispatched_at:null,finished_at:null };
         providerId(reserved.attempt_id); this.ports.steps.reserve(reserved, branch); siblings?.add(reserved.attempt_id); return reserved;
       };
-      const replay = this.ports.store.inRunTransaction(scoped,run => {
+      let first = 1;
+      const start = () => this.ports.store.inRunTransaction(scoped,run => {
+        this.ports.steps.retire(context.authenticatedAccountId,context.runId,context.leaseEpoch,this.now().toISOString());
         assertModel(prepared.stream);
         let previous: ResearchModelStepRecord | null = this.ports.steps.find(context.authenticatedAccountId,context.runId,step.stepId);
         if (previous) {
@@ -862,22 +906,30 @@ export class ResearchProviderService implements ProviderAdapter {
           // generic off field. Recompute the entire old request for replay only.
           const replayDigest = previous.request_digest !== digest && loadedLlamaCpp && request.thinkingControl === "thinking_disabled"
             ? digestOf(createAiAgentWire(request).body) : digest;
-          // A replayed step follows its dropped attempts to the attempt that settled it.
-          for (let attempt = 1; ; attempt++) {
-            if (previous.request_digest !== replayDigest) providerFail("idempotency_conflict");
-            const retried: ResearchModelStepRecord | null = previous.state === "failed" && attempt < maxAttempts
-              ? this.ports.steps.find(context.authenticatedAccountId,context.runId,attemptStepId(attempt + 1)) : null;
-            if (!retried) break;
-            previous = retried;
+          // A replayed step follows its earlier attempts to the last one.
+          for (first = 1; ; first++) {
+            const later: ResearchModelStepRecord | null = previous.state !== "completed" && first < STEP_ROWS
+              ? this.ports.steps.find(context.authenticatedAccountId,context.runId,attemptStepId(first + 1)) : null;
+            if (!later) break;
+            previous = later;
           }
-          if (siblings && previous.lease_epoch < context.leaseEpoch &&
-            (previous.state === "outcome_unknown" || previous.reason_code === "lease_lost" || previous.reason_code === "cancelled"))
-            providerFail("outcome_unknown");
-          if (previous.state !== "completed") providerFail(previous.reason_code ?? "outcome_unknown");
-          return this.ports.steps.output(context.authenticatedAccountId,context.runId,previous.step_id) ?? providerFail("outcome_unknown");
+          // The researcher continued a run that was paused or cut off here. What the earlier lease did not finish goes out as its own row.
+          const reopened = previous.state !== "completed" && previous.lease_epoch < context.leaseEpoch && maxAttempts > 1 && first < STEP_ROWS;
+          if (!reopened) {
+            if (previous.request_digest !== replayDigest) providerFail("idempotency_conflict");
+            if (previous.state !== "completed") providerFail(previous.reason_code ?? "outcome_unknown");
+            return this.ports.steps.output(context.authenticatedAccountId,context.runId,previous.step_id) ?? providerFail("outcome_unknown");
+          }
+          first++;
         }
-        record = reserve(run,step.stepId); return null;
+        record = reserve(run,attemptStepId(first)); return null;
       });
+      let replay: ProviderEvent[] | null;
+      for (;;) {
+        try { replay = start(); break; }
+        catch (error) { if (!crowded(error)) throw error; }
+        await makeRoom();
+      }
       const revalidate = async () => {
         const reloaded = await bounded(controller.signal,() => this.hydrate(scoped,step,!!siblings));
         if (providerDigest(reloaded.step.messages) !== authorityDigest) providerFail("source_changed");
@@ -895,7 +947,7 @@ export class ResearchProviderService implements ProviderAdapter {
       const scope = { accountId:context.authenticatedAccountId,profileId:fresh.profile.id,profileRevision:fresh.profile.revision,
         credentialRevision:fresh.profile.credentialRevision,baseUrl:fresh.profile.baseUrl,dialect:fresh.dialect };
       let sendable = prepared;
-      for (let attempt = 1; ; attempt++) {
+      for (let attempt = first; ; attempt++) {
         const admitted = record as unknown as ResearchModelStepRecord;
         // Each attempt has its own signal, so a dropped attempt can end without ending the step; cancel and the deadline end both.
         const sending = new AbortController(), follow = () => sending.abort(controller.signal.reason);
@@ -911,19 +963,8 @@ export class ResearchProviderService implements ProviderAdapter {
               this.ports.store.privateOutput({ accountId:context.authenticatedAccountId,authRevision:context.authRevision },context.runId).content.length,
               hydrated.receiptIds);
           }
-          // The egress approval resolves the host; a lookup that timed out sent nothing, so it is tried once more in place (the ledger
-          // row stays reserved and uncharged). Any other refusal, or cancellation, ends the attempt as before.
-          const approve = async (): Promise<Awaited<ReturnType<AiAgentEgressPort["approveAgent"]>>> => {
-            for (let lookup = 1; ; lookup++) {
-              try { return await bounded(sending.signal,() => this.egress.approveAgent(scope,wire,sending.signal,
-                { runId: context.runId, stepId: admitted.step_id })); }
-              catch (error) {
-                if (this.ports.retryBeforeRequest === false || lookup >= PROVIDER_STEP_LIMITS.attempts || controller.signal.aborted || !(error instanceof AiConnectionError) || error.code !== "connection_timeout") throw error;
-                await bounded(controller.signal,() => new Promise<void>(resolve => setTimeout(resolve,PROVIDER_STEP_LIMITS.retryDelayMs)));
-              }
-            }
-          };
-          const target = await approve();
+          const target = await bounded(sending.signal,() => this.egress.approveAgent(scope,wire,sending.signal,
+            { runId: context.runId, stepId: admitted.step_id }));
           if (target.accountId !== scope.accountId || target.profileId !== scope.profileId || target.profileRevision !== scope.profileRevision
             || target.credentialRevision !== scope.credentialRevision || target.origin !== new URL(scope.baseUrl).origin || target.dialect !== scope.dialect) providerFail("provider_failure");
           const authorized = await revalidate();
@@ -997,7 +1038,7 @@ export class ResearchProviderService implements ProviderAdapter {
                       step.envelope.workspace.navigation.module === "reader" && step.envelope.workspace.reader &&
                       event.input.fileId === "current" && event.input.projectId === undefined &&
                       { input: {...event.input, fileId:step.envelope.workspace.reader.source.resourceId} }),
-                    ...(books && event.name === "read_indexed_pages" && { input: expandFoundPages(event.input, books) }),
+                    ...(books && (event.name === "read_indexed_pages" || event.name === "read_canonical_metadata") && { input: expandFoundPages(event.input, books) }),
                     ...(event.name === "propose_device_ocr" && { input: bindDeviceOcrLibrary(hydrated.step,event.input) }),
                     ...(event.name === "propose_evidence_card" && {input:bindEvidenceCard(hydrated.step,event.input)}),
                     ...(event.name === "save_document_translation" && {input: bindQuotedTranslation(hydrated.step, event.input)}),
@@ -1018,11 +1059,40 @@ export class ResearchProviderService implements ProviderAdapter {
           break;
         } catch (error) {
           if (draftStep) this.ports.drafts!.discard(context.authenticatedAccountId,context.runId,draftStep);
-          // Sent again only when the transport proves nothing was written; a connection that dropped after the handshake may have
-          // already reached the provider, so that step keeps outcome_unknown and is never re-sent automatically (Owner decision, 9 November).
-          if (attempt >= maxAttempts || !dispatched || controller.signal.aborted || !(lost instanceof AiConnectionError)
-            || lost.code !== "connection_failed" || lost.beforeRequest !== true) throw error;
-          await bounded(controller.signal,() => new Promise<void>(resolve => setTimeout(resolve,PROVIDER_STEP_LIMITS.retryDelayMs)));
+          // Sent again only when the transport proves the model saw nothing: the address refused the connection, the handshake never
+          // finished, or the service turned the request away as too busy. A connection that dropped after the handshake may have already
+          // reached the provider, so that step keeps outcome_unknown and is never re-sent automatically (Owner decision, 9 November).
+          const tries = attempt - first + 1;
+          if (tries >= maxAttempts || attempt >= STEP_ROWS || controller.signal.aborted) throw error;
+          const cause = dispatched ? lost : error;
+          // Before the dispatch nothing was sent. The address may only have been looked up.
+          if (!dispatched && cause instanceof AiConnectionError) cause.beforeRequest = true;
+          // This attempt is one of the counted steps.
+          const underWay = this.ports.steps.usage(context.authenticatedAccountId,context.runId).steps > 1;
+          const pause = resendPause(cause, tries, underWay), busy = pause !== null && (cause as AiConnectionError).beforeRequest !== true;
+          const waits = !dispatched && crowded(error);
+          if (pause === null && !waits) throw error;
+          // Nothing was spent, so the hold ends before the wait. An app that closes meanwhile leaves no open request behind.
+          this.ports.store.inRunTransaction(scoped,() => {
+            if (!this.ports.steps.finish(admitted,{ state:"failed",reason:reason(error,{runId:context.runId,requestId:step.envelope.requestId,stepId:admitted.step_id}),input:0,output:0,tools:0,now:this.now().toISOString(),
+              providerError:providerStepDiagnostic(cause ?? error) })) providerFail("outcome_unknown");
+          });
+          record = null;
+          if (waits) await makeRoom();
+          else {
+            if (busy) group?.lanes.narrow();
+            const key = context.runId + ":" + context.leaseEpoch;
+            if (!group) this.resends.set(key, busy ? "busy" : "unreachable");
+            let wake: ReturnType<typeof setTimeout> | undefined, stop: (() => void) | undefined;
+            try {
+              await bounded(controller.signal,() => new Promise<void>((resolve,reject) => {
+                stop = () => reject(new ResearchReadPaused());
+                wake = setTimeout(resolve,this.ports.resendDelay?.(pause!) ?? pause!);
+                context.pauseSignal?.addEventListener("abort",stop,{once:true});
+                if (context.pauseSignal?.aborted) stop();
+              }));
+            } finally { clearTimeout(wake); if (stop) context.pauseSignal?.removeEventListener("abort",stop); this.resends.delete(key); }
+          }
           // A prepared request decodes once: prepare it again and require the identical request before it is sent.
           try { codec.release?.(sendable); } catch { /* local serializer cleanup only */ }
           const again = await bounded(controller.signal,async() => {
@@ -1034,18 +1104,11 @@ export class ResearchProviderService implements ProviderAdapter {
           codecPreparation = { codec,prepared:sendable };
           if (again.nativeBody !== prepared.nativeBody || again.stream !== prepared.stream || again.inputTokenUpperBound !== prepared.inputTokenUpperBound
             || again.tokenBoundRevision !== prepared.tokenBoundRevision) providerFail("idempotency_conflict");
-          const dropped = finish as Extract<ProviderEvent,{kind:"finish"}> | null;
-          let retry: ResearchModelStepRecord;
-          try {
-            retry = this.ports.store.inRunTransaction(scoped,run => {
-              // The dropped attempt is settled as failed and charged at its reservation unless the provider reported its usage;
-              // the retry is admitted like any step. If it cannot be, nothing here commits and the attempt stays unresolved as before.
-              if (!this.ports.steps.finish(admitted,{ state:"failed",reason:"provider_failure",input:dropped?.inputTokens ?? null,
-                output:dropped?.outputTokens ?? null,tools:0,now:this.now().toISOString(),providerError:providerStepDiagnostic(lost ?? error) })) providerFail("outcome_unknown");
-              return reserve(run,attemptStepId(attempt + 1));
-            });
-          } catch { throw error; }
-          record = retry; dispatched = false; finish = null; staged.length = 0; calls.length = 0; reasoning.length = 0; usedCalls = null;
+          // The next attempt is admitted like any step.
+          let next: ResearchModelStepRecord;
+          try { next = this.ports.store.inRunTransaction(scoped,run => reserve(run,attemptStepId(attempt + 1))); }
+          catch { throw error; }
+          record = next; dispatched = false; finish = null; staged.length = 0; calls.length = 0; reasoning.length = 0; usedCalls = null;
         } finally { controller.signal.removeEventListener("abort",follow); }
       }
       // The attempt that delivered the whole response is the step's settled ledger row.
@@ -1099,9 +1162,10 @@ export class ResearchProviderService implements ProviderAdapter {
       if (admitted) {
         const terminal = finish as Extract<ProviderEvent,{kind:"finish"}> | null;
         const known = terminal?.inputTokens !== null && terminal?.inputTokens !== undefined && terminal?.outputTokens !== null && terminal?.outputTokens !== undefined;
+        const spent = dispatched && !unbilled(cause);
         this.ports.persistence.runInTransaction(() => this.ports.steps.finish(admitted,{
-          state:dispatched && !known ? "outcome_unknown" : "failed",reason:code,input:dispatched?terminal?.inputTokens??null:0,
-          output:dispatched?terminal?.outputTokens??null:0,tools:calls.length,now:this.now().toISOString(),providerError: input.envelope.devicePageOcr ? null : providerStepDiagnostic(cause) }));
+          state:spent && !known ? "outcome_unknown" : "failed",reason:code,input:spent?terminal?.inputTokens??null:0,
+          output:spent?terminal?.outputTokens??null:0,tools:calls.length,now:this.now().toISOString(),providerError: input.envelope.devicePageOcr ? null : providerStepDiagnostic(cause) }));
       }
       yield failure(code);
     } finally {

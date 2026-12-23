@@ -160,7 +160,12 @@ export class DeviceLoopbackModel {
         if (signal.aborted) reject(new AiConnectionError("connection_cancelled"));
         else if (deadline.aborted || error instanceof AiConnectionError && error.code === "connection_timeout")
           reject(new AiConnectionError("connection_timeout"));
-        else reject(new AiConnectionError("connection_failed"));
+        else {
+          const failed = new AiConnectionError("connection_failed");
+          // No server listens there, so nothing was sent. It may still be starting.
+          if ((error as NodeJS.ErrnoException).code === "ECONNREFUSED") failed.beforeRequest = true;
+          reject(failed);
+        }
       });
       req.end(pin.wire.body);
     });

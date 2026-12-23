@@ -1,4 +1,3 @@
-import { disclosedPageMatch } from "../research-agent/device-page-disclosure.js";
 import { permitsDeviceRoute, type DeviceMethod } from "../contracts/workstation-routing.js";
 import { DeviceAgentPages, type DeviceEvidence } from "./agent-pages.js";
 import { DeviceSharedReview } from "../research-agent/device-shared-review.js";
@@ -214,8 +213,9 @@ export async function openLocalWorkstation(options: { databasePath: string; data
     const libraryId = typeof scope === "string" ? scope : undefined;
     const allowed = resourceIds && new Set(resourceIds);
     const books = new Map<string, DeviceBook>();
-    const pages = new Map<string, DeviceBook>();
+    const pages = new Map<string, { hit: DeviceBook; matched: number }>();
     for (const query of queries) {
+      const counted = new Set<string>();
       const [holdings, result] = await Promise.all([
         libraryId && query.length <= 100 ? searchHoldings(id, libraryId, query, 12, null, {}, "relevance", "hybrid", resourceIds).catch(() => null) : null,
         evidence(id, "search", { query, limit: 12, mode: "hybrid", ...project,
@@ -232,9 +232,13 @@ export async function openLocalWorkstation(options: { databasePath: string; data
         if (!hit || !Number.isSafeInteger(hit.physicalPage) || hit.physicalPage < 1 || hit.physicalPage > 1_000_000 ||
           ![hit.resourceId, hit.sourceId, hit.libraryId, hit.title].every(value => typeof value === "string" && value.length) ||
           (libraryId && hit.libraryId !== libraryId) || (allowed && !allowed.has(hit.resourceId))) continue;
-        if (external && !disclosedPageMatch(hit)) continue;
         const { resourceId, sourceId, physicalPage, title } = hit;
-        pages.set(JSON.stringify([resourceId, sourceId, physicalPage]), { resourceId, sourceId, physicalPage, title, libraryId: hit.libraryId });
+        const key = JSON.stringify([resourceId, sourceId, physicalPage]);
+        if (counted.has(key)) continue;
+        counted.add(key);
+        const known = pages.get(key);
+        if (known) known.matched++;
+        else pages.set(key, { matched: 1, hit: { resourceId, sourceId, physicalPage, title, libraryId: hit.libraryId } });
       }
     }
     if (!books.size && !libraryId) {
@@ -246,9 +250,16 @@ export async function openLocalWorkstation(options: { databasePath: string; data
         }
       }
     }
+    // Pages that answer to several of the words come first, and one long book leaves room for the others.
+    const perBook = new Map<string, number>();
+    const best = [...pages.values()].sort((a, b) => b.matched - a.matched).flatMap(({ hit }) => {
+      const count = (perBook.get(hit.resourceId) ?? 0) + 1;
+      perBook.set(hit.resourceId, count);
+      return count > 8 ? [] : [hit];
+    });
     // A page already gives the reader a direct route into that edition.
-    for (const hit of pages.values()) if (books.get(hit.resourceId)?.sourceId === hit.sourceId) books.delete(hit.resourceId);
-    return [...pages.values(), ...books.values()].slice(0, 12);
+    for (const hit of best) if (books.get(hit.resourceId)?.sourceId === hit.sourceId) books.delete(hit.resourceId);
+    return [...best.slice(0, 60), ...[...books.values()].slice(0, 40)];
   };
   await preserveDatabaseBeforeUpgrade(databasePath,join(databaseAssets,"migrations"),host.onUpgrade);
   const app = await createApplication(
@@ -256,7 +267,7 @@ export async function openLocalWorkstation(options: { databasePath: string; data
       deviceHasLoginName: loginName !== undefined },
     { databasePath, migrationsDirectory: join(databaseAssets, "migrations"), rulesetAdmissionsDirectory: join(databaseAssets, "ruleset-admissions") },
     new InMemoryStorageAdapter(), undefined, bytes ? {version:"device-v1",bytes} : null, undefined, undefined,
-    { egress: gateway.egress, transport: gateway.transport, retryBeforeRequest: false, stepOutputLimit: gateway.stepOutputLimit, deviceModel:gateway.deviceModel,
+    { egress: gateway.egress, transport: gateway.transport, stepOutputLimit: gateway.stepOutputLimit, deviceModel:gateway.deviceModel,
       deviceContext: deviceContextReader(),
       deviceBudgetApproved: (id, profileId) => id === accountId && gateway.hasGrant(profileId),
       deviceCatalogue: new DeviceCatalogueAuthority(async (id, kind, input) => id === accountId && host.deviceEvidence
@@ -271,6 +282,7 @@ export async function openLocalWorkstation(options: { databasePath: string; data
         active: (id, libraryId, source) => reader.activePrivateOcr(id, libraryId, source),
       },
       deviceProjectRead:(id,project,manuscript,read,graph)=>reader.readAgentProject(id,project,manuscript,host.deviceEvidence,read,graph),
+      deviceCitationRead:(id,project,manuscript,read)=>reader.readAgentCitations(id,project,manuscript,host.deviceEvidence,read),
       deviceCoverage:{
         report:(id,instanceId,ids)=>reader.readAgentOcrProgress(id,instanceId,ids,host.deviceEvidence),
         read:(id,ids,replay,signal)=>reader.readAgentCoverage(id,ids,host.deviceEvidence,replay,signal),
@@ -318,13 +330,14 @@ export async function openLocalWorkstation(options: { databasePath: string; data
         status:async(id,libraryId,input) => id === accountId && host.deviceEvidence
           ? await host.deviceEvidence(id,"library_text_status",{libraryId,...input}) as import("../retrieval/library-text-processing.js").LibraryTextBatch|null : null,
       },
-      devicePage:{current:(id,library,source,page)=>pages.currentIndexed(id,library,source,page), currentTitle:(id,library,source,page)=>pages.currentTitle(id,library,source,page),
+      devicePage:{current:(id,library,source,page,textId)=>pages.currentIndexed(id,library,source,page,textId), currentTitle:(id,library,source,page)=>pages.currentTitle(id,library,source,page),
         cachedPdf:{run:(account,library,source,work)=>pages.withCachedSource(account,library,source,work),
           title:(account,library,source)=>pages.cachedPdfTitle(account,library,source)},
         ...(host.deviceEvidence && {search:(id,input,read)=>pages.withSearch(id,input,read),
           locate:async(id,resourceId,sourceId)=>id===accountId ? pages.verify({resourceId,sourceId},undefined,undefined,undefined,undefined,true) : null,
           member:async (id,library)=>id===accountId && await host.deviceEvidence?.(id,"library_scope",{libraryId:library})===library}),
-        run:(id,source,library,page,read,onEmpty)=>pages.withIndexed(id,source,library,page,read,onEmpty)},
+        together:(id,wanted,work)=>pages.withPages(id,wanted,work),
+        run:(id,source,library,page,read,onEmpty,textId)=>pages.withIndexed(id,source,library,page,read,onEmpty,textId)},
       deviceCataloguePage: async (id,libraryId,cursor,limit) => {
         const page = id === accountId ? await host.deviceEvidence?.(id,"catalogue_page",{libraryId,cursor,limit}) as CatalogueDiscoveryPage | null : null;
         if (!page || !Array.isArray(page.entries) || page.entries.length > limit || !(page.nextCursor === null || typeof page.nextCursor === "string")) {
@@ -411,7 +424,29 @@ export async function openLocalWorkstation(options: { databasePath: string; data
         return { placement: "device_local", schemaVersion, registryVersion: core.tools.registry.version,
           toolCount: core.tools.registry.tools.length, modelExecution: gateway.executionStatus() };
       },
+      /** Allowances given in the system window while the core runs. The gateway checks each one whenever it is used. */
+      setModelPolicies(policies: unknown) {
+        if (!Array.isArray(policies)) return false;
+        gateway.setPolicies(policies as DeviceModelPolicy[]);
+        return true;
+      },
       ocrDecision: gateway.ocrDecision, ocrReview: gateway.ocrReview,
+      /**
+       * One page for a recognition service of the account. A service takes seconds to a minute, so this runs beside other requests.
+       * The desktop has checked the right to the page and the researcher's consent. Without a page it reads the sample page.
+       */
+      async readWithService(input: { serviceId: string; image?: { bytes: string; width: number; height: number; language: string } }, signal: AbortSignal) {
+        const { OcrServiceError } = await import("../ocr-services/contracts.js");
+        try {
+          const service = (await app.deviceResearchApplication!()).ocrServices!;
+          if (!input.image) return { ok: true as const, ...await service.test(accountId, input.serviceId, signal) };
+          const { bytes, ...size } = input.image;
+          return { ok: true as const, ...await service.recognize(accountId, input.serviceId, { ...size, bytes: Buffer.from(bytes, "base64") }, signal) };
+        } catch (error) {
+          if (!(error instanceof OcrServiceError)) throw error;
+          return { ok: false as const, code: error.code, ...(error.detail && { detail: error.detail }) };
+        }
+      },
       searchPageLabels: (input: unknown) => reader.searchPageLabels(input),
       readerTarget(request: unknown) {
         return validDeviceRequest(request) && (request.path.startsWith("/api/workspace/") || request.path.startsWith("/api/reader/") || request.path.startsWith("/api/history/changes/"))

@@ -6,12 +6,19 @@ import { deviceTextLabel, matchDeviceText } from "./device-text-receipt.ts";
 import { ReaderRegionSelector, RegionMark, type ReaderRegionFrame } from "./desktop-ocr-region.tsx";
 import { hasSearchableOcrPage, OCR_ENGINE_MAX_TEXT_UNITS, type ReaderOcrRegion } from "@academiccloud/compute-contracts";
 import { type desktopHost, type DesktopPageOcr } from "./desktop-host.ts";
-import { automaticOcr, ocrLanguageName, OcrOptions, OcrPlanningNote, ocrRequest, useOcrLanguages } from "./desktop-ocr-options.tsx";
+import { automaticOcr, ocrLanguageName, OcrLanguageNote, ocrMethodReady, OcrOptions, ocrPlanningText, ocrRequest, useOcrMethods } from "./desktop-ocr-options.tsx";
 import { ocrRecoveryMessage, ocrReviewMessage } from "./desktop-ocr-progress.ts";
+import { ocrEngineName, ocrServiceMessage } from "./ocr-service-text.ts";
+import type { OcrServicesConnection } from "./use-ocr-services.ts";
 
 type Compute = NonNullable<NonNullable<ReturnType<typeof desktopHost>>["compute"]>;
 type CorrectionDraft = {text:string; revision:number; region?:ReaderOcrRegion | undefined};
 export type DeviceCorrectionDrafts = Map<number, CorrectionDraft>;
+
+/** What read the page, in the words the researcher knows it by. */
+function readBy({ engine, engineVersion, modelVersion, service }: Extract<DesktopPageOcr, { state: "ready" }>, zh: boolean) {
+  return service ? [service.name, modelVersion].filter(Boolean).join(" · ") : ocrEngineName(engine, zh) + " " + engineVersion;
+}
 
 function forPage(value: DesktopPageOcr, page: number): DesktopPageOcr {
   return value.state === "ready" && value.physicalPage !== page ? { state: "unavailable" } : value;
@@ -28,8 +35,14 @@ interface PanelProps {
   read: (handle: string, physicalPage: number, region?: ReaderOcrRegion) => Promise<DesktopPageOcr>;
   zh: boolean;
   onAsk?: ((correctionRevision?:number) => void) | undefined;
+  /** The assistant cannot read recognised pages on its own, so the text of this page goes along with one question. */
+  askOnce?: boolean;
   compute?: Compute;
+  services?: OcrServicesConnection | undefined;
   scanReady?: boolean;
+  /** The researcher already asked for this page outside the panel. */
+  scanNow?: boolean;
+  onScanStarted?: () => void;
 }
 
 export function DesktopPageOcrPanel(props: PanelProps) {
@@ -55,17 +68,18 @@ export function DesktopPageOcrPanel(props: PanelProps) {
   </>;
 }
 
-function DeviceOcrReading({contribution, handle, prepare, physicalPage, read, zh, onAsk, compute, scanReady = true, review, frame, region, onLock, drafts}: PanelProps & {region:ReaderOcrRegion | undefined; onLock:(locked:boolean)=>void}) {
+function DeviceOcrReading({contribution, handle, prepare, physicalPage, read, zh, onAsk, compute, services, scanReady = true, scanNow = false, onScanStarted, review, frame, region, onLock, drafts, askOnce}: PanelProps & {region:ReaderOcrRegion | undefined; onLock:(locked:boolean)=>void}) {
   const draftField=useRef<HTMLTextAreaElement>(null);
   const [attempt, setAttempt] = useState(0);
   const [result, setResult] = useState<DesktopPageOcr>();
   const [lineIndex, setLineIndex] = useState(-1);
   const lineSelection = useRef(0);
   const [verified, setVerified] = useState<{ proof: DeviceTextReceipt; text: string | null }>();
-  const [strategy, setStrategy] = useState(() => automaticOcr(region ? "region" : "page"));
+  const [choice, setChoice] = useState<ReturnType<typeof automaticOcr>>();
   const canScan = !!compute?.recognizeReaderPage && (result?.state === "empty" || (result?.state === "ready" && result.correctedText === undefined));
-  const probe = useOcrLanguages(compute, canScan);
-  const {languages} = probe;
+  const methods = useOcrMethods(compute, services, canScan);
+  const strategy = choice ?? automaticOcr(region ? "region" : "page", methods.usual);
+  const available = ocrMethodReady(strategy, methods);
   const [scanning, setScanning] = useState(false);
   const [message, setMessage] = useState("");
   const [draft, showDraft] = useState<CorrectionDraft | null>(() => {
@@ -139,16 +153,16 @@ function DeviceOcrReading({contribution, handle, prepare, physicalPage, read, zh
         if (saved.state === "empty") setMessage(zh ? "本次识别未找到文字。" : "No text was recognized on this page.");
       } else if (scan.code === "busy") setMessage(zh ? "本机正在处理其他页面，请稍后重试。" : "The device is busy. Try again shortly.");
       else if (scan.code === "source_unavailable") setResult({ state: "unavailable" });
-      else if (scan.code === "language_unavailable" || scan.code === "engine_unavailable") setMessage(ocrRecoveryMessage(scan.code, zh));
+      else if (scan.code === "language_unavailable" || scan.code === "engine_unavailable" || scan.code !== "invalid_input" && ocrServiceMessage(scan.code, zh)) setMessage(ocrRecoveryMessage(scan.code, zh));
       else if (scan.code === "invalid_input" && region) setMessage(zh ? "请扩大所选区域或减少字格数。" : "Select a larger area or fewer cells.");
       else if (scan.code === "limit_exceeded" && region) setMessage(zh ? "本页保存的识别区域已达上限，请选用已有区域。" : "This page has reached its region limit. Select an existing region.");
       else if (scan.code === "storage_unavailable" || scan.code === "limit_exceeded") setMessage(ocrRecoveryMessage(scan.code, zh));
-      else setMessage(zh ? "本机识别未完成，请重试。" : "On-device recognition could not finish. Try again.");
-    } catch { setMessage(zh ? "无法在本机识别此页。" : "This page could not be scanned on this device."); }
+      else setMessage(zh ? "识别没有完成，请重试。" : "Recognition could not finish. Try again.");
+    } catch { setMessage(zh ? "这一页没有识别成功，请重试。" : "This page could not be read. Try again."); }
   }
 
   async function recognize() {
-    if (!canScan || !languages?.length || !scanReady || editing) return;
+    if (!canScan || !available || !scanReady || editing) return;
     lineSelection.current++;
     setLineIndex(-1);
     setScanning(true);
@@ -158,6 +172,12 @@ function DeviceOcrReading({contribution, handle, prepare, physicalPage, read, zh
       else await prepare?.(scanPage);
     } finally { if (active.current) setScanning(false); }
   }
+
+  useEffect(() => {
+    if (!scanNow || region || !canScan || !available || !scanReady || editing) return;
+    onScanStarted?.();
+    if (result?.state === "empty") void recognize();
+  });
 
   const needsTranscription = !region && result?.state === "ready" && result.correctedText === undefined && !hasSearchableOcrPage(result);
   const geometry = result?.state === "ready" ? result.geometry : undefined;
@@ -183,11 +203,9 @@ function DeviceOcrReading({contribution, handle, prepare, physicalPage, read, zh
       <>{review.truncated && <p>{zh ? "本轮只读取了以下节选。" : "Only this excerpt was read."}</p>}<pre dir="auto">{verified.text}</pre></>}
   </section>;
   return <div className="pdf-reader__panel pdf-reader__recognized-plain">
-    {result && result.state !== "unavailable" && <OcrPlanningNote
-      missingWindowsLanguages={result.state === "ready" && result.correctedText !== undefined ? undefined
-        : (result.emptyRescan ?? result.analysis)?.missingWindowsLanguages}
-      planning={result.analysis?.ocrPlanning} strategy={result.strategy} zh={zh}/>}
-    {!result ? <p role="status">{zh ? "正在读取本机 OCR…" : "Reading on-device OCR…"}</p>
+    {result && result.state !== "unavailable" && <OcrLanguageNote zh={zh} missingWindowsLanguages={result.state === "ready" && result.correctedText !== undefined ? undefined
+        : (result.emptyRescan ?? result.analysis)?.missingWindowsLanguages} />}
+    {!result ? <p role="status">{zh ? "正在读取已保存的文字…" : "Loading the saved text…"}</p>
       : result.state === "ready" ? <>
         <p>{zh ? `PDF 第 ${physicalPage} 页 · 仅存本机` : `PDF page ${physicalPage} · On this device`}</p>
         {result.analysis?.supplementalRegions && <p>{zh ? "仅显示补识别的区域，原生文字仍保留在原页。" : "Only supplemental OCR is shown here. Native text remains on the original page."}</p>}
@@ -195,10 +213,10 @@ function DeviceOcrReading({contribution, handle, prepare, physicalPage, read, zh
         {needsTranscription ? <p role="status">{zh ? "本页未识别出可检索的文字。请对照原页校订或重新识别。" : "No searchable text was recognized. Check the original and correct or rescan this page."}</p> : result.analysis?.review && result.correctedText === undefined && <p role="status">{ocrReviewMessage(result.analysis, zh)}</p>}
         <details><summary>{zh ? "识别详情" : "Recognition details"}</summary>
           {result.emptyRescan?.text && <><p>{zh ? "上次重识别的原始结果" : "Raw result of the last rescan"}</p><pre dir="auto">{result.emptyRescan.text}</pre></>}
-          <small>{result.engine === "paddle_cyrillic_v5_local" ? (zh ? "PaddleOCR · 西里尔文字 v5" : "PaddleOCR · Cyrillic v5") : result.engine ? "PaddleOCR · PP-OCRv6" : "Windows OCR"} {result.engineVersion}</small>
-          <p>{zh ? "识别器配置" : "Recognizer setting"} · {result.strategy ? ocrLanguageName(result.strategy.language, zh) : (zh ? "未记录" : "Unknown")}</p>
+          <p>{zh ? "识别方式" : "Read by"} · {readBy(result, zh)}</p>
+          {!result.service && <p>{zh ? "指定语言" : "Language setting"} · {result.strategy ? ocrLanguageName(result.strategy.language, zh) : (zh ? "未记录" : "Unknown")}</p>}
           <p>{zh ? "检测语种" : "Detected language"} · {ocrLanguageName(result.analysis?.languageModel ? result.language : undefined, zh)}</p>
-          {result.analysis && <p>{zh ? `识别 ${result.analysis.attempts} 次，划分 ${result.analysis.regions.length} 个区域。` : `${result.analysis.attempts} attempts · ${result.analysis.regions.length} regions`}</p>}
+          {ocrPlanningText(result.analysis?.ocrPlanning, zh) && <p>{ocrPlanningText(result.analysis?.ocrPlanning, zh)}</p>}
         </details>
         {region && <p>{zh ? "原页所选区域的机器识别" : "Machine reading of the selected original area"}</p>}
         {region && !result.text && <p>{zh ? "所选区域未识别出文字，可对照原页校录。" : "No text was detected in this area. You can transcribe it from the original."}</p>}
@@ -207,9 +225,9 @@ function DeviceOcrReading({contribution, handle, prepare, physicalPage, read, zh
           <summary>{zh?"查看校订前的文字":"View text before editing"}</summary>
           <pre dir="auto">{result.correctedText ?? result.text}</pre>
         </details> : result.correctedText !== undefined ? <>
-          <p>{zh ? "我的校订" : "My correction"} · v{result.revision}</p><pre dir="auto">{result.correctedText}</pre>
-          <details><summary>{result.engine ? (zh ? "原始 PaddleOCR" : "Original PaddleOCR") : (zh ? "原始 Windows OCR" : "Original Windows OCR")}</summary>{result.text.trim() ? <pre dir="auto">{result.text}</pre> : <p>{zh ? "未识别出文字。" : "No text was detected."}</p>}</details>
-        </> : <pre dir="auto">{result.text}</pre>}
+          <p>{zh ? "我的校订" : "My correction"} · v{result.revision}</p><pre dir="auto" data-reading>{result.correctedText}</pre>
+          <details><summary>{zh ? "机器识别的原文" : "Original machine reading"}</summary>{result.text.trim() ? <pre dir="auto">{result.text}</pre> : <p>{zh ? "未识别出文字。" : "No text was detected."}</p>}</details>
+        </> : <pre dir="auto" data-reading>{result.text}</pre>}
         {boxes.length > 0 && frameStyle && <label>
           {zh ? "在原页定位机器识别行" : "Locate an OCR line on the original"}
           <select value={lineIndex} disabled={scanning} onChange={event => void locateLine(Number(event.target.value))}>
@@ -242,21 +260,21 @@ function DeviceOcrReading({contribution, handle, prepare, physicalPage, read, zh
           {!region && !review && !scanning && hasSearchableOcrPage(result) && contribution?.(result.correctedText ?? (result.truncated ? undefined : result.text))}
           {onAsk && hasSearchableOcrPage(result) && <button type="button" className="button button--small"
             onClick={()=>onAsk(result.correctedText === undefined ? undefined : result.revision)}>
-            {result.correctedText !== undefined ? (zh ? "用我的校订提问一次" : "Ask once with my correction") :
-              (zh ? "用本机 OCR 提问一次" : "Ask once with on-device OCR")}
+            {!askOnce ? (zh ? "就这一页提问" : "Ask about this page") : result.correctedText !== undefined ? (zh ? "用我的校订提问一次" : "Ask once with my correction") :
+              (zh ? "用识别文字提问一次" : "Ask once with this text")}
           </button>}
         </>}
       </> : <>
         <p role="status">{!handle ? (zh?"识别时会将原件保存到本机。":"Scanning saves the original on this device.") : result.state === "empty"
-          ? region ? (zh ? "所选区域尚未识别。" : "This area has no saved OCR reading.") : (zh ? "本页没有已保存的本机 OCR 文字。" : "This page has no saved on-device OCR text.")
-          : (zh ? "本机识别文字暂不可读。请检查原件是否仍可打开。" : "On-device OCR is unavailable. Check that the original still opens.")}</p>
+          ? region ? (zh ? "所选区域尚未识别。" : "This area has no saved OCR reading.") : (zh ? "这一页还没有识别过。" : "This page has not been read yet.")
+          : (zh ? "暂时读不到已保存的文字，请检查原件是否还能打开。" : "The saved text cannot be read. Check that the original still opens.")}</p>
         {handle && result.state === "unavailable" && <button type="button" disabled={scanning} className="button button--small" onClick={() => setAttempt(value => value + 1)}>{zh ? "重新读取" : "Retry"}</button>}
       </>}
     {canScan && !draft && <>
-      <OcrOptions strategy={strategy} probe={probe} disabled={scanning} onChange={setStrategy} zh={zh}/>
-      {!!languages?.length && <button type="button" disabled={scanning || !scanReady} onClick={() => void recognize()}>
-        {scanning ? (zh ? "正在本机识别…" : "Scanning on this device…") : result?.state === "ready" ? (zh ? "重新识别" : "Scan again") :
-          region ? (zh ? "在本机识别选区" : "Scan the selected area on this device") : (zh ? "在本机识别当前页" : "Scan this page on this device")}
+      <OcrOptions strategy={strategy} methods={methods} pages={1} disabled={scanning} onChange={setChoice} zh={zh}/>
+      {available && <button type="button" disabled={scanning || !scanReady} onClick={() => void recognize()}>
+        {scanning ? (zh ? "正在识别…" : "Reading…") : result?.state === "ready" ? (zh ? "重新识别" : "Read again") :
+          region ? (zh ? "识别选区" : "Read the selected area") : (zh ? "识别这一页" : "Read this page")}
       </button>}
     </>}
     {message && <p role="status">{message}</p>}

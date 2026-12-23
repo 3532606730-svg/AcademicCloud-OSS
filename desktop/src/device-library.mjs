@@ -280,6 +280,11 @@ export class DeviceLibrary {
     return entry?.sourceVersion?.resourceId === source.resourceId && entry.sourceVersion.sourceId === source.sourceId ? entry : null;
   }
 
+  async #readablePages(authority, source, signal) {
+    const entry = await this.#sourceEntry(authority,source,signal);
+    return entry && sameSourceVersion(entry.sourceVersion,source) ? this.compute.agentTextPages(entry) : null;
+  }
+
   async offlineCitation(authority, libraryId, source, signal) {
     if (authority.state !== "offline" || !validId(libraryId) || !validId(source?.resourceId) || !validId(source.sourceId)) return null;
     const entry = await this.#sourceEntry(authority,source,signal);
@@ -292,7 +297,9 @@ export class DeviceLibrary {
     return {...snapshot, expiresAt};
   }
 
-  async readNativePage(authority, confirmed, physicalPage, signal, locator) {
+  /** A page as the researcher's assistant reads it. `confirmed` names the edition and carries the text the Library has for the page.
+   * That text gives way only to the researcher's own correction. Without it the cached original and what was recognised here are read. */
+  async readAgentPage(authority, confirmed, physicalPage, signal, locator) {
     let entry;
     if (authority.state === "offline") {
       if (!validId(locator?.resourceId) || !validId(locator?.sourceId) || locator.physicalPage !== undefined ||
@@ -302,30 +309,40 @@ export class DeviceLibrary {
       confirmed = {source:entry.sourceVersion, libraryId:entry.source.libraryId, title:entry.title, page:null,
         expiresAt:Math.min(entry.expiresAt,authority.expiresAt)};
     }
-    if (confirmed?.page !== null || !confirmed.source || confirmed.expiresAt <= Date.now()) return confirmed;
-    const { source, libraryId } = confirmed;
+    if (confirmed?.page === undefined || !confirmed.source || confirmed.expiresAt <= Date.now()) return confirmed;
+    const { source, libraryId, page: shared } = confirmed;
+    // A reading asked for by its id stays valid while the Library has it.
+    if (shared && locator?.textId === shared.pageTextId) return confirmed;
     entry ??= await this.#sourceEntry(authority, source, signal);
+    // A copy of another edition says nothing about this one.
+    if (entry && (entry.source.libraryId !== libraryId || !sameSourceVersion(entry.sourceVersion,source))) entry = null;
     let page;
+    // An interrupted read says nothing about the page either. Only an empty answer means that it has no text.
+    const attempt = async read => {
+      try { return await read(); }
+      catch (error) { if (signal?.aborted) throw error; }
+    };
     if (entry) {
-      if (entry.source.libraryId !== libraryId || entry.sourceVersion.artifactId !== source.artifactId ||
-        entry.sourceVersion.artifactVersionId !== source.artifactVersionId) return confirmed;
       const authorized = async () => (await this.originals.validateSearchGrants(authority.binding.key, [entry.key], {requireVersion:true,signal})).includes(entry.key);
-      if (!await authorized()) return null;
-      page = await this.compute.readNativeOriginalPage(entry, physicalPage, signal);
-      if (page && (!await authorized() || !await this.originals.deviceOriginalPresent(entry, signal))) return null;
-    } else if (authority.state === "online") {
-      const sourceRanges = await this.originals.onlinePageSource(authority, source, libraryId, signal);
-      if (!sourceRanges) return confirmed;
-      page = await sourceRanges.nativePage(physicalPage, ranges => this.compute.readNativeOriginalPage(ranges, physicalPage, signal));
-      if (page && !await sourceRanges.current()) return null;
+      if (!await authorized()) return shared ? confirmed : null;
+      page = await attempt(() => this.compute.readAgentPage(entry, physicalPage, signal, !!shared));
+      if (page === undefined) return shared ? confirmed : null;
+      if (page && (!await authorized() || !await this.originals.deviceOriginalPresent(entry, signal))) return shared ? confirmed : null;
+    } else if (!shared && authority.state === "online") {
+      const sourceRanges = await attempt(() => this.originals.onlinePageSource(authority, source, libraryId, signal));
+      if (!sourceRanges) return null;
+      page = await attempt(() => sourceRanges.nativePage(physicalPage, ranges => this.compute.readAgentPage(ranges, physicalPage, signal)));
+      if (page === undefined || (page && !await sourceRanges.current())) return null;
     }
     if (confirmed.expiresAt <= Date.now()) return null;
     if (!page) return confirmed;
     const textDigest=createHash("sha256").update(page.text).digest("hex");
-    const producerRevision="device-pdfjs-native-v1";
-    const pageTextId=createHash("sha256").update(JSON.stringify([source.sourceId,source.artifactVersionId,physicalPage,producerRevision,textDigest])).digest("hex");
-    return {...confirmed,page:{resourceId:source.resourceId,sourceId:source.sourceId,physicalPage,derivation:"native_text",
-      pageTextId,producerRevision,text:page.text,textDigest,truncated:page.truncated,rank:0}};
+    const native=page.kind==="native", corrected=page.kind==="corrected", reader=native ? "device-pdfjs-native-v1" : "device-ocr-v1";
+    const pageTextId=(native ? "" : "own_")+createHash("sha256").update(JSON.stringify([source.sourceId,source.artifactVersionId,physicalPage,reader,textDigest])).digest("hex");
+    return {...confirmed,page:{resourceId:source.resourceId,sourceId:source.sourceId,physicalPage,
+      derivation:native ? "native_text" : corrected ? "donated_transcription" : "ocr_machine",
+      ...(corrected && {contributor:authority.loginName || "researcher"}),
+      pageTextId,producerRevision:corrected ? pageTextId : reader,text:page.text,textDigest,truncated:page.truncated,rank:0}};
   }
 
   // Unlike evidence cards, linked transcriptions require the original to be present
@@ -635,7 +652,9 @@ export class DeviceLibrary {
         if (!entry || !Number.isSafeInteger(entry.expiresAt) || entry.expiresAt <= Date.now() ||
             !validId(entry.libraryId) || !validId(entry.source.sourceId)) return null;
         const {resourceId,sourceId,artifactId,artifactVersionId} = entry.source;
-        return {...entry,source:{resourceId,sourceId,artifactId,artifactVersionId},coverage:entry.coverage ?? null,offline:authority.state === "offline"};
+        const readable = await this.#readablePages(authority,entry.source,signal).catch(()=>null);
+        return {...entry,source:{resourceId,sourceId,artifactId,artifactVersionId},coverage:entry.coverage ?? null,
+          ...(readable && {device:readable}),offline:authority.state === "offline"};
       } catch { return null; }
     }
     if (kind === "project_link") return this.projectLink(authority, input?.resourceId, connection);
@@ -658,9 +677,8 @@ export class DeviceLibrary {
       }
       const {hits} = input.projectId ? await this.projectHits(authority, input, limit, signal)
         : await this.#pageMatches(authority, input, limit, undefined, signal);
-      // Private page text only enters a model in the Reader's explicit, transient OCR turn.
       return hits.map(({title,locator,machineOcr,correctionRevision,matchKind}) => ({title,matchKind,resourceId:locator.fileId,sourceId:locator.sourceId,...(locator.source && {source:locator.source}),
-        libraryId:locator.libraryId ?? null,physicalPage:locator.physicalPage,...(correctionRevision && {correctionRevision}), representation:correctionRevision ? "account_private_ocr_correction" : machineOcr ? "windows_ocr_unverified" : "native_text"}));
+        libraryId:locator.libraryId ?? null,physicalPage:locator.physicalPage,...(correctionRevision && {correctionRevision}), representation:correctionRevision ? "account_private_ocr_correction" : machineOcr ? "own_ocr_unverified" : "native_text"}));
     }
     if (kind !== "source" || !input || typeof input.resourceId !== "string" || typeof input.sourceId !== "string") return null;
     const entry=await this.#sourceEntry(authority,input,signal);

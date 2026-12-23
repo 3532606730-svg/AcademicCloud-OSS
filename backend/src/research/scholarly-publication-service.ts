@@ -255,8 +255,8 @@ export class ScholarlyPublicationService {
           severity: "warning",
           area: "evidence_conflict",
           targetId: ev.id,
-          message: ev.stance === "refuting" ? `证据卡 ${ev.locator || ev.id} 标记为反证（refuting），请核实文稿论证是否已回应` : `证据卡 ${ev.locator || ev.id} 仍处于未核验（unverified）状态`,
-          suggestion: "核对原始文献的页码或影像幅次，并更新证据立场或在论证矩阵中补充回应说明。",
+          message: ev.stance === "refuting" ? `证据卡 ${ev.locator || ev.id} 是反证，请看文稿里是否已经回应` : `证据卡 ${ev.locator || ev.id} 还没有核对过原文`,
+          suggestion: "核对原文的页码或影像幅次，再更新这张证据卡，或在论点里写明回应。",
         });
       }
     }
@@ -268,8 +268,8 @@ export class ScholarlyPublicationService {
           severity: "warning",
           area: "argument",
           targetId: c.id,
-          message: `论点「${c.claimText.slice(0, 40)}」尚未关联支撑证据卡`,
-          suggestion: "关联已核验的一手/二手文献证据卡或降级为待验证假说。",
+          message: `论点「${c.claimText.slice(0, 40)}」还没有证据卡支持`,
+          suggestion: "关联一张核对过的证据卡，或把它改成待验证的假说。",
         });
       }
       if (c.counterEvidenceIds.length > 0 && !c.rebuttalNotes.trim()) {
@@ -278,8 +278,8 @@ export class ScholarlyPublicationService {
           severity: "error",
           area: "argument",
           targetId: c.id,
-          message: `论点「${c.claimText.slice(0, 40)}」存在 ${c.counterEvidenceIds.length} 条反证但未填写回应与辨析`,
-          suggestion: "审阅反证并在论证矩阵中撰写辨析或修正论点边界。",
+          message: `论点「${c.claimText.slice(0, 40)}」有 ${c.counterEvidenceIds.length} 条反证还没有回应`,
+          suggestion: "看过反证后写明回应，或收窄论点的范围。",
         });
       }
     }
@@ -296,8 +296,8 @@ export class ScholarlyPublicationService {
             severity: "info",
             area: "bibliography",
             targetId: s.id,
-            message: `书目条目 ${String(bib.title ?? s.id)} 缺少作者或规范书目字段`,
-            suggestion: "补全作者、出版年与出版信息以确保引文格式合规。",
+            message: `书目「${String(bib.title ?? s.id)}」缺少作者或题名`,
+            suggestion: "补全作者、出版者和年份，生成的引文才完整。",
           });
         }
       }
@@ -309,7 +309,7 @@ export class ScholarlyPublicationService {
     const resolve = (library: string, file: string, version: string): HoldingStatus => {
       const key = JSON.stringify([library, file, version]), cached = resolutions.get(key);
       if (cached) return cached;
-      const result = this.projects?.resolveHolding(actor, library, file, version).status ?? "unavailable";
+      const result = this.projects?.resolveHolding(actor, library, file, version, true).status ?? "unavailable";
       resolutions.set(key, result);
       return result;
     };
@@ -323,7 +323,7 @@ export class ScholarlyPublicationService {
       const ms = read.get(id, projectId, accountId);
       if (!ms) throw new Error("concurrent_change");
       const doc = publicationDocument(ms.content_json);
-      let unbound = 0;
+      let unbound = 0, number = 0;
       for (const block of doc.blocks) {
         const groups = "children" in block ? [block.children] : block.type === "list" ? block.items :
           block.type === "table" ? block.rows.flat().map(cell => typeof cell === "string" ? [{type:"text" as const, text:cell}] : cell) : [];
@@ -332,25 +332,26 @@ export class ScholarlyPublicationService {
           const notes = group.filter(n => n.type === "footnote");
           if (/[“「『"][^”」』"]{6,}[”」』"]/.test(text) && notes.length === 0) {
             findings.push({ code: "uncited_direct_quotation", severity: "warning", area: "quotation", targetId: ms.id + ":" + block.id,
-              message: `文稿《${ms.title}》段落含引语标记但未附脚注`, suggestion: "核对原始出处并补充引注。" });
+              message: `《${ms.title}》有一段引语没有脚注`, suggestion: "核对出处并补上脚注。" });
           }
           for (const note of notes) {
             if (note.referenceTo) continue;
             totalFootnotes++;
+            number++;
             const status = checkNote(note, evidenceMap, sourceMap, resolve);
             if (status === "verified") { verifiedFootnotes++; continue; }
             if (status === "external_image") continue;
             if (status === "unbound") { unbound++; continue; }
-            const descriptions = { missing_evidence: "引用的证据卡已归档或不可访问", missing_source: "课题来源已归档或不可访问",
-              binding_mismatch: "证据卡、引文位置或来源绑定不一致", source_changed: "馆藏版本已经变更",
-              missing_holding: "馆藏已失效或不可访问", unverified_evidence: "关联证据卡仍标记为未核实" };
+            const descriptions = { missing_evidence: "引用的证据卡已归档或读不到", missing_source: "引用的来源已从课题移除或读不到",
+              binding_mismatch: "与它关联的证据卡、页码或来源对不上", source_changed: "引用的文献已经换过版本",
+              missing_holding: "引用的馆藏文献现在打不开，可能已移出资料库，也可能只是离线时没有下载", unverified_evidence: "引用的证据卡还没有核对过原文" };
             findings.push({ code: "footnote_" + status, severity: status === "unverified_evidence" ? "warning" : "error",
-              area: "footnote", targetId: ms.id + ":" + note.id, message: descriptions[status], suggestion: "核对所引版本、页码或影像幅次，再更新绑定。" });
+              area: "footnote", targetId: ms.id + ":" + note.id, message: `《${ms.title}》脚注 ${number}：${descriptions[status]}`, suggestion: "核对所引版本、页码或影像幅次，再重新关联。" });
           }
         }
       }
       if (unbound) findings.push({ code: "footnotes_without_verified_binding", severity: "info", area: "footnote", targetId: ms.id,
-        message: `《${ms.title}》有 ${unbound} 条注释未绑定可核验的馆藏版本。`, suggestion: "需要核实的引文可关联课题来源、证据卡或对应版本。" });
+        message: `《${ms.title}》有 ${unbound} 条脚注没有关联到馆藏原件，无法自动核对`, suggestion: "要自动核对的脚注，可以从原文页选中文字后点「引用到文稿」，或从证据卡插入。" });
     }
 
 
@@ -365,7 +366,7 @@ export class ScholarlyPublicationService {
       score,
       summary: { errors, warnings, infos, verifiedFootnotes, totalFootnotes },
       findings,
-      disclosure: "已核脚注计数要求可访问且版本一致的馆藏绑定。外部馆藏影像仅检查来源与幅次是否一致，影像内容、纯文字脚注与单独书目记录需人工核对。脚注原文与指定页的逐字比对及外部查重须另行进行。",
+      disclosure: "「已核到原件」指脚注关联的馆藏版本能打开，而且没有变过。外部馆藏影像只核对来源和幅次；影像内容、纯文字脚注和单独的书目记录需要人工核对。这里不逐字比对原文，也不查重。",
     };
   }
 

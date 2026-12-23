@@ -9,6 +9,7 @@ import { registerReaderOcrHttp } from "../reader-ocr/http.js";
 import { UnavailableReaderOcrBackend } from "../reader-ocr/port.js";
 import { registerAiGatewayHttp } from "../ai-gateway/http.js";
 import { registerModelProviderHttp } from "../model-providers/http.js";
+import { registerOcrServicesHttp } from "../ocr-services/http.js";
 import { registerAiConnectionHttp } from "../ai-gateway/connection-http.js";
 import { registerAiProbeHttp } from "../ai-gateway/probe-http.js";
 import { registerAiExecutionHttp } from "../ai-gateway/execution-http.js";
@@ -28,6 +29,7 @@ export async function registerResearchRoutes(app: FastifyInstance, options: Crea
   }
   if (options.aiGateway) await registerAiGatewayHttp(app, options.aiGateway.service);
   if (options.aiModelRegistry) await registerModelProviderHttp(app, options.aiModelRegistry.service);
+  if (options.ocrServices) await registerOcrServicesHttp(app, options.ocrServices.service);
   if (options.aiConnection) await registerAiConnectionHttp(app, options.aiConnection.service);
   if (options.aiProbes) await registerAiProbeHttp(app, options.aiProbes.service);
   if (options.aiExecution) await registerAiExecutionHttp(app, options.aiExecution.service);

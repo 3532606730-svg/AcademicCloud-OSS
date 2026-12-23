@@ -25,16 +25,16 @@ export function DesktopSetupInvitation() {
     writeDesktopPreference(invitation, "closed");
   }
 
-  return <section className="alert alert--success" aria-label={zh ? "可选组件" : "Optional components"}>
+  return <section className="alert alert--success" aria-label={zh ? "开始使用" : "Getting started"}>
     <span>{state === "failed"
       ? <span role="alert">{zh ? "无法打开偏好设置，请重试。" : "Couldn’t open Preferences. Try again."}</span>
-      : zh ? "需要 AI、OCR 或字体？可随时在偏好设置的「外观」中检查环境。" :
-        "You can check AI, OCR and fonts anytime in Preferences → Appearance."}</span>
+      : zh ? "把 PDF 拖进来就能开始阅读和写作。想让助手查资料、改文稿，可以接上一个 AI。" :
+        "Drop in PDFs to start reading and writing. Connect an AI if you want an assistant that finds sources and edits drafts."}</span>
     <button type="button" disabled={state === "opening"} onClick={async () => {
       setState("opening");
-      if (await host.open("appearance").catch(() => false)) dismiss();
+      if (await host.open("ai").catch(() => false)) dismiss();
       else setState(current => current === "closed" ? current : "failed");
-    }}>{zh ? "检查环境" : "Check setup"}</button>
+    }}>{zh ? "连接 AI" : "Connect an AI"}</button>
     <button type="button" onClick={dismiss}>{t("alert.dismiss")}</button>
   </section>;
 }

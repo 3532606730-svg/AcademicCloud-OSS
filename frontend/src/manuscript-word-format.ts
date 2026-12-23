@@ -42,7 +42,7 @@ export function reviewPreview(doc:ManuscriptDocumentV1,zh:boolean,authored?:Auth
   const threads=new Map(review.comments.filter(c=>!c.parentId).map((c,i)=>[c.id,i+1]));
   function location(a:WordReviewAnchor) {
     const index=blocks.get(a.blockId);
-    const block=t(`第 ${index} 块`,`Block ${index}`);
+    const block=t(`第 ${index} 段`,`Paragraph ${index}`);
     const cell=a.row!==undefined && a.column!==undefined
       ? t(`第 ${a.row+1} 行第 ${a.column+1} 列`,`Row ${a.row+1}, column ${a.column+1}`) : "";
     const range=a.start===a.end ? t(`位置 ${a.start+1}`,`Position ${a.start+1}`) : `${a.start+1}–${a.end}`;

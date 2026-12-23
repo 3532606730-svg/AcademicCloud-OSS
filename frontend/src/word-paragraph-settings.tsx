@@ -129,7 +129,7 @@ export function WordParagraphSettings({writing,editor, zh, onClose}: Props) {
     <form onSubmit={event => { event.preventDefault(); apply(); }}>
       {!targets.length ? <p role="alert">{t("请选择正文、标题或块引文。", "Select body text, headings or quotations.")}</p> : <>
         <p>{t(`已选 ${targets.length} 段`, targets.length === 1 ? "1 paragraph" : `${targets.length} paragraphs`)}
-          {skipped > 0 && t(`，跳过 ${skipped} 个其他区块`, ` · ${skipped} other blocks skipped`)}
+          {skipped > 0 && t(`，跳过 ${skipped} 处表格、图片等`, ` · ${skipped} tables, figures or breaks skipped`)}
           {t("。未编辑的项目保留原值。", ". Unedited properties are preserved.")}</p>
         <div className="tt-format-grid">
           <label>{t("对齐方式","Alignment")}<select value={alignValue ?? ""} onChange={event => setAlignment((event.target.value || null) as Align)}>

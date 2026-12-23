@@ -84,5 +84,7 @@ export interface RecycledAttachment {
 
 export interface ApiErrorEnvelope {
   readonly recycledAttachment?: RecycledAttachment;
+  /** What an outside service answered, for the researcher who is connecting it. */
+  readonly detail?: string;
   readonly error: StableErrorCode | string;
 }

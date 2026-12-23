@@ -11,7 +11,7 @@ interface Activity { id: string; title: string; context: string; updatedAt: stri
 
 function RecentActivity({ entries, language }: { entries: Activity[]; language: Language }) {
   if (!entries.length) return null;
-  return <section className="project-activity"><h3>{language === "zh-CN" ? "最近活动" : "Recent activity"}</h3>
+  return <section className="project-activity"><h2>{language === "zh-CN" ? "最近活动" : "Recent activity"}</h2>
     <ul>{entries.slice().sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)).slice(0, 6).map(item =>
       <li key={item.id}><div>{item.open ? <button type="button" onClick={item.open}>{item.title}</button> : <strong>{item.title}</strong>}
         <small>{item.context}</small></div><time dateTime={item.updatedAt}>{formatDate(item.updatedAt, language)}</time></li>)}</ul>
@@ -74,8 +74,8 @@ function RecentResearch({ api, language, onWriting, onSource }: {
     {zh ? "部分最近活动暂时无法读取。" : "Some recent activity is unavailable."} <button type="button" className="button button--quiet" onClick={() => setRevision(n => n + 1)}>{zh ? "重试" : "Retry"}</button></p>}</>;
 }
 
-export function ResearchProjectDirectory({ api, projects, selectedId, home, language, loading, title, question, setTitle, setQuestion, onSelect, onCreate, onReading, onWriting, onSource, newProjectRequest = 0, onNewProjectOpened }: {
-  api: AcademicCloudApi; projects: ResearchProjectSummary[]; selectedId: string | null; home: boolean; language: Language; loading: boolean;
+export function ResearchProjectDirectory({ api, projects, language, loading, title, question, setTitle, setQuestion, onSelect, onCreate, onReading, onWriting, onSource, newProjectRequest = 0, onNewProjectOpened }: {
+  api: AcademicCloudApi; projects: ResearchProjectSummary[]; language: Language; loading: boolean;
   newProjectRequest?: number;
   onNewProjectOpened?: (() => void) | undefined;
   title: string; question: string; setTitle: (value: string) => void; setQuestion: (value: string) => void;
@@ -99,9 +99,10 @@ export function ResearchProjectDirectory({ api, projects, selectedId, home, lang
     try { if (await onCreate(title.trim(), question.trim())) { setTitle(""); setQuestion(""); setCreating(false); } }
     finally { setBusy(false); }
   }
-  return <aside className={home ? "project-directory" : "ms-projects-nav"} aria-label={zh ? "研究课题" : "Research projects"}>
-    <header className="project-directory-heading"><h2>{zh ? "研究课题" : "Research projects"}</h2>
-      <button type="button" className="button" aria-expanded={creating} onClick={() => setCreating(value => !value)}>{zh ? "新建课题" : "New project"}</button></header>
+  return <section className="project-directory" aria-label={zh ? "研究课题" : "Research projects"}>
+    <header className="project-directory-heading"><h1>{zh ? "我的研究" : "My research"}</h1>
+      {onReading && <button type="button" className="button button--quiet" onClick={onReading}>{zh ? "阅读记录" : "Reading history"}</button>}
+      <button type="button" className="button button--primary" aria-expanded={creating} onClick={() => setCreating(value => !value)}>{zh ? "新建课题" : "New project"}</button></header>
     {creating && <form className="ms-inline-form" onSubmit={create}><label>{zh ? "课题名称" : "Project title"}
       <input ref={titleInput} autoFocus value={title} maxLength={240} onChange={event => setTitle(event.target.value)} required /></label>
       <label>{zh ? "研究问题（选填）" : "Research question (optional)"}
@@ -109,12 +110,12 @@ export function ResearchProjectDirectory({ api, projects, selectedId, home, lang
       <button type="submit" className="button" disabled={busy || !title.trim()}>{zh ? "创建" : "Create"}</button></form>}
     {loading ? <p role="status">{zh ? "正在读取课题…" : "Loading projects…"}</p> : projects.length ?
       <ul className="ms-project-list">{[...projects].sort((a,b) => b.updatedAt.localeCompare(a.updatedAt)).map(project => <li key={project.id}>
-        <button type="button" className={`ms-project-item${project.id === selectedId ? " is-active" : ""}`} onClick={() => onSelect(project.id)}>
+        <button type="button" className="ms-project-item" onClick={() => onSelect(project.id)}>
           <strong>{project.title}</strong><small>{zh ? `${project.sourceCount} 篇文献 · ${project.evidenceCount} 则笔记 · ${project.manuscriptCount} 份文稿`
             : `${project.sourceCount} sources · ${project.evidenceCount} notes · ${project.manuscriptCount} drafts`}</small>
-          {home && <time dateTime={project.updatedAt}>{formatDate(project.updatedAt, language)}</time>}</button></li>)}</ul>
-      : <p className="ms-muted-note">{zh ? "还没有研究课题。" : "No research projects yet."}</p>}
-    {home && <>{onReading && <button type="button" className="button button--quiet" onClick={onReading}>{zh ? "阅读记录与收藏集" : "Reading records and collections"}</button>}
-      <RecentResearch api={api} language={language} onSource={onSource} onWriting={onWriting} /></>}
-  </aside>;
+          <time dateTime={project.updatedAt}>{formatDate(project.updatedAt, language)}</time></button></li>)}</ul>
+      : !creating && <p className="project-empty"><strong>{zh ? "还没有研究课题。" : "No research projects yet."}</strong>
+        {zh ? "一个课题放着同一项研究的文献、笔记和文稿，助手也会按课题查资料。" : "A project keeps the sources, notes and drafts of one study together, and the assistant works from it."}</p>}
+      <RecentResearch api={api} language={language} onSource={onSource} onWriting={onWriting} />
+  </section>;
 }

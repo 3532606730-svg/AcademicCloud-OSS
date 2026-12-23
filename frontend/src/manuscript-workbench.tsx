@@ -1,28 +1,28 @@
-import { HoldingPicker, useDefaultLibraryId } from "./holding-picker.tsx";
+import { useDefaultLibraryId } from "./holding-picker.tsx";
+import { EMPTY_FILELESS, EMPTY_NOTE, ProjectHead, ProjectNotes, ProjectSources } from "./project-page.tsx";
 import { DirectManuscriptsDialog, ShareManuscriptDialog } from "./direct-manuscripts.tsx";
-import { ManuscriptTabStrip, useManuscriptTabs } from "./manuscript-tabs.tsx";
-import { writingSourceAction, writingSourceTarget } from "./writing-source-navigation.ts";
+import { ManuscriptTabStrip, useManuscriptTabList, useManuscriptTabs, type ManuscriptTabList } from "./manuscript-tabs.tsx";
+import { InTitleBar } from "./workbench-tabs-slot.tsx";
+import { DraftList, NewDraftButtons, type DraftActions } from "./draft-list.tsx";
+import { WritingHome } from "./writing-home.tsx";
 import { wordLayoutFallbacks } from "@academiccloud/compute-contracts/manuscript-page-layout";
+import { rememberWritingProject } from "./bibliography-project-target.tsx";
 import { MANUSCRIPT_STYLE_LABELS } from "./manuscript-editor-utils.ts";
 import { ResearchProjectDirectory, ResearchProjectOverview, type ProjectSection } from "./research-project-directory.tsx";
-import { WatchedBibliographyFolder } from "./watched-bibliography-folder.tsx";
-import { BibliographySourceLink } from "./bibliography-source-link.tsx";
-import { CollectionEvidenceLink } from "./collection-evidence-link.tsx";
 import { importedWorkKey } from "../../backend/src/bibliography/import-identity.ts";
-import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { ApiError, type AcademicCloudApi, type LibraryHolding } from "./api.ts";
 import type { Language } from "./i18n.ts";
 import { useModalDialog } from "./use-modal-dialog.ts";
 import type {
   AuthoredReview, ManuscriptDocumentV1,
   DocxImportFidelityReport,
-  EvidenceKind,
   ManuscriptCitationStyle,
   ManuscriptDetailView, ManuscriptsApi, ManuscriptRevisionView,
   ProjectDetailResponse,
   ResearchProjectSummary,
 } from "./manuscript-api.ts";
-import { SharedProjectsPanel } from "./shared-projects.tsx";
+import { SharedProjectsPanel, type SharingView } from "./shared-projects.tsx";
 import { ManuscriptEditor, DraftStorageWarning } from "./manuscript-editor.tsx";
 import { clearStoredDraft, recoverableManuscriptDraft, writeStoredDraft, type StoredDraft } from "./manuscript-draft-recovery.ts";
 import { TiptapWordEditor } from "./tiptap-word-editor.tsx";
@@ -32,18 +32,12 @@ import type { V1WorkstationApi } from "./v1-workstation-api.ts";
 import { desktopHost } from "./desktop-host.ts";
 import { desktopCitationStyle, useDesktopPreference } from "./desktop-preference-state.ts";
 import { ManuscriptRevisionList, type OpenSourcePageTarget } from "./manuscript-sidebar.tsx";
-import { fileToBase64, groupProjectEvidence } from "./manuscript-editor-utils.ts";
+import { fileToBase64 } from "./manuscript-editor-utils.ts";
 import {
   exportSourcesToBibTex,
   exportSourcesToRis,
   parseBibliographyFile,
 } from "./bibliography-interop.ts";
-
-const evidenceLabels = {
-  primary_quote: ["原始引文", "Primary quote"], translation: ["译文", "Translation"],
-  secondary_argument: ["学界观点", "Secondary argument"], data_point: ["数据/年代", "Data point"],
-  note: ["研究札记", "Research note"],
-} satisfies Record<EvidenceKind, [string, string]>;
 
 export interface ManuscriptWorkbenchContext {
   readonly projectId: string | null;
@@ -67,6 +61,13 @@ export interface ManuscriptWorkbenchProps {
   newProjectRequest?: number;
   onNewProjectOpened?: (() => void) | undefined;
   newDraftRequest?: number;
+  onNewDraftOpened?: (() => void) | undefined;
+  /** Open drafts of the whole window; without it the workbench keeps its own. */
+  tabList?: ManuscriptTabList | undefined;
+  /** The frame shows the open drafts itself while another page covers the writing page. */
+  tabsVisible?: boolean;
+  /** Names or members of projects and drafts changed. */
+  onResearchChanged?: (() => void) | undefined;
   onOpenWriting?: (target: { projectId: string; manuscriptId: string }) => void;
   onOpenReadingWorkspace?: () => void;
   compact?: boolean;
@@ -151,6 +152,10 @@ function AccountManuscriptWorkbench({
   newProjectRequest = 0,
   onNewProjectOpened,
   newDraftRequest = 0,
+  onNewDraftOpened,
+  tabList,
+  tabsVisible = true,
+  onResearchChanged,
   onOpenWriting,
   onOpenReadingWorkspace,
   compact = false,
@@ -168,7 +173,9 @@ function AccountManuscriptWorkbench({
   const detailRequest = useRef(0);
   const [detail, setDetail] = useState<ProjectDetailResponse | null>(null);
   const [activeManuscript, setActiveManuscript] = useState<ManuscriptDetailView | null>(null);
-  const documentTabs = useManuscriptTabs(accountId, api.manuscripts, detail, activeManuscript, !researchHome);
+  const ownTabs = useManuscriptTabList(tabList ? undefined : accountId);
+  const tabs = tabList ?? ownTabs;
+  const documentTabs = useManuscriptTabs(tabs, api.manuscripts, detail, activeManuscript, !researchHome);
   const [externalRevision, setExternalRevision] = useState(0);
   const preferredEditor = useRef<"structured" | "tiptap">(desktopHost() ? "tiptap" : "structured");
   const [wordEngineMode, setWordEngineMode] = useState(preferredEditor.current);
@@ -254,7 +261,8 @@ function AccountManuscriptWorkbench({
       if (tiptapMsRef.current?.id!==ms.id) return;
       if (saved.id!==ms.id) throw new Error("unexpected_manuscript");
       const pending = tiptapPendingDocRef.current;
-      const next = pending ? { ...saved, content: pending.doc } : saved;
+      const next = pending ? { ...saved, content: pending.doc, title: tiptapMsRef.current.title, citationStyle: tiptapMsRef.current.citationStyle } : saved;
+      if (saved.title !== savedName.current) { savedName.current = saved.title; researchChanged(); }
       if (pending) storeWordDraft(saved, pending);
       else void clearStoredDraft(ms.id,accountId);
       tiptapMsRef.current = next;
@@ -296,6 +304,28 @@ function AccountManuscriptWorkbench({
     return () => { disposed = true; window.removeEventListener("academiccloud:operation-committed", refresh); };
   }, [activeManuscript, api.manuscripts, wordEngineMode, zh, initialDraft]);
 
+  const savedName = useRef("");
+  useLayoutEffect(() => { savedName.current = tiptapMsRef.current?.title ?? ""; }, [activeManuscript?.id]);
+  function scheduleWordSave(delay: number) {
+    if (tiptapSaveTimerRef.current !== null) window.clearTimeout(tiptapSaveTimerRef.current);
+    tiptapSaveTimerRef.current = window.setTimeout(() => {
+      tiptapSaveTimerRef.current = null;
+      flushTiptapSave();
+    }, delay);
+  }
+  /** The name and the citation style travel with the text, through the same saving and recovery. */
+  function changeWordDraft(change: { title?: string; citationStyle?: ManuscriptCitationStyle }) {
+    const ms = tiptapMsRef.current;
+    if (!ms || initialDraft || restoringWord) return;
+    const next = { ...ms, ...change };
+    tiptapMsRef.current = next;
+    setActiveManuscript(next);
+    tiptapPendingDocRef.current ??= { id: ms.id, doc: ms.content };
+    void storeWordDraft(next, tiptapPendingDocRef.current);
+    setWordSaveState("pending");
+    setWordSaveError(null);
+    scheduleWordSave(700);
+  }
   const canLeaveWordEditor = () => {
     if (!tiptapPendingDocRef.current && !tiptapInFlightRef.current) return true;
     setWordSaveError(zh ? "请等待文稿保存成功后再切换。保存失败时可重试。" : "Wait for the manuscript to save before switching. Retry if saving failed.");
@@ -327,32 +357,21 @@ function AccountManuscriptWorkbench({
   const effectiveLibraryId = useDefaultLibraryId(api,defaultLibraryId) ?? null;
 
   // Forms
-  const consumedDraftRequest = useRef(0);
-  const manuscriptTitleInput = useRef<HTMLInputElement>(null);
-  const [writingProjectRequest, setWritingProjectRequest] = useState(0);
-  const [homeDraft, setHomeDraft] = useState({title:"",question:""});
-  const [writingDraft, setWritingDraft] = useState({title:"",question:""});
-  const {title:projectTitleDraft,question:projectQuestionDraft} = researchHome ? homeDraft : writingDraft;
-  const setProjectDraft = researchHome ? setHomeDraft : setWritingDraft;
-  const setProjectTitleDraft = (title:string) => setProjectDraft(draft=>({...draft,title}));
-  const setProjectQuestionDraft = (question:string) => setProjectDraft(draft=>({...draft,question}));
-  const [newMsTitle, setNewMsTitle] = useState("");
+  const [projectTitleDraft, setProjectTitleDraft] = useState("");
+  const [projectQuestionDraft, setProjectQuestionDraft] = useState("");
   const defaultCitationStyle = useDesktopPreference(`citations:${accountId ?? ""}`, "lishi_yanjiu");
-  const [chosenCitationStyle, setNewMsStyle] = useState<ManuscriptCitationStyle | null>(null);
-  const newMsStyle = chosenCitationStyle ?? (desktopHost()?.workstation ? desktopCitationStyle(defaultCitationStyle) : "lishi_yanjiu");
-  const [removingSource,setRemovingSource]=useState<string|null>(null);
-  const [filelessTitle, setFilelessTitle] = useState("");
-  const [filelessAuthors, setFilelessAuthors] = useState("");
-  const [filelessYear, setFilelessYear] = useState("");
-  const [filelessPublisher, setFilelessPublisher] = useState("");
-  const [evSourceId, setEvSourceId] = useState("");
-  const [evKind, setEvKind] = useState<EvidenceKind>("primary_quote");
-  const [evPage, setEvPage] = useState("");
-  const [evOriginal, setEvOriginal] = useState("");
-  const [evTranslation, setEvTranslation] = useState("");
-  const [evAnalysis, setEvAnalysis] = useState("");
+  const newMsStyle = desktopHost()?.workstation ? desktopCitationStyle(defaultCitationStyle) : "lishi_yanjiu";
+  const [creatingDraft, setCreatingDraft] = useState(false);
+  const [freshDraft, setFreshDraft] = useState<string | null>(null);
+  const [draftsRevision, setDraftsRevision] = useState(0);
+  const [opening, setOpening] = useState(!researchHome && !!target?.manuscriptId);
+  const openingRequest = useRef(0);
+  const [sharing, setSharing] = useState<SharingView>(null);
+  const [fileless, setFileless] = useState(EMPTY_FILELESS);
+  const [noteDraft, setNoteDraft] = useState(EMPTY_NOTE);
 
-  const projectDraft = Boolean(projectTitleDraft || projectQuestionDraft || newMsTitle || filelessTitle || filelessAuthors || filelessYear || filelessPublisher || evPage || evOriginal || evTranslation || evAnalysis);
+  const projectDraft = Boolean(projectTitleDraft || projectQuestionDraft || Object.values(fileless).some(Boolean)
+    || noteDraft.page || noteDraft.original || noteDraft.translation || noteDraft.analysis);
   const [showProjectGuard, setShowProjectGuard] = useState(false);
   useLayoutEffect(() => { setShowProjectGuard(false); }, [researchHome]);
   const canLeaveProject = () => {
@@ -375,9 +394,8 @@ function AccountManuscriptWorkbench({
     return () => window.removeEventListener("beforeunload", protect);
   }, [projectDraft, activeManuscript]);
   function discardProjectForm() {
-    setProjectTitleDraft(""); setProjectQuestionDraft(""); setNewMsTitle("");
-    setFilelessTitle(""); setFilelessAuthors(""); setFilelessPublisher(""); setFilelessYear("");
-    setEvOriginal(""); setEvPage(""); setEvTranslation(""); setEvAnalysis("");
+    setProjectTitleDraft(""); setProjectQuestionDraft("");
+    setFileless(EMPTY_FILELESS); setNoteDraft(EMPTY_NOTE);
     setShowProjectGuard(false);
   }
 
@@ -386,8 +404,8 @@ function AccountManuscriptWorkbench({
     if (selectedProject.current !== id) {
       detailRequest.current++;
       setDetail(null);
-      setEvSourceId("");
-      setRemovingSource(null);
+      setNoteDraft(draft => ({ ...draft, sourceId: "" }));
+      setSharing(null);
     }
     selectedProject.current = id;
     setSelectedProjectId(id);
@@ -402,6 +420,8 @@ function AccountManuscriptWorkbench({
       return;
     }
     const request = ++navigationRevision.current;
+    const own = ++openingRequest.current;
+    setOpening(true);
     setErrorMsg(null);
     try {
       const full = await api.manuscripts.getManuscript(manuscriptId);
@@ -424,14 +444,10 @@ function AccountManuscriptWorkbench({
     } catch (caught) {
       if (navigationRevision.current === request && caught instanceof ApiError && [403, 404].includes(caught.status)) documentTabs.remove(manuscriptId);
       if (navigationRevision.current === request) setErrorMsg(zh ? "打开文稿失败。" : "Failed to open manuscript.");
+    } finally {
+      if (openingRequest.current === own) setOpening(false);
     }
   }
-
-  useEffect(() => {
-    if (newDraftRequest <= consumedDraftRequest.current || !manuscriptTitleInput.current) return;
-    consumedDraftRequest.current = newDraftRequest;
-    manuscriptTitleInput.current.focus();
-  }, [newDraftRequest, activeManuscript?.id, projectTab, detail?.project.id]);
 
   const followTarget = useEffectEvent((location: NonNullable<ManuscriptWorkbenchProps["target"]>) => {
     selectProject(location.projectId ?? null);
@@ -465,11 +481,7 @@ function AccountManuscriptWorkbench({
     const missing = current !== null && !list.some(project => project.id === current);
     if (missing && navigationRevision.current !== requestedAt) return;
     setProjects(list);
-    if (missing) {
-      selectProject(null);
-    } else if (!researchHome && !current && list[0] && navigationRevision.current === requestedAt && !target?.projectId && !target?.manuscriptId) {
-      selectProject(list[0].id);
-    }
+    if (missing) selectProject(null);
   });
   useEffect(() => {
     if (!api.manuscripts) return;
@@ -510,11 +522,7 @@ function AccountManuscriptWorkbench({
   useEffect(() => {
     if (selectedProjectId) {
       void loadProjectDetail(selectedProjectId);
-      try {
-        window.sessionStorage?.setItem("academiccloud.writing.lastProjectId", selectedProjectId);
-      } catch {
-        // Ignore storage error
-      }
+      rememberWritingProject(selectedProjectId);
     } else {
       setDetail(null);
     }
@@ -536,6 +544,7 @@ function AccountManuscriptWorkbench({
         title, researchQuestion,
       });
       setProjects((prev) => [created, ...prev.filter(project => project.id !== created.id)]);
+      onResearchChanged?.();
       if (navigationRevision.current === requestedAt) selectProject(created.id);
       return true;
     } catch {
@@ -554,29 +563,67 @@ function AccountManuscriptWorkbench({
     }
   }, [createdDraft, importingDocx, onOpenWriting]);
 
-  async function handleCreateManuscript(e: FormEvent) {
-    e.preventDefault();
-    if (!api.manuscripts || !selectedProjectId || !newMsTitle.trim()) return;
+  function researchChanged() {
+    setDraftsRevision(value => value + 1);
+    onResearchChanged?.();
+  }
+
+  /** The first draft needs no project of its own choosing: it gets one that can be renamed later. */
+  async function draftProject(projectId: string | null) {
+    if (projectId) return projectId;
+    const created = await api.manuscripts!.createProject({ title: zh ? "我的文稿" : "My drafts", researchQuestion: "" });
+    setProjects(previous => [created, ...previous]);
+    return created.id;
+  }
+
+  function openNewDraft(draft: ManuscriptDetailView, requestedAt: number) {
+    if (navigationRevision.current !== requestedAt) return;
+    if (researchHome && onOpenWriting) setCreatedDraft({ projectId: draft.projectId, manuscriptId: draft.id, requestedAt });
+    else { selectProject(draft.projectId); showManuscript(draft); }
+  }
+
+  async function handleCreateManuscript(projectId: string | null) {
+    if (!api.manuscripts || creatingDraft || !navigationGuard.current()) return;
     const requestedAt = navigationRevision.current;
     setErrorMsg(null);
+    setCreatingDraft(true);
     try {
-      const created = await api.manuscripts.createManuscript(selectedProjectId, {
-        title: newMsTitle.trim(),
+      const created = await api.manuscripts.createManuscript(await draftProject(projectId), {
+        title: zh ? "未命名文稿" : "Untitled draft",
         citationStyle: newMsStyle,
       });
-      setNewMsTitle("");
-      await loadProjectDetail(selectedProjectId);
-      if (navigationRevision.current === requestedAt && selectedProject.current === created.projectId) {
-        if (researchHome && onOpenWriting) setCreatedDraft({ projectId: created.projectId, manuscriptId: created.id, requestedAt });
-        else showManuscript(created);
-      }
+      setFreshDraft(created.id);
+      researchChanged();
+      openNewDraft(created, requestedAt);
     } catch {
-      setErrorMsg(zh ? "新建文稿失败。" : "Failed to create manuscript.");
+      setErrorMsg(zh ? "新建文稿失败，请稍后重试。" : "Could not create the draft. Try again.");
+    } finally {
+      setCreatingDraft(false);
     }
   }
 
-  async function handleImportDocx(file: File | null) {
-    if (!api.manuscripts || !selectedProjectId || !file || importingDocx) return;
+  async function changeDraft(draft: { id: string; revision: number }, input: { title?: string; archived?: boolean }) {
+    if (!api.manuscripts) return false;
+    setErrorMsg(null);
+    try {
+      await api.manuscripts.updateManuscript(draft.id, { ...input, revision: draft.revision });
+      if (input.archived) documentTabs.remove(draft.id);
+      const title = input.title;
+      if (title) tabs.setTabs(current => current.map(tab => tab.id === draft.id ? { ...tab, title } : tab));
+      return true;
+    } catch (error) {
+      setErrorMsg(error instanceof ApiError && error.status === 409
+        ? (zh ? "这份文稿刚刚有新的修改，列表已更新，请再试一次。" : "This draft has just changed. The list is up to date again, please retry.")
+        : (zh ? "未能保存这项修改，请稍后重试。" : "Could not save the change. Try again."));
+      return false;
+    } finally {
+      researchChanged();
+      if (selectedProject.current) void loadProjectDetail(selectedProject.current);
+    }
+  }
+
+  async function handleImportDocx(file: File, projectId: string | null) {
+    if (!api.manuscripts || importingDocx || !navigationGuard.current()) return;
     const requestedAt = navigationRevision.current;
     setErrorMsg(null);
     setImportReport(null);
@@ -591,17 +638,14 @@ function AccountManuscriptWorkbench({
     setImportingDocx(true);
     try {
       const docxBase64 = await fileToBase64(file);
-      const res = await api.manuscripts.importDocx(selectedProjectId, {
+      const res = await api.manuscripts.importDocx(await draftProject(projectId), {
         docxBase64,
         fallbackTitle: file.name.replace(/\.docx$/iu, ""),
         citationStyle: newMsStyle,
       });
-      await loadProjectDetail(selectedProjectId);
-      if (navigationRevision.current === requestedAt && selectedProject.current === res.manuscript.projectId) {
-        setImportReport(res.fidelityReport);
-        if (researchHome && onOpenWriting) setCreatedDraft({ projectId: res.manuscript.projectId, manuscriptId: res.manuscript.id, requestedAt });
-        else showManuscript(res.manuscript);
-      }
+      researchChanged();
+      if (navigationRevision.current === requestedAt) setImportReport(res.fidelityReport);
+      openNewDraft(res.manuscript, requestedAt);
     } catch (error) {
       if (error instanceof ApiError && error.code === "unsupported_note_layout") {
         setErrorMsg(zh ? "未导入文稿。表内注号、交叉引用或复杂注释可能丢失。原文件未改动，请用 Word 打开。" : "Import stopped to protect footnotes and endnotes. Table references, cross-references or complex notes may be lost. Open the unchanged original in Word.");
@@ -629,7 +673,6 @@ function AccountManuscriptWorkbench({
 
   async function removeSource(project:string,source:string) {
     if (!api.manuscripts) return;
-    setRemovingSource(null);
     try {
       await api.manuscripts.archiveSource(project,source);
       await loadProjectDetail(project);
@@ -640,8 +683,8 @@ function AccountManuscriptWorkbench({
 
   async function handleImportBibFile(file: File | null) {
     if (!api.manuscripts || !selectedProjectId || !file || importingBib) return;
-    if (file.size === 0 || file.size > 2 * 1024 * 1024) {
-      setErrorMsg(zh ? "书目文件须在 1 字节至 2 MiB 之间（支持 .bib / .ris）。" : "Bibliography file must be between 1 byte and 2 MiB (.bib / .ris).");
+    if (file.size === 0 || file.size > 8 * 1024 * 1024) {
+      setErrorMsg(zh ? "请选择 8 MiB 以内的非空书目文件（.bib 或 .ris）。" : "Choose a non-empty bibliography file of up to 8 MiB (.bib / .ris).");
       return;
     }
     setImportingBib(true);
@@ -727,6 +770,24 @@ function AccountManuscriptWorkbench({
     );
   }
 
+  async function handleChangeProject(input: { title?: string; researchQuestion?: string }) {
+    if (!api.manuscripts || !detail) return;
+    const { id, revision } = detail.project;
+    setErrorMsg(null);
+    setDetail(current => current?.project.id === id ? { ...current, project: { ...current.project, ...input } } : current);
+    try {
+      const saved = await api.manuscripts.updateProject(id, { ...input, revision });
+      setProjects(current => current.map(project => project.id === id ? { ...project, ...saved } : project));
+      onResearchChanged?.();
+    } catch (error) {
+      setErrorMsg(error instanceof ApiError && error.status === 409
+        ? (zh ? "这个课题刚刚有新的修改，已载入最新内容，请再改一次。" : "This project has just changed. The latest version is shown, please edit it again.")
+        : (zh ? "未能保存课题信息，请稍后重试。" : "Could not save the project. Try again."));
+    } finally {
+      if (selectedProject.current === id) await loadProjectDetail(id);
+    }
+  }
+
   async function handleArchiveProject() {
     if (!api.manuscripts || !detail || !canLeaveProject()) return;
     if (!window.confirm(zh ? `确定归档研究项目「${detail.project.title}」吗？归档后将从活动列表隐藏。` : `Archive research project "${detail.project.title}"?`)) {
@@ -740,66 +801,60 @@ function AccountManuscriptWorkbench({
       });
       const remaining = projects.filter((p) => p.id !== detail.project.id);
       setProjects(remaining);
-      if (selectedProject.current === detail.project.id) selectProject(researchHome ? null : remaining[0]?.id ?? null);
+      onResearchChanged?.();
+      if (selectedProject.current === detail.project.id) selectProject(null);
     } catch {
       setErrorMsg(zh ? "归档研究项目失败，请稍后重试。" : "Failed to archive research project.");
     }
   }
 
-  async function handleAddFileless(e: FormEvent) {
-    e.preventDefault();
-    if (!api.manuscripts || !selectedProjectId || !filelessTitle.trim()) return;
+  async function handleAddFileless() {
+    if (!api.manuscripts || !selectedProjectId || !fileless.title.trim()) return;
     setErrorMsg(null);
     try {
-      const authors = filelessAuthors
+      const authors = fileless.authors
         .split(/[,，;；]/u)
         .map((s) => s.trim())
         .filter(Boolean);
       await api.manuscripts.addFilelessSource(selectedProjectId, {
         bibliography: {
-          title: filelessTitle.trim(),
+          title: fileless.title.trim(),
           authors,
-          year: filelessYear.trim() || null,
-          publisher: filelessPublisher.trim() || null,
+          year: fileless.year.trim() || null,
+          publisher: fileless.publisher.trim() || null,
           itemType: "book",
         },
       });
-      setFilelessTitle("");
-      setFilelessAuthors("");
-      setFilelessYear("");
-      setFilelessPublisher("");
+      setFileless(EMPTY_FILELESS);
       await loadProjectDetail(selectedProjectId);
     } catch {
-      setErrorMsg(zh ? "添加无文件书目失败。" : "Failed to add fileless bibliography entry.");
+      setErrorMsg(zh ? "未能添加这条书目，内容已保留，请重试。" : "Could not add this reference. Your input is kept; try again.");
     }
   }
 
-  async function handleAddEvidence(e: FormEvent) {
-    e.preventDefault();
-    if (!api.manuscripts || !selectedProjectId) return;
-    if (!evOriginal.trim() && !evTranslation.trim() && !evAnalysis.trim()) return;
+  async function handleAddNote() {
+    if (!api.manuscripts || !selectedProjectId) return false;
+    if (!noteDraft.original.trim() && !noteDraft.translation.trim() && !noteDraft.analysis.trim()) return false;
     setErrorMsg(null);
     try {
-      const pageNum = evPage.trim() ? Number.parseInt(evPage.trim(), 10) : null;
+      const page = noteDraft.page.trim() ? Number.parseInt(noteDraft.page.trim(), 10) : null;
       await api.manuscripts.createEvidence(selectedProjectId, {
-        projectSourceId: evSourceId || null,
-        evidenceKind: evKind,
-        physicalPage: Number.isInteger(pageNum) && (pageNum ?? 0) >= 1 ? pageNum : null,
-        originalText: evOriginal,
-        translationText: evTranslation,
-        analysisNote: evAnalysis,
+        projectSourceId: noteDraft.sourceId || null,
+        evidenceKind: noteDraft.kind,
+        physicalPage: Number.isInteger(page) && (page ?? 0) >= 1 ? page : null,
+        originalText: noteDraft.original,
+        translationText: noteDraft.translation,
+        analysisNote: noteDraft.analysis,
       });
-      setEvPage("");
-      setEvOriginal("");
-      setEvTranslation("");
-      setEvAnalysis("");
+      setNoteDraft(draft => ({ ...EMPTY_NOTE, sourceId: draft.sourceId, kind: draft.kind }));
       await loadProjectDetail(selectedProjectId);
+      return true;
     } catch {
-      setErrorMsg(zh ? "添加证据卡片失败。" : "Failed to create evidence card.");
+      setErrorMsg(zh ? "未能保存这则笔记，内容已保留，请重试。" : "Could not save this note. Your input is kept; try again.");
+      return false;
     }
   }
 
-  const linkedFileIds = new Set(detail?.sources.map((s) => s.fileId).filter((id): id is string => Boolean(id)) ?? []);
   async function closeManuscriptTab(id: string) {
     if (id !== activeManuscript?.id) { navigationRevision.current++; documentTabs.remove(id); return; }
     if (!navigationGuard.current()) return;
@@ -807,10 +862,7 @@ function AccountManuscriptWorkbench({
     const neighbor = documentTabs.items[index + 1] ?? documentTabs.items[index - 1];
     if (neighbor) {
       if (!await openManuscript(neighbor.id, neighbor.projectId)) return;
-    } else {
-      selectProject(selectedProjectId);
-      setProjectTab("manuscripts");
-    }
+    } else selectProject(null);
     documentTabs.remove(id);
   }
 
@@ -826,6 +878,16 @@ function AccountManuscriptWorkbench({
   }
 
   const [collaboration,setCollaboration] = useState<{ trigger: HTMLElement; draft?: ManuscriptDetailView } | null>(null);
+  const canCollaborate = Boolean(accountId && api.scholarlyV2?.listDirectManuscripts && api.manuscripts?.shared);
+  const draftActions: DraftActions = {
+    open: draft => void openManuscript(draft.id, draft.projectId),
+    rename: (draft, title) => changeDraft(draft, { title }),
+    archive: (draft, archived) => changeDraft(draft, { archived }),
+    share: canCollaborate ? (draft, trigger) => {
+      void api.manuscripts!.getManuscript(draft.id).then(full => setCollaboration({ trigger, draft: full }))
+        .catch(() => setErrorMsg(zh ? "暂时无法读取这份文稿，请稍后重试。" : "Could not read this draft. Try again."));
+    } : undefined,
+  };
   const editorModeCommands = <>
     <button type="button" className="ms-fmt-btn" aria-pressed={wordEngineMode === "structured"} onClick={() => chooseEditor("structured")}>{zh ? "结构化块编辑" : "Structured"}</button>
     <button type="button" className="ms-fmt-btn" aria-pressed={wordEngineMode === "tiptap"} onClick={() => chooseEditor("tiptap")}>{zh ? "Word 编辑" : "Word editor"}</button>
@@ -869,17 +931,9 @@ function AccountManuscriptWorkbench({
         <ShareManuscriptDialog api={api} account={accountId} zh={zh} manuscript={collaboration.draft}
           returnFocus={collaboration.trigger} close={() => setCollaboration(null)}/> :
         <DirectManuscriptsDialog api={api} account={accountId} zh={zh} returnFocus={collaboration.trigger} close={() => setCollaboration(null)}/>)}
-      {!researchHome && <ManuscriptTabStrip tabs={documentTabs.items} {...(activeManuscript && { activeId: activeManuscript.id })} zh={zh}
-        collaboration={accountId && api.scholarlyV2?.listDirectManuscripts && api.manuscripts?.shared && <>
-          {activeManuscript && <button type="button" className="ms-directory-tab" onClick={event => {
-            if (navigationGuard.current()) setCollaboration({trigger:event.currentTarget, draft:activeManuscript});
-          }}>{zh ? "共享" : "Share"}</button>}
-          <button type="button" className="ms-directory-tab" onClick={event => setCollaboration({trigger:event.currentTarget})}>
-            {zh ? "协作稿" : "Shared manuscripts"}
-          </button>
-        </>}
+      {!researchHome && tabsVisible && <InTitleBar><ManuscriptTabStrip tabs={documentTabs.items} {...(activeManuscript && { activeId: activeManuscript.id })} zh={zh}
         open={tab => { if (activeManuscript?.id !== tab.id) void openManuscript(tab.id, tab.projectId); }}
-        close={id => void closeManuscriptTab(id)} directory={() => { if (navigationGuard.current()) { selectProject(selectedProjectId); setProjectTab("manuscripts"); } }} />}
+        close={id => void closeManuscriptTab(id)}/></InTitleBar>}
       {activeManuscript && detail && !researchHome ? (
         <div inert={restoringWord} style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
           {wordEngineMode === "tiptap" ? (
@@ -912,9 +966,15 @@ function AccountManuscriptWorkbench({
                 citationContext={{ api, accountId, project: detail, style: activeManuscript.citationStyle,
                   defaultLibraryId: effectiveLibraryId, updateProject: acceptProjectDetail, reloadProject: loadProjectDetail }}
                 documentCommands={<>
-                  <button type="button" onClick={() => { if (canLeaveWordEditor()) { setActiveManuscript(null); if (selectedProjectId) void loadProjectDetail(selectedProjectId); } }}>{zh ? "返回项目" : "Back to project"}</button>
+                  <button type="button" onClick={() => { if (canLeaveWordEditor()) { researchChanged(); selectProject(null); } }}>{zh ? "全部文稿" : "All drafts"}</button>
                   {editorModeCommands}{outputCommands}
                 </>}
+                onTitleChange={title => changeWordDraft({ title })}
+                titleFocus={freshDraft === activeManuscript.id} onTitleFocused={() => setFreshDraft(null)}
+                onCitationStyleChange={citationStyle => changeWordDraft({ citationStyle })}
+                {...(canCollaborate && { onShare: (trigger: HTMLElement) => {
+                  if (navigationGuard.current()) setCollaboration({ trigger, draft: activeManuscript });
+                } })}
                 revisionHistory={api.manuscripts && <WordRevisionHistory key={JSON.stringify([accountId,activeManuscript.id,activeManuscript.revision])}
                   api={api.manuscripts} id={activeManuscript.id} current={activeManuscript.revision} zh={zh}
                   disabled={wordSaveState!=="saved" || restoringWord} onRestoreRevision={rev=>void restoreWordVersion(rev)}/>}
@@ -939,11 +999,7 @@ function AccountManuscriptWorkbench({
                   storeWordDraft(activeManuscript, tiptapPendingDocRef.current);
                   setWordSaveState("pending");
                   setWordSaveError(null);
-                  if (tiptapSaveTimerRef.current !== null) window.clearTimeout(tiptapSaveTimerRef.current);
-                  tiptapSaveTimerRef.current = window.setTimeout(() => {
-                    tiptapSaveTimerRef.current = null;
-                    flushTiptapSave();
-                  }, 400);
+                  scheduleWordSave(400);
                 }}
                 {...(onOpenSourcePage && {onJumpToSource:onOpenSourcePage})}
               />}
@@ -960,10 +1016,7 @@ function AccountManuscriptWorkbench({
               evidence={detail.evidence}
               defaultLibraryId={effectiveLibraryId}
               compact={compact}
-              onBack={() => {
-                setActiveManuscript(null);
-                if (selectedProjectId) void loadProjectDetail(selectedProjectId);
-              }}
+              onBack={() => { researchChanged(); selectProject(null); }}
               onUpdated={(updated, hasNewerEdits) => {
                 if (hasNewerEdits) setActiveManuscript(updated);
                 else showManuscript(updated);
@@ -975,287 +1028,52 @@ function AccountManuscriptWorkbench({
             />
           )}
         </div>
+      ) : !researchHome ? (opening || activeManuscript ? <p className="ms-opening" role="status">{zh ? "正在打开文稿…" : "Opening the draft…"}</p>
+        : api.manuscripts && <WritingHome api={api.manuscripts} projects={projects} projectId={selectedProjectId} language={language}
+          revision={draftsRevision + ":" + refreshRevision} busy={creatingDraft || loading} importing={importingDocx} actions={draftActions}
+          request={loading ? 0 : newDraftRequest} onRequestHandled={onNewDraftOpened}
+          onFilter={selectProject} onCreate={projectId => void handleCreateManuscript(projectId)} onImport={(file, projectId) => void handleImportDocx(file, projectId)}
+          onShared={canCollaborate ? trigger => setCollaboration({ trigger }) : undefined}/>
       ) : (
-        <div className={`ms-projects-layout${researchHome ? " ms-projects-layout--research" : ""}`}>
-          {(!researchHome || !selectedProjectId) && <ResearchProjectDirectory key={researchHome ? "projects" : "writing"} api={api} projects={projects} selectedId={selectedProjectId}
-            newProjectRequest={researchHome ? newProjectRequest : writingProjectRequest}
-            onNewProjectOpened={researchHome ? onNewProjectOpened : () => setWritingProjectRequest(0)}
-            loading={loading} home={researchHome} language={language} title={projectTitleDraft} question={projectQuestionDraft} setTitle={setProjectTitleDraft} setQuestion={setProjectQuestionDraft}
-            onSelect={id => { if (!canLeaveProject()) return; selectProject(id); if (researchHome) setProjectTab("overview"); }}
+        <div className="ms-projects-layout ms-projects-layout--research">
+          {!selectedProjectId && <ResearchProjectDirectory api={api} projects={projects}
+            newProjectRequest={newProjectRequest} onNewProjectOpened={onNewProjectOpened}
+            loading={loading} language={language} title={projectTitleDraft} question={projectQuestionDraft} setTitle={setProjectTitleDraft} setQuestion={setProjectQuestionDraft}
+            onSelect={id => { if (!canLeaveProject()) return; selectProject(id); setProjectTab("overview"); }}
             onCreate={handleCreateProject} onWriting={onOpenWriting} onSource={onOpenSourcePage} onReading={onOpenReadingWorkspace} />}
-          {(!researchHome || selectedProjectId || (accountId && api.manuscripts?.shared)) && <section className="ms-project-main">
-            {researchHome && selectedProjectId && <button type="button" className="button button--quiet project-directory-back"
-              onClick={() => { if (!canLeaveProject()) return; selectProject(null); setProjectTab("overview"); }}>{zh ? "返回课题列表" : "Back to projects"}</button>}
+          {(selectedProjectId || (accountId && api.manuscripts?.shared)) && <section className="ms-project-main">
             {!selectedProjectId && accountId && api.manuscripts?.shared && <SharedProjectsPanel key={accountId} account={accountId} api={api.manuscripts.shared} fullApi={api} zh={zh}
               {...(onOpenSourcePage && {onOpen:onOpenSourcePage})}/>}
-            {!detail ? (researchHome ? (selectedProjectId && !errorMsg ? <p role="status">{zh ? "正在读取课题…" : "Loading project…"}</p> : null) :
-              <div className="ms-empty-state">
-                {selectedProjectId ? (!errorMsg && <p role="status">{zh ? "正在读取课题…" : "Loading project…"}</p>) : <>
-                  <h2>{zh ? "选择或创建课题，开始写作" : "Choose or create a project to start writing"}</h2>
-                  <p>{zh ? "从课题列表选择已有课题，或先创建一个课题。然后在“文稿”中选择“新建文稿”或“导入 Word (.docx)”。文稿会保存在所选课题下。" :
-                    "Select a project from the list or create one. In Manuscripts, choose New draft or Import .docx. Your manuscript will be saved in that project."}</p>
-                  <button type="button" className="button" onClick={() => setWritingProjectRequest(1)}>
-                    {zh ? "填写新课题信息" : "Open new project form"}
-                  </button>
-                </>}
-              </div>
-            ) : (
+            {!detail ? (selectedProjectId && !errorMsg ? <p role="status">{zh ? "正在读取课题…" : "Loading project…"}</p> : null) : (
               <>
-                <header className="ms-project-header">
-                  <div className="ms-mini-card-head">
-                    <h2>{detail.project.title}</h2>
-                    <button
-                      type="button"
-                      className="button button--small button--quiet"
-                      onClick={() => void handleArchiveProject()}
-                    >
-                      {zh ? "归档项目" : "Archive project"}
-                    </button>
-                  </div>
-                  {detail.project.researchQuestion && <p className="ms-muted-note">{detail.project.researchQuestion}</p>}
-                  {detail.project.id===selectedProjectId && accountId && api.manuscripts?.shared &&
-                    <SharedProjectsPanel key={accountId+":"+selectedProjectId} account={accountId} api={api.manuscripts.shared} fullApi={api} zh={zh}
+                <ProjectHead detail={detail} section={projectTab} language={language} onSection={setProjectTab}
+                  onBack={() => { if (!canLeaveProject()) return; selectProject(null); setProjectTab("overview"); }}
+                  onChange={input => void handleChangeProject(input)} onArchive={() => void handleArchiveProject()}
+                  onTools={v1Api ? () => setScholarlyDrawerTab("memory") : undefined}
+                  {...(accountId && api.manuscripts?.shared && { sharing, onSharing: setSharing })}>
+                  {accountId && api.manuscripts?.shared && sharing &&
+                    <SharedProjectsPanel key={accountId+":"+selectedProjectId} view={sharing} onView={setSharing} account={accountId} api={api.manuscripts.shared} fullApi={api} zh={zh}
                       project={{id:detail.project.id,title:detail.project.title,sources:detail.sources,cards:detail.evidence,
                         passage:{list:detail.manuscripts.filter(m=>!m.archivedAt),get:api.manuscripts.getManuscript}}} onOpen={onOpenSourcePage}/>}
-                  <div className="ms-project-tabs" role="tablist" aria-label={zh ? "课题内容" : "Project contents"}>
-                    {(["overview", "sources", "evidence", "manuscripts"] as const).map(section => <button type="button" role="tab" key={section}
-                      aria-selected={projectTab === section} className={`ms-tab${projectTab === section ? " is-active" : ""}`} onClick={() => setProjectTab(section)}>
-                      {{overview: zh ? "概览" : "Overview", sources: zh ? "文献" : "Sources", evidence: zh ? "笔记" : "Notes", manuscripts: zh ? "文稿" : "Manuscripts"}[section]}</button>)}
-                  </div>
-                </header>
+                </ProjectHead>
                 {projectTab === "overview" && <ResearchProjectOverview detail={detail} language={language} onTab={setProjectTab}
                   onDraft={id => void openManuscript(id, detail.project.id)} />}
-
-                {projectTab === "manuscripts" && (
-                  <div className="ms-section-body">
-                    <form className="ms-row-form" onSubmit={(e) => void handleCreateManuscript(e)}>
-                      <input
-                        type="text"
-                        ref={manuscriptTitleInput}
-                        placeholder={zh ? "新文稿标题（如：元代站赤与欧亚驿传考）" : "New manuscript title"}
-                        value={newMsTitle}
-                        onChange={(e) => setNewMsTitle(e.target.value)}
-                        required
-                      />
-                      <select value={newMsStyle} onChange={(e) => setNewMsStyle(e.target.value as ManuscriptCitationStyle)}>
-                        <option value="lishi_yanjiu">{zh ? "《历史研究》" : "Lishi Yanjiu"}</option>
-                        <option value="wenshizhe">{zh ? "《文史哲》" : "Wenshizhe"}</option>
-                        <option value="gbt7714">GB/T 7714—2025</option>
-                        <option value="chicago">Chicago</option>
-                      </select>
-                      <button type="submit" className="button">{zh ? "+ 新建文稿" : "+ New draft"}</button>
-                      <label className="button button--quiet ms-upload-label" aria-busy={importingDocx}>
-                        {importingDocx ? (zh ? "正在导入 Word…" : "Importing .docx…") : (zh ? "导入 Word (.docx)" : "Import .docx")}
-                        <input
-                          type="file"
-                          accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                          disabled={importingDocx}
-                          hidden
-                          onChange={(e) => {
-                            const f = e.target.files?.[0] ?? null;
-                            e.target.value = "";
-                            void handleImportDocx(f);
-                          }}
-                        />
-                      </label>
-                    </form>
-
-                    <div className="ms-grid-cards">
-                      {detail.manuscripts.length === 0 ? (
-                        <p className="ms-muted-note">{zh ? "此项目尚无文稿，可直接新建或导入 .docx。" : "No manuscripts yet. Create one or import a .docx file."}</p>
-                      ) : (
-                        detail.manuscripts.map((m) => (
-                          <article key={m.id} className="ms-card">
-                            <div className="ms-mini-card-head">
-                              <strong>{m.title}</strong>
-                              <span className="ms-badge">{zh ? `修订 #${m.revision}` : `Rev #${m.revision}`}</span>
-                            </div>
-                            <p className="ms-mini-meta">
-                              {zh ? `${m.wordCount} 字 · ${m.footnoteCount} 条注释` : `${m.wordCount} words · ${m.footnoteCount} notes`}
-                            </p>
-                            <button type="button" className="button" onClick={() => void openManuscript(m.id, selectedProjectId)}>
-                              {zh ? "打开写作工作台" : "Open editor"}
-                            </button>
-                          </article>
-                        ))
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                {projectTab === "sources" && (
-                  <div className="ms-section-body">
-                    {effectiveLibraryId && (
-                      <div className="ms-library-linker">
-                        <h4>{zh ? "添加课题文献" : "Add project sources"}</h4>
-                        <HoldingPicker key={effectiveLibraryId} api={api} libraryId={effectiveLibraryId} zh={zh}
-                          {...(availableHoldings && {available:availableHoldings})} linked={linkedFileIds}
-                          onPick={choice => handleLinkHoldingById(choice.fileId)}/>
-                      </div>
-                    )}
-
-                    {selectedProjectId && desktopHost()?.bibliographyFolder && <WatchedBibliographyFolder key={selectedProjectId}
-                      projectId={selectedProjectId} bridge={desktopHost()!.bibliographyFolder!} zh={zh} onImport={loadProjectDetail}/>}
-                    <form className="ms-fileless-form" onSubmit={(e) => void handleAddFileless(e)}>
-                      <div className="ms-mini-card-head">
-                        <h4>{zh ? "添加无文件书目与 Zotero / BibTeX / RIS 互操作" : "Add Fileless Entry & Zotero / BibTeX / RIS Interop"}</h4>
-                        <div className="ms-mini-actions">
-                          {v1Api && <button type="button" className="button button--quiet ms-mini-btn" onClick={() => setScholarlyDrawerTab("import")}>
-                            {zh ? "导入网页采集 / CSL-JSON" : "Import web capture / CSL-JSON"}
-                          </button>}
-                          <label className="button button--quiet ms-upload-label ms-mini-btn" aria-busy={importingBib}>
-                            {importingBib ? (zh ? "正在导入…" : "Importing…") : (zh ? "导入 BibTeX / RIS" : "Import .bib / .ris")}
-                            <input
-                              type="file"
-                              accept=".bib,.ris,text/plain"
-                              hidden
-                              disabled={importingBib}
-                              onChange={(e) => {
-                                const f = e.target.files?.[0] ?? null;
-                                e.target.value = "";
-                                void handleImportBibFile(f);
-                              }}
-                            />
-                          </label>
-                          <button
-                            type="button"
-                            className="button button--quiet ms-mini-btn"
-                            disabled={detail.sources.length === 0 || exportingBib}
-                            onClick={() => void handleExportBibliographyFile("bibtex")}
-                          >
-                            {zh ? "导出 .bib" : "Export .bib"}
-                          </button>
-                          <button
-                            type="button"
-                            className="button button--quiet ms-mini-btn"
-                            disabled={detail.sources.length === 0 || exportingBib}
-                            onClick={() => void handleExportBibliographyFile("ris")}
-                          >
-                            {zh ? "导出 .ris" : "Export .ris"}
-                          </button>
-                        </div>
-                      </div>
-                      {bibNotice && <p className="ms-info-banner" role="status">{bibNotice}</p>}
-                      <div className="ms-row-form">
-                        <input type="text" placeholder={zh ? "题名*" : "Title*"} value={filelessTitle} onChange={(e) => setFilelessTitle(e.target.value)} required />
-                        <input type="text" placeholder={zh ? "作者（逗号分隔）" : "Authors (comma-separated)"} value={filelessAuthors} onChange={(e) => setFilelessAuthors(e.target.value)} />
-                        <input type="text" placeholder={zh ? "年份" : "Year"} value={filelessYear} onChange={(e) => setFilelessYear(e.target.value)} />
-                        <input type="text" placeholder={zh ? "出版者 / 期刊" : "Publisher / Journal"} value={filelessPublisher} onChange={(e) => setFilelessPublisher(e.target.value)} />
-                        <button type="submit" className="button">{zh ? "+ 添加书目" : "+ Add entry"}</button>
-                      </div>
-                    </form>
-
-                    <div className="ms-grid-cards">
-                      {detail.sources.map((src) => (
-                        <article key={src.id} className="ms-card">
-                          <div className="ms-mini-card-head">
-                            <strong>{src.displayTitle}</strong>
-                            <span className={`ms-badge ms-badge--${src.sourceStatus}`}>
-                              {src.sourceStatus === "current"
-                                ? zh ? "馆藏正常" : "Current"
-                                : src.sourceStatus === "fileless"
-                                  ? zh ? "无文件书目" : "Fileless"
-                                  : src.sourceStatus === "source_changed"
-                                    ? zh ? "源文件已更新" : "Changed"
-                                    : zh ? "源不可用" : "Unavailable"}
-                            </span>
-                          </div>
-                          <p className="ms-mini-meta">{[src.authors.join("、"), src.year].filter(Boolean).join(" · ") || (zh ? "未填作者/年代" : "No author/year")}</p>
-                          {src.note && <details><summary>{zh ? "来源笔记" : "Source note"}</summary><p style={{ whiteSpace: "pre-wrap" }}>{src.note}</p></details>}
-                          {removingSource===src.id ? <div className="ms-mini-actions">
-                            <span>{zh?"移除后，引用及分享将无法通过这条关联打开资料。":"Citations and shares using this link will lose access to the material."}</span>
-                            <button type="button" className="button button--quiet ms-mini-btn" onClick={()=>void removeSource(detail.project.id,src.id)}>{zh?"确认移除":"Confirm removal"}</button>
-                            <button type="button" className="button button--quiet ms-mini-btn" onClick={()=>setRemovingSource(null)}>{zh?"取消":"Cancel"}</button>
-                          </div> : <button type="button" className="button button--quiet ms-mini-btn" onClick={()=>setRemovingSource(src.id)}>{zh?"移除课题关联":"Remove project link"}</button>}
-                          {src.kind === "fileless_bibliography" && src.sourceStatus === "fileless" &&
-                            <BibliographySourceLink url={src.bibliography?.url} zh={zh} className="button button--quiet ms-mini-btn" />}
-                          {onOpenSourcePage && src.fileId && src.sourceStatus === "current" && (
-                            <div className="ms-mini-actions">
-                              <button
-                                type="button"
-                                className="button button--quiet ms-mini-btn"
-                                onClick={() => onOpenSourcePage({ resourceId: src.fileId!, sourceId: src.sourceId ?? "" })}
-                              >
-                                {zh ? "在阅读器中打开原件" : "Open in PDF Reader"}
-                              </button>
-                            </div>
-                          )}
-                        </article>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {projectTab === "evidence" && (
-                  <div className="ms-section-body">
-                    <details key={detail.project.id} className="ms-evidence-add" open={detail.evidence.length === 0 || undefined}>
-                      <summary>{zh ? "手动添加证据" : "Add evidence manually"}</summary>
-                      <form className="ms-evidence-form" onSubmit={(e) => void handleAddEvidence(e)}>
-                        <div className="ms-row-form">
-                          <select value={evSourceId} onChange={(e) => setEvSourceId(e.target.value)}>
-                            <option value="">{zh ? "关联文献（可选）" : "Linked source (optional)"}</option>
-                            {detail.sources.map((s) => (
-                              <option key={s.id} value={s.id}>{s.displayTitle}</option>
-                            ))}
-                          </select>
-                          <select value={evKind} onChange={(e) => setEvKind(e.target.value as EvidenceKind)}>
-                            {Object.entries(evidenceLabels).map(([kind, labels]) => <option key={kind} value={kind}>{labels[zh ? 0 : 1]}</option>)}
-                          </select>
-                          <input type="number" min={1} placeholder={zh ? "页码" : "Page #"} value={evPage} onChange={(e) => setEvPage(e.target.value)} />
-                        </div>
-                        <textarea rows={2} placeholder={zh ? "原文摘录…" : "Original quote…"} value={evOriginal} onChange={(e) => setEvOriginal(e.target.value)} />
-                        <textarea rows={2} placeholder={zh ? "译文 / 现代汉语释读（选填）…" : "Translation (optional)…"} value={evTranslation} onChange={(e) => setEvTranslation(e.target.value)} />
-                        <textarea rows={2} placeholder={zh ? "论证分析与使用意图（选填）…" : "Analysis note (optional)…"} value={evAnalysis} onChange={(e) => setEvAnalysis(e.target.value)} />
-                        <button type="submit" className="button">{zh ? "+ 保存证据卡片" : "+ Save evidence card"}</button>
-                      </form>
-                    </details>
-
-                    <div className="ms-grid-cards">
-                      {groupProjectEvidence(detail.evidence).map(({ comparisonId, cards }) => (
-                        <div key={comparisonId ?? cards[0]?.id} className={comparisonId ? "ms-evidence-comparison" : undefined}>
-                          {comparisonId && <h4>{zh ? "版本对勘" : "Version comparison"}</h4>}
-                          {cards.map(ev => {
-                            const source = detail.sources.find(item => item.id === ev.projectSourceId);
-                            const title = ev.sourceTitle || source?.displayTitle;
-                            const locator = ev.locator ?? ev.mappedLocator;
-                            const caption = title && (locator === title || locator?.startsWith(title + " "))
-                              ? locator : [title, locator].filter(Boolean).join(" · ");
-                            return <article key={ev.id} className="ms-card">
-                              <div className="ms-mini-card-head">
-                                <span className="ms-badge">{ev.collectionImage ? (zh ? "馆藏影像" : "Collection image") : evidenceLabels[ev.evidenceKind][zh ? 0 : 1]}</span>
-                                {ev.physicalPage && <span className="ms-badge">{zh ? `第 ${ev.physicalPage} 页` : `p. ${ev.physicalPage}`}</span>}
-                                {ev.comparisonTextBasis === "ocr" && <span className="ms-badge">{zh ? "OCR 文本" : "OCR text"}</span>}
-                                {ev.collectionImage ? !source && <span className="ms-badge">{zh ? "来源已移除" : "Source removed"}</span> : <span className={`ms-badge ms-badge--${ev.sourceStatus}`}>{{
-                                  current: zh ? "当前版本" : "Current version",
-                                  fileless: zh ? "无关联原件" : "No linked file",
-                                  source_changed: zh ? "版本已变" : "Version changed",
-                                  unavailable: zh ? "不可用" : "Unavailable",
-                                }[ev.sourceStatus]}</span>}
-                              </div>
-                              <p className="ms-mini-meta">{caption}</p>
-                              {ev.originalText && <p className="ms-mini-quote">“{ev.originalText}”</p>}
-                              {ev.translationText && <p className="ms-mini-meta">{zh ? "译：" : "Trans: "}{ev.translationText}</p>}
-                              <CollectionEvidenceLink evidence={ev} source={source} zh={zh} />
-                              {onOpenSourcePage && ev.fileId && ev.sourceStatus === "current" && (
-                                <div className="ms-mini-actions">
-                                  <button
-                                    type="button"
-                                    className="button button--quiet ms-mini-btn"
-                                    onClick={() =>
-                                      onOpenSourcePage(writingSourceTarget(ev.fileId!,ev.sourceId,ev.physicalPage))
-                                    }
-                                  >
-                                    {writingSourceAction(ev.sourceId,ev.physicalPage,zh)}
-                                  </button>
-                                </div>
-                              )}
-                            </article>;
-                          })}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
+                {projectTab === "manuscripts" && <section className="project-section">
+                  <div className="project-tools"><span/>
+                    <NewDraftButtons projects={projects} projectId={detail.project.id} language={language} busy={creatingDraft} importing={importingDocx}
+                      onCreate={projectId => void handleCreateManuscript(projectId)} onImport={(file, projectId) => void handleImportDocx(file, projectId)}/></div>
+                  {detail.manuscripts.length === 0
+                    ? <p className="project-empty">{zh ? "这个课题还没有文稿。" : "This project has no drafts yet."}</p>
+                    : <DraftList drafts={detail.manuscripts} language={language} actions={draftActions}/>}
+                </section>}
+                {projectTab === "sources" && <ProjectSources key={detail.project.id} api={api} v1Api={v1Api} detail={detail} libraryId={effectiveLibraryId}
+                  available={availableHoldings} language={language} startAdding={bibliographyRequest > 0} fileless={fileless} onFileless={setFileless} onAddFileless={handleAddFileless}
+                  onLink={handleLinkHoldingById} onRemove={source => removeSource(detail.project.id, source)}
+                  onImportFile={file => void handleImportBibFile(file)} importing={importingBib}
+                  onExport={format => void handleExportBibliographyFile(format)} exporting={exportingBib} notice={bibNotice}
+                  onReload={loadProjectDetail} onOpen={onOpenSourcePage}/>}
+                {projectTab === "evidence" && <ProjectNotes key={detail.project.id} detail={detail} language={language}
+                  draft={noteDraft} onDraft={setNoteDraft} onAdd={handleAddNote} onOpen={onOpenSourcePage}/>}
               </>
             )}
           </section>}

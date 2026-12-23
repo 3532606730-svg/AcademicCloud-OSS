@@ -4,14 +4,15 @@ import { join } from "node:path";
 import { SealedBookStore } from "./sealed-book-store.mjs";
 
 const leaseMs = 24 * 60 * 60 * 1000;
-const networkErrors = new Set([
-  "ERR_INTERNET_DISCONNECTED", "ERR_NAME_NOT_RESOLVED", "ERR_CONNECTION_REFUSED",
-  "ERR_CONNECTION_TIMED_OUT", "ERR_TIMED_OUT", "ERR_ADDRESS_UNREACHABLE", "ERR_NETWORK_CHANGED",
-]);
+// Every way in which no connection comes about, such as a proxy that was closed. A wrong certificate is not one of them.
+const networkError = /^ERR_(?:INTERNET_DISCONNECTED|NETWORK_(?:CHANGED|IO_SUSPENDED|ACCESS_DENIED)|NAME_(?:NOT_RESOLVED|RESOLUTION_FAILED)|DNS_[A-Z_]+|CONNECTION_[A-Z_]+|ADDRESS_UNREACHABLE|TIMED_OUT|EMPTY_RESPONSE|PROXY_CONNECTION_FAILED|TUNNEL_CONNECTION_FAILED|SOCKS_CONNECTION_[A-Z_]+|HTTP2_PING_FAILED)$/u;
 export function coreUnavailable(error) {
   const code = String(error?.code ?? error?.cause?.code ?? error?.message ?? "").match(/\bERR_[A-Z_]+\b/u)?.[0];
-  return networkErrors.has(code) || error?.name === "TimeoutError";
+  return networkError.test(code ?? "") || error?.name === "TimeoutError";
 }
+
+/** A gateway that answers because the Core is down says as little about rights as no answer at all. */
+export const coreAbsent = status => status === 502 || status === 503 || status === 504;
 
 export function originalCacheKey(origin, accountId, source, checksum) {
   return createHash("sha256").update(JSON.stringify([origin, accountId, source.resourceId, source.sourceId, checksum])).digest("hex");
@@ -264,6 +265,23 @@ export class DesktopOfflineAccess {
     });
   }
 
+  /** Entries whose offline period would grow by more than an hour if their access were confirmed now. */
+  renewable(entries, binding) {
+    const next = Math.min(binding.expiresAt, this.now() + leaseMs);
+    return entries.filter(entry => !this.hasLease(entry, binding) || next - entry.expiresAt > 60 * 60 * 1000);
+  }
+
+  /** The Library has just confirmed that this account may read these originals, so their offline period starts again. */
+  renew(keys, binding, accountId) {
+    const verifiedAt = this.now(), expiresAt = Math.min(binding.expiresAt, verifiedAt + leaseMs), confirmed = new Set(keys);
+    return this.store.update(keys, async ({ books }) => {
+      if (!(await this.isCurrentBinding(binding.key)) || expiresAt <= verifiedAt) return false;
+      for (const entry of books) if (confirmed.has(entry?.key) && entry.accountId === accountId)
+        Object.assign(entry, { binding: binding.key, verifiedAt, expiresAt });
+      return true;
+    });
+  }
+
   hasLease(entry, binding) {
     const now = this.now();
     return entry?.binding === binding.key && entry.expiresAt > now && entry.verifiedAt <= now;
@@ -306,7 +324,7 @@ export class DesktopOfflineAccess {
     if (!response.ok) {
       if (response.status === 401 || response.status === 403) await this.revoke(binding.key);
       await response.body?.cancel().catch(() => {});
-      return { state: "unavailable" };
+      return { state: coreAbsent(response.status) ? "offline" : "unavailable" };
     }
     try {
       const { account } = await response.json();

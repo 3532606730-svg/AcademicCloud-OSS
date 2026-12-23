@@ -1,4 +1,5 @@
 import { createJsonWriter, type ApiRequest } from "./api-request.ts";
+import { createOcrServicesApi, type OcrServicesApi } from "./ocr-services-api.ts";
 import { LOCAL_OCR_ROOT, type OcrReviewCheck, type LocalOcrBookJob, type LocalOcrBookStartInput, type LocalOcrBookProgress, type LocalOcrDevice, type LocalOcrJob, type LocalOcrPairing, type LocalOcrRequestInput, type LocalOcrResult } from "@academiccloud/compute-contracts";
 
 import type { DesktopOcrRetention, DesktopRetentionInput } from "../../backend/src/local-ocr/desktop-retention.ts";
@@ -70,6 +71,8 @@ export type LocalOcrSubmitInput = LocalOcrRequestInput & {
 export interface LocalOcrPage { resourceId: string; sourceId: string; physicalPage: number }
 export interface LocalOcrBook { resourceId: string; sourceId: string; pageCount: number }
 export interface LocalOcrApi {
+  /** Online services the account connected itself. */
+  services?: OcrServicesApi;
   desktopRetention?: DesktopRetentionApi;
   contributions?: OcrContributionsApi;
   devices(signal?: AbortSignal): Promise<LocalOcrDevice[]>;
@@ -101,6 +104,7 @@ export function createLocalOcrApi(request: ApiRequest): LocalOcrApi {
   const sourceQuery = (source: Pick<LocalOcrPage, "resourceId" | "sourceId">) =>
     new URLSearchParams({ resourceId: source.resourceId, sourceId: source.sourceId });
   return {
+    services: createOcrServicesApi(request),
     contributions: {
       delegation: (id, signal) => get(`/contributions/${enc(id)}/delegation`, signal),
       saveDelegation: (id, policy) => write(`/contributions/${enc(id)}/delegation`, "POST", policy),

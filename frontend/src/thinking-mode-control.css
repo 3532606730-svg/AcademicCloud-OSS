@@ -1,8 +1,8 @@
 .thinking-mode { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
 .thinking-mode-label { color: var(--wb-text-2); font-size: 11px; margin-inline-end: 2px; }
 .thinking-mode button { border: 0; background: var(--wb-subtle); color: var(--wb-text-2); border-radius: 999px; padding: 3px 9px; font-size: 11px; }
-.thinking-mode button.is-selected { background: #6554d7; color: #fff; }
-.thinking-mode button.is-selected:hover:not(:disabled) { background: #5544c7; }
+.thinking-mode button.is-selected { background: var(--theme-accent); color: var(--theme-on-accent); }
+.thinking-mode button.is-selected:hover:not(:disabled) { background: var(--theme-accent); }
 /* A mode that has not passed its own test is visible but not selectable as an execution choice; choosing it opens that shape's test. */
 .thinking-mode button[data-qualified="false"] { opacity: 0.55; }
 .thinking-mode button[data-qualified="false"]:hover { opacity: 0.8; }

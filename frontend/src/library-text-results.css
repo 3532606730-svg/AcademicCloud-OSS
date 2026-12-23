@@ -1,26 +1,26 @@
 .library-text-results { min-width: 0; max-width: 100%; margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--wb-line, #e3e7ec); color: var(--wb-text, #27292b); font-size: var(--ui-font-size, 13px); }
 .library-text-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; }
 .library-text-results h2 { margin: 0; font-size: 15px; font-weight: 600; }
-.library-text-coverage, .library-text-count, .library-text-message { color: #666b70; font-size: 12px; line-height: 1.65; }
+.library-text-coverage, .library-text-count, .library-text-message { color: var(--theme-text-secondary); font-size: 12px; line-height: 1.65; }
 .library-text-message { margin: 12px 0; }
-.library-text-message[role="alert"] { color: #a03935; }
+.library-text-message[role="alert"] { color: var(--theme-danger); }
 .library-text-documents { display: grid; gap: 0; margin: 8px 0 0; padding: 0; list-style: none; }
-.library-text-documents > li { min-width: 0; padding: 16px 0; border-bottom: 1px solid #efefee; }
+.library-text-documents > li { min-width: 0; padding: 16px 0; border-bottom: 1px solid var(--theme-border-soft); }
 .library-text-documents > li:last-child { border-bottom: 0; }
 .library-text-document { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; min-width: 0; }
 .library-text-title { font-size: 14px; font-weight: 600; line-height: 1.6; overflow-wrap: anywhere; }
 .library-text-pages { display: grid; gap: 14px; margin: 10px 0 0; padding: 0; list-style: none; }
 /* Both the page link and OCR badge size to their content; the excerpt has its own row. */
 .library-text-pages li { display: grid; grid-template-columns: fit-content(70%) minmax(0, 1fr); align-items: center; gap: 8px; min-width: 0; }
-.library-text-results button { box-sizing: border-box; min-height: 36px; padding: 7px 11px; border: 1px solid #dedfdf; border-radius: 7px;
-  background: #fff; color: #4b637d; font: inherit; font-size: 12px; line-height: 1.4; white-space: nowrap; cursor: pointer; }
-.library-text-results button:hover:not(:disabled) { border-color: #c9cbcd; background: #f5f5f4; }
+.library-text-results button { box-sizing: border-box; min-height: 36px; padding: 7px 11px; border: 1px solid var(--theme-border); border-radius: 7px;
+  background: var(--theme-surface); color: var(--theme-link); font: inherit; font-size: 12px; line-height: 1.4; white-space: nowrap; cursor: pointer; }
+.library-text-results button:hover:not(:disabled) { border-color: var(--theme-border-strong); background: var(--theme-hover); }
 .library-text-results button:disabled { opacity: .45; cursor: default; }
-.library-text-results :is(button, textarea, summary):focus-visible { outline: 2px solid #526b85; outline-offset: 3px; box-shadow: none; }
+.library-text-results :is(button, textarea, summary):focus-visible { outline: 2px solid var(--theme-focus); outline-offset: 3px; box-shadow: none; }
 .library-text-pages li > button { justify-self: start; white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
-.library-text-snippet { grid-column: 1 / -1; margin: 0; color: #555b61; font-size: 14px; line-height: 1.8; overflow-wrap: anywhere; }
-.library-text-snippet mark { padding: 1px 2px; border-radius: 3px; background: #f5edcf; color: inherit; }
-.library-text-ocr { justify-self: start; max-width: 100%; padding: 2px 7px; border: 1px solid #e8dfc8; border-radius: 5px; color: #796431; background: #faf7ed; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+.library-text-snippet { grid-column: 1 / -1; margin: 0; color: var(--theme-text-secondary); font-size: 14px; line-height: 1.8; overflow-wrap: anywhere; }
+.library-text-snippet mark { padding: 1px 2px; border-radius: 3px; background: var(--theme-warning-soft); color: inherit; }
+.library-text-ocr { justify-self: start; max-width: 100%; padding: 2px 7px; border: 1px solid var(--theme-warning-border); border-radius: 5px; color: var(--theme-warning); background: var(--theme-subtle); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
 @media (max-width: 700px) {
   .library-text-results button { min-height: 44px; min-width: 44px; }
 }

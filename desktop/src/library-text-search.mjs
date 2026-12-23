@@ -120,7 +120,7 @@ export function libraryTextLocators(result, limit) {
     ? pageSamples(groups, limit, item => item.page.matchKind === "exact") : candidates;
   const pages = sample.map(({document,page}) => {
     const representation = page.fromDevice ? page.correctionRevision ? "account_private_ocr_correction"
-      : page.machineOcr ? "windows_ocr_unverified" : "native_text" : page.sharedRepresentation;
+      : page.machineOcr ? "own_ocr_unverified" : "native_text" : page.sharedRepresentation;
     const version = document.source;
     const source = version?.resourceId === document.fileId && version.sourceId === document.sourceId
       && [version.artifactId,version.artifactVersionId].every(id => typeof id === "string" && /^[A-Za-z0-9_-]{1,128}$/u.test(id))

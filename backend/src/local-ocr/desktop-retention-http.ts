@@ -36,6 +36,7 @@ export async function registerDesktopRetentionHttp(app: FastifyInstance, service
       engineVersion: { type: "string", pattern: "^[0-9]+(?:\\.[0-9]+){2,3}$", maxLength: 32 },
       language: { type: "string", pattern: "^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8}){0,5}$", maxLength: 48 },
       physicalPages: { ...pageArray(physicalPage), uniqueItems: true }, consent: { const: true },
+      engine: { type: "string", maxLength: 64 }, correctedPages: { ...pageArray(physicalPage), minItems: 0, uniqueItems: true },
     }, ["resourceId", "sourceId", "clientRequestId", "engineVersion", "language", "physicalPages", "consent"]) },
   }, (request, reply) => response(reply, () => service.submit(principal(request), request.body)));
 

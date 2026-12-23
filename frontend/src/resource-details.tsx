@@ -1,3 +1,4 @@
+import { fileKind, formatBytes } from "./upload-metrics.ts";
 import { AssistantButton } from "./assistant-button.tsx";
 import { documentDialogContext, useAssistantBroker, usePublishAssistantContext } from "./assistant-context.tsx";
 import { isImeKey } from "./ime-key.ts";
@@ -1155,10 +1156,10 @@ export function ResourceDetailsDialog({
               const { item } = await api.researchInbox!.capture(library.id, holding.file.id);
               setError(null);
               setNotice(item.state === "pending"
-                ? (language === "zh-CN" ? "已加入研究收件箱" : "Saved to the research inbox")
-                : (language === "zh-CN" ? "此原件已有分拣记录，请打开研究收件箱查看。" : "This source has already been triaged. Open the inbox to review it."));
+                ? (language === "zh-CN" ? "已放入「待整理」" : "Saved to the research inbox")
+                : (language === "zh-CN" ? "这份原件已有整理记录，可在「待整理」中查看。" : "This source has already been triaged. Open the inbox to review it."));
             } catch (caught) { setNotice(""); setError(caught); }
-          }}>{online ? (language === "zh-CN" ? "存入收件箱" : "Save to inbox") : (language === "zh-CN" ? "联网后可存入收件箱" : "Reconnect to save to inbox")}</button>}
+          }}>{online ? (language === "zh-CN" ? "放入待整理" : "Sort later") : (language === "zh-CN" ? "联网后可放入待整理" : "Reconnect to sort later")}</button>}
         {editingDetails && <button className="button button--quiet document-reading-return" type="button" disabled={busy} onClick={() => leaveEditor("view")}>{language === "zh-CN" ? "返回详情" : "Back to details"}</button>}
       </div>}
       {pendingExit && <div className="resource-exit-guard" role="alert" aria-label={t("metadata.unsavedTitle")}>
@@ -1201,9 +1202,7 @@ export function ResourceDetailsDialog({
                       aria-label={`${readOriginalLabel}: ${detail.originalFilename}`} title={readOriginalLabel} onClick={openOriginal}>
                       <ScriptValue value={detail.originalFilename} />
                     </button> : <span className="resource-original-file-name"><ScriptValue value={detail.originalFilename} /></span>}
-                    <span className="resource-original-file-facts">{[detail.file.mediaType,
-                      `${new Intl.NumberFormat(language).format(detail.file.sizeBytes)} ${language === "zh-CN" ? "字节" : "bytes"}`,
-                    ].filter(Boolean).join(" · ")}</span>
+                    <span className="resource-original-file-facts">{[fileKind(detail.originalFilename, detail.file.mediaType), formatBytes(detail.file.sizeBytes)].filter(Boolean).join(" · ")}</span>
                   </div>
                   <button className="button button--small button--quiet resource-original-file-download" type="button" disabled={busy}
                     aria-label={`${t("menu.download")}: ${detail.originalFilename}`} title={t("menu.download")} onClick={onDownload}>

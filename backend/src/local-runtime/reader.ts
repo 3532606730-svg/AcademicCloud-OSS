@@ -23,6 +23,7 @@ export type HoldingProof = Pick<ReaderGrant,"accountId"|"resource"|"expiresAt"> 
 const identifier = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/u.test(value);
 const manuscriptCitations = /^\/api\/manuscripts\/([A-Za-z0-9_-]{1,128})\/bibliography$/u;
 const deliverableBundle = /^\/api\/research-projects\/([A-Za-z0-9_-]{1,128})\/deliverable-bundle$/u;
+const integrityCheck = /^\/api\/research-projects\/([A-Za-z0-9_-]{1,128})\/integrity-check$/u;
 const provider = "device-reader-reference";
 const readerChanges = `FROM account_change_history h JOIN (
   SELECT 'translation' AS kind, id, file_id, source_id, account_id FROM document_translations
@@ -500,14 +501,18 @@ export class DeviceReaderRepository extends SqliteWorkspaceRepository {
         .all(this.accountId,selection[1]!,selection[2]!);
     }
     const project = /^\/api\/projects\/([A-Za-z0-9_-]{1,128})(?:\/(?:evidence|sources))?$/u.exec(path)?.[1];
-    const readProject = request.method === "GET" ? project : request.method === "POST" && deliverableBundle.exec(path)?.[1];
+    const checked = request.method === "GET" && integrityCheck.exec(path)?.[1];
+    if (checked) return this.citedHoldings(checked, new URLSearchParams(request.path.split("?")[1]).get("manuscriptId"));
+    const bundle = request.method === "POST" && deliverableBundle.exec(path)?.[1];
+    const readProject = request.method === "GET" ? project : bundle;
     if (readProject && readProject !== "evidence-destinations") {
-      return this.db.prepare<[string,string,string,string],ProjectTarget>(
+      const targets = this.db.prepare<[string,string,string,string],ProjectTarget>(
         `SELECT resourceId, sourceId, libraryId, MIN(holdingOnly) holdingOnly FROM (
            SELECT file_id resourceId,source_id sourceId,library_id libraryId,1 holdingOnly FROM research_project_sources WHERE project_id=? AND account_id=? AND archived_at IS NULL AND file_id IS NOT NULL AND source_id IS NOT NULL
            UNION ALL SELECT file_id,source_id,library_id,0 FROM research_project_evidence WHERE project_id=? AND account_id=? AND archived_at IS NULL AND file_id IS NOT NULL AND source_id IS NOT NULL
          ) GROUP BY resourceId,sourceId,libraryId`
       ).all(readProject,this.accountId,readProject,this.accountId);
+      return bundle ? [...targets, ...this.citedHoldings(bundle, identifier(request.body?.manuscriptId) ? request.body.manuscriptId : null)] : targets;
     }
     if (request.method === "POST" && project && path.endsWith("/sources") && request.body?.kind === "library_holding") {
       const {fileId,libraryId} = request.body;
@@ -532,6 +537,32 @@ export class DeviceReaderRepository extends SqliteWorkspaceRepository {
     return null;
   }
 
+  /** The Library documents that the notes of a project's drafts refer to, directly or through a source or an evidence card. */
+  private citedHoldings(projectId: string, manuscriptId: string | null): ProjectTarget[] {
+    type Reference = {library_id:string | null;file_id:string | null;project_source_id?:string | null};
+    const find = (table: "research_project_sources" | "research_project_evidence", more = "") => new Map(this.db.prepare<[string,string],Reference & {id:string}>(
+      `SELECT id,library_id,file_id${more} FROM ${table} WHERE project_id=? AND account_id=? AND archived_at IS NULL`).all(projectId,this.accountId).map(row => [row.id,row]));
+    const sources = find("research_project_sources"), cards = find("research_project_evidence",",project_source_id");
+    const targets = new Map<string,ProjectTarget>();
+    for (const {content_json} of this.db.prepare<[string,string,string | null,string | null],{content_json:string}>(`SELECT content_json FROM research_manuscripts
+      WHERE project_id=? AND account_id=? AND archived_at IS NULL AND footnote_count>0 AND (? IS NULL OR id=?)`).all(projectId,this.accountId,manuscriptId,manuscriptId)) {
+      for (const {sourceLink: link} of collectFootnotesFromDocument(JSON.parse(content_json))) {
+        if (!link) continue;
+        const card = cards.get(link.evidenceCardId ?? ""), source = sources.get(link.projectSourceId ?? card?.project_source_id ?? "");
+        const libraryId = link.libraryId ?? card?.library_id ?? source?.library_id, resourceId = link.fileId ?? card?.file_id ?? source?.file_id;
+        // The edition is left open, so that a replaced file is reported as replaced and not as missing.
+        if (identifier(libraryId) && identifier(resourceId)) targets.set(libraryId + " " + resourceId,{resourceId,libraryId,holdingOnly:1});
+      }
+    }
+    return [...targets.values()];
+  }
+
+  async readAgentCitations<T>(account: string, projectId: string, manuscriptId: string | null, host: DeviceEvidence | undefined, read: () => T): Promise<T> {
+    if (account !== this.accountId || !host || !identifier(projectId) || (manuscriptId !== null && !identifier(manuscriptId)))
+      throw new ResearchToolError("not_found_or_forbidden");
+    return this.withProjectGrants({method:"GET",path:`/api/research-projects/${projectId}/integrity-check`}, this.citedHoldings(projectId,manuscriptId), host, read);
+  }
+
   async readAgentProject<T>(account: string, projectId: string, manuscriptId: string | null,
     host: DeviceEvidence | undefined, read: () => T, graph?: Record<string, unknown>): Promise<T> {
     if (account !== this.accountId || !host || !identifier(projectId) || (manuscriptId !== null && !identifier(manuscriptId)))
@@ -545,9 +576,13 @@ export class DeviceReaderRepository extends SqliteWorkspaceRepository {
         if (!known.has(JSON.stringify([citation.libraryId,citation.resourceId,citation.sourceId]))) targets.push(citation);
       }
     }
+    return this.withProjectGrants(request,targets,host,read);
+  }
+
+  private async withProjectGrants<T>(request: DeviceRequest, targets: ProjectTarget[], host: DeviceEvidence, read: () => T): Promise<T> {
     const grants: (ReaderGrant | HoldingProof)[] = [];
     for (let offset=0; offset<targets.length; offset+=150) {
-      const batch = await host(account,"project_grants",targets.slice(offset,offset+150));
+      const batch = await host(this.accountId,"project_grants",targets.slice(offset,offset+150));
       if (!Array.isArray(batch)) throw new ResearchToolError("not_found_or_forbidden");
       grants.push(...batch);
     }
@@ -707,14 +742,16 @@ export class DeviceReaderRepository extends SqliteWorkspaceRepository {
       const {resourceId,sourceId,artifactId,artifactVersionId}=entry.source;
       const {libraryId,title,expiresAt}=entry;
       const source={resourceId,sourceId,artifactId,artifactVersionId};
-      const counts = replay ? null : entry.coverage;
-      if (counts === null) return {source,libraryId,title,expiresAt,offline:entry.offline===true,coverage:null};
+      const counts = replay ? null : entry.coverage, local = entry.device;
+      const readable = !replay && Number.isSafeInteger(local?.pageCount) && Number.isSafeInteger(local.readable) && local.readable>=0 && local.readable<=local.pageCount
+        ? {device:{pageCount:local.pageCount as number,readable:local.readable as number}} : {};
+      if (counts === null) return {source,libraryId,title,expiresAt,offline:entry.offline===true,coverage:null,...readable};
       const {pageCount,nativeTextPages,sharedOcrPages,coveredPages}=counts ?? {};
       if (entry.offline !== false || ![nativeTextPages,sharedOcrPages,coveredPages].every(n=>Number.isSafeInteger(n) && n>=0) ||
         (pageCount !== null && (!Number.isSafeInteger(pageCount) || pageCount < coveredPages)) ||
         coveredPages < Math.max(nativeTextPages,sharedOcrPages) || coveredPages > nativeTextPages+sharedOcrPages)
         throw new ResearchToolError("context_unavailable");
-      return {source,libraryId,title,expiresAt,offline:false,coverage:{pageCount,nativeTextPages,sharedOcrPages,coveredPages}};
+      return {source,libraryId,title,expiresAt,offline:false,coverage:{pageCount,nativeTextPages,sharedOcrPages,coveredPages},...readable};
     });
   }
   async readAgentProjectLink<T>(account: string, ids: string[], host: DeviceEvidence | undefined, read: () => T) {

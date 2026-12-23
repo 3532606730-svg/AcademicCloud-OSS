@@ -39,11 +39,17 @@ export interface OcrEnginePageRequest {
 /** Original-page bounds in ten-thousandths. The optional fifth entry is the selected top-to-bottom cell count. */
 export type ReaderOcrRegion = [number, number, number, number] | [number, number, number, number, number];
 
+/** `service:<id>` names an online service of the account (ocr-services.ts). Everything else reads on this computer. */
+export type DesktopOcrEngineChoice = "auto" | "windows" | `service:${string}`;
+const SERVICE_CHOICE = /^service:([A-Za-z0-9_-]{1,140})$/u;
+export const ocrServiceChoice = (id: string): `service:${string}` => `service:${id}`;
+export const chosenOcrService = (engine: unknown): string | null => typeof engine === "string" ? SERVICE_CHOICE.exec(engine)?.[1] ?? null : null;
+
 /** User constraints on a run. Actual page languages and engines belong to the result. */
 export interface DesktopOcrStrategy {
   version: 1;
   language: string;
-  engine: "auto" | "windows";
+  engine: DesktopOcrEngineChoice;
   layout: "auto" | "horizontal" | "vertical";
   direction: "auto" | "ltr" | "rtl" | "ttb";
   scope: "page" | "region" | "missing" | "all";
@@ -92,7 +98,7 @@ export function desktopOcrStrategy(input: unknown, scope: DesktopOcrStrategy["sc
   const { version, scope: requested, language, engine, layout, direction } = value as DesktopOcrStrategy;
   if (version !== 1 || (requested !== scope && !(scope === "missing" && requested === "all")) ||
       !desktopOcrLanguage(language) ||
-      !["auto", "windows"].includes(engine) || !["auto", "horizontal", "vertical"].includes(layout) ||
+      (!["auto", "windows"].includes(engine) && !chosenOcrService(engine)) || !["auto", "horizontal", "vertical"].includes(layout) ||
       !["auto", "ltr", "rtl", "ttb"].includes(direction)) return null;
   return { version, scope: requested, language, engine, layout, direction };
 }

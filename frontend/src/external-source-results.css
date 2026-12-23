@@ -28,8 +28,8 @@
 .external-source-group { min-width: 0; max-width: 100%; padding: 8px 0; border-bottom: 1px solid var(--border, #d7dde5); }
 .external-source-heading { margin-bottom: 6px; }
 .external-source-status { padding: 2px 6px; border: 1px solid var(--border, #cfd5de); border-radius: 3px; font-size: 12px; overflow-wrap: anywhere; }
-.external-source-status[data-status=ok] { color: var(--success, #286244); background: #edf6f0; }
-.external-source-status:not([data-status=ok]):not([data-status=no_results]):not([data-status=cancelled]) { color: #7b511c; background: #fff7e9; }
+.external-source-status[data-status=ok] { color: var(--success, #286244); background: var(--theme-subtle); }
+.external-source-status:not([data-status=ok]):not([data-status=no_results]):not([data-status=cancelled]) { color: var(--theme-warning); background: var(--theme-warning-soft); }
 .external-source-count { color: var(--text-secondary, #535c6b); font-size: 12px; }
 .external-source-provenance { margin: 0 0 4px; text-align: start; font-size: 12px; color: var(--text-secondary, #535c6b); }
 .external-source-provenance span { margin-inline-start: 8px; }

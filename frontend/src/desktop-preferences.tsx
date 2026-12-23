@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { preferenceSection, preferenceSections, type PreferenceSection } from "../../desktop/src/workstation-commands.mjs";
+import { AiConnections } from "./ai-connections.tsx";
 import { AiSettingsDialog } from "./ai-settings.tsx";
 import { DesktopUpdate } from "./desktop-update.tsx";
 import { DesktopSetup } from "./desktop-setup.tsx";
@@ -11,6 +12,10 @@ import { desktopHost, type DesktopCacheIntegrity, type DesktopDiagnosticEntry } 
 import { desktopCitationStyle, desktopSettingsChanged, paletteShortcuts, preferenceTitle, useDesktopPreference, writeDesktopPreference } from "./desktop-preference-state.ts";
 import { DesktopWorkstationDialog } from "./desktop-workstation-panel.tsx";
 import { OcrConnectionDialog } from "./local-ocr-ui.tsx";
+import { ocrLanguageName, useOcrLanguages } from "./desktop-ocr-options.tsx";
+import { OcrServicesSettings } from "./ocr-services-settings.tsx";
+import type { ModelRegistryApi } from "./ai-gateway-api.ts";
+import type { LocalOcrApi } from "./local-ocr-api.ts";
 import { CloudIcon } from "./icons.tsx";
 import { useModalDialog } from "./use-modal-dialog.ts";
 import { useTheme } from "./theme.tsx";
@@ -93,17 +98,17 @@ export function DesktopPreferences({ injectedApi }: { injectedApi: AcademicCloud
     setCommandError(false);
     void bridge.run(id).then(accepted => { if (!accepted) setCommandError(true); }, () => setCommandError(true));
   };
-  const advanced = section === "advanced" || section === "compute" || section === "ocr";
+  const advanced = section === "advanced" || section === "compute";
   const category = advanced ? "advanced" : section;
-  const settingSection = section === "compute" || section === "storage" || section === "advanced" || section === "ocr" || section === "export" ? section : null;
-  const announceAiChange = () => {
+  const settingSection = section === "compute" || section === "storage" || section === "advanced" || section === "export" ? section : null;
+  const announceChange = () => {
     try { localStorage.setItem(desktopSettingsChanged, crypto.randomUUID()); } catch { /* The next settings read still uses Core. */ }
   };
   return <div className="desktop-preferences">
     <aside className="desktop-pref-sidebar">
       <div className="desktop-pref-brand"><CloudIcon size={26} /><strong>AcademicCloud</strong></div>
       <nav aria-label={tr("偏好设置分类", "Preferences categories")}>
-        {preferenceSections.filter(([id]) => id !== "ocr" && id !== "compute").map(([id, cn, en]) => <button key={id} type="button"
+        {preferenceSections.filter(([id]) => id !== "compute").map(([id, cn, en]) => <button key={id} type="button"
           aria-current={category === id ? "page" : undefined} onClick={() => select(id)}>{zh ? cn : en}</button>)}
       </nav>
       {info && <small className="desktop-pref-version">Desktop {info.version}</small>}
@@ -111,7 +116,7 @@ export function DesktopPreferences({ injectedApi }: { injectedApi: AcademicCloud
     <main className="desktop-pref-main" ref={main} aria-labelledby="desktop-pref-heading">
       <h1 id="desktop-pref-heading" tabIndex={-1} ref={heading}>{preferenceTitle(category, zh)}</h1>
       {advanced && <nav className="desktop-pref-advanced" aria-label={tr("高级设置", "Advanced settings")}>
-        {(["advanced", "ocr", "compute"] as const).map(id => <button key={id} type="button" aria-current={section === id ? "page" : undefined}
+        {(["advanced", "compute"] as const).map(id => <button key={id} type="button" aria-current={section === id ? "page" : undefined}
           onClick={() => select(id)}>{id === "advanced" ? tr("连接与诊断", "Connection and diagnostics") : preferenceTitle(id, zh)}</button>)}
       </nav>}
       {commandError && <p role="alert">{tr("工作台暂未响应，请重试。", "The workstation did not respond. Try again.")}</p>}
@@ -119,7 +124,7 @@ export function DesktopPreferences({ injectedApi }: { injectedApi: AcademicCloud
         {account ? <>
           <dl className="desktop-pref-facts"><dt>{tr("已登录", "Signed in")}</dt><dd>{account.loginName}</dd>
             <dt>{tr("账户角色", "Account role")}</dt><dd>{account.role === "owner" ? tr("所有者", "Owner") : tr("成员", "Member")}</dd>
-            {info && <><dt>{tr("云端工作台", "Cloud workstation")}</dt><dd>{info.origin}</dd></>}
+            {info && <><dt>{tr("服务器", "Cloud workstation")}</dt><dd>{info.origin}</dd></>}
           </dl>
           <div className="desktop-pref-actions">
             {account.role === "owner" && <button type="button" className="button" onClick={() => run("account-manage")}>{tr("管理账户与成员", "Manage accounts and members")}</button>}
@@ -127,30 +132,24 @@ export function DesktopPreferences({ injectedApi }: { injectedApi: AcademicCloud
           </div>
         </> : needsAccount}
       </div>}
-      {section === "appearance" && account && <DesktopSetup key={account.id} api={api} host={host} select={select} />}
       {section === "appearance" && <Appearance zoom={bridge.zoom} />}
       {section === "ai" && !account && needsAccount}
       {section === "ai" && account && !api.aiGateway && <p>{tr("此服务器未启用模型设置。", "Model settings are unavailable on this server.")}</p>}
       {hasOpenedAi && account && api.aiGateway && <div hidden={section !== "ai"}>
-        <AiSettingsDialog embedded api={api.aiGateway} accountId={account.id} onClose={noAction} onChanged={announceAiChange} />
+        {api.aiGateway.registry && host.deviceSettings ? <AiConnections key={account.id} api={api.aiGateway} registry={api.aiGateway.registry} budget={host.deviceSettings.budget} onChanged={announceChange}
+          advanced={changed => <AiSettingsDialog embedded api={api.aiGateway!} accountId={account.id} onClose={noAction} onChanged={changed} />} />
+          : <AiSettingsDialog embedded api={api.aiGateway} accountId={account.id} onClose={noAction} onChanged={announceChange} />}
       </div>}
-      {section === "ocr" && account && api.localOcr && <div className="desktop-pref-card">
-        <h2>{tr("识别服务", "Recognition services")}</h2>
-        <OcrConnectionDialog api={api.localOcr} accountId={account.id} returnFocus={null} onClose={noAction} embedded />
-        <button type="button" className="button" onClick={() => select("ai")}>{tr("管理 DeepSeek 连接", "Manage DeepSeek connection")}</button>
-      </div>}
+      {section === "ocr" && !account && needsAccount}
+      {section === "ocr" && account && api.localOcr && <TextRecognition key={account.id} api={api.localOcr} registry={api.aiGateway?.registry} accountId={account.id}
+        host={host} zh={zh} select={select} onChanged={announceChange} />}
       {section === "shortcuts" && <Shortcuts />}
       {section === "export" && <DocumentSettings run={run} accountId={account?.id} />}
-      {section === "storage" && account && <div className="desktop-pref-card">
-        <h2>{tr("下载目录", "Download folder")}</h2>
-        <LocalLibraryFolder key={account.id} accountId={account.id} />
-        <button type="button" className="button" onClick={() => run("sync-status")}>{tr("查看同步与冲突", "View sync and conflicts")}</button>
-      </div>}
       {section === "advanced" && <div className="desktop-pref-card">
         <h2>{tr("服务连接", "Service connection")}</h2>
-        <p role="status">{session.status === "ready" ? tr("Core 已响应，账户会话有效。", "Core responded and your session is valid.")
-          : session.status === "error" ? unauthenticated ? tr("Core 已响应，请登录后继续。", "Core responded. Sign in to continue.")
-            : describeError(session.error, language) : tr("正在检查 Core…", "Checking Core…")}</p>
+        <p role="status">{session.status === "ready" ? tr("已连上，登录有效。", "Core responded and your session is valid.")
+          : session.status === "error" ? unauthenticated ? tr("已连上，请登录后继续。", "Core responded. Sign in to continue.")
+            : describeError(session.error, language) : tr("正在检查…", "Checking Core…")}</p>
         <button type="button" className="button" disabled={session.status === "loading"} onClick={() => {
           setSession({ status: "loading" }); setSessionRevision(value => value + 1);
         }}>{tr("重新检查连接", "Check connection again")}</button>
@@ -162,19 +161,42 @@ export function DesktopPreferences({ injectedApi }: { injectedApi: AcademicCloud
         onClose={noAction} onOpenCachedPage={target => {
           void bridge.openPage(target).then(accepted => { if (!accepted) setCommandError(true); }, () => setCommandError(true));
         }} onOpenOffline={section === "storage" ? () => run("desktop-offline") : undefined} />}
+      {section === "storage" && account && <div className="desktop-pref-card">
+        <h2>{tr("下载目录", "Download folder")}</h2>
+        <LocalLibraryFolder key={account.id} accountId={account.id} />
+        <button type="button" className="button" onClick={() => run("sync-status")}>{tr("查看同步与冲突", "View sync and conflicts")}</button>
+      </div>}
       {section === "advanced" && account && bridge.diagnostics && <SessionDiagnostics key={`diagnostics:${account.id}`}
         read={bridge.diagnostics} version={info?.version} sessionEpoch={sessionEpoch} />}
+      {section === "advanced" && account && <DesktopSetup key={account.id} api={api} host={host} select={select} />}
       {settingSection && !account && needsAccount}
       {section === "about" && <div className="desktop-pref-card">
         <h2>AcademicCloud Desktop</h2>
         <p>{tr("面向学术研究的文献、阅读与写作工作站。", "A workstation for scholarly libraries, reading and writing.")}</p>
         {info && <dl className="desktop-pref-facts"><dt>{tr("客户端版本", "Desktop version")}</dt><dd>{info.version}</dd>
           <dt>Electron</dt><dd>{info.electron}</dd></dl>}
-        <DesktopUpdate check={bridge.checkUpdate} install={bridge.installUpdate} zh={zh} />
+        <DesktopUpdate check={bridge.checkUpdate} install={bridge.installUpdate} download={bridge.downloadUpdate} zh={zh} />
         <a href="https://github.com/electron/electron/blob/main/LICENSE" target="_blank" rel="noreferrer">{tr("Electron 开源许可证", "Electron open-source license")}</a>
       </div>}
     </main>
   </div>;
+}
+
+function TextRecognition({ api, registry, accountId, host, zh, select, onChanged }: { api: LocalOcrApi; registry: ModelRegistryApi | undefined; accountId: string;
+  host: NonNullable<ReturnType<typeof desktopHost>>; zh: boolean; select(section: PreferenceSection): void; onChanged(): void }) {
+  const { languages } = useOcrLanguages(host.compute, true);
+  return <>
+    {api.services && <OcrServicesSettings api={api.services} registry={registry} accountId={accountId} onChanged={onChanged} onAiSettings={() => select("ai")}
+      languages={languages && [...new Set(languages.map(tag => ocrLanguageName(tag.split("-")[0], zh)))].join(zh ? "、" : ", ")} />}
+    <section className="settings-section">
+      <h2>{zh ? "一次识别多份文献" : "Several documents at once"}</h2>
+      <p className="settings-lead">{zh ? "已经下载到本机的 PDF 可以排队识别，关掉窗口也会继续。" : "PDFs saved on this computer can be read one after another, also while the window is closed."}{" "}
+        <button type="button" className="settings-link" onClick={() => select("storage")}>{zh ? "打开已下载的文献" : "Open saved documents"}</button></p>
+      <details className="settings-more"><summary>{zh ? "用另一台电脑识别（需要自己安装识别程序）" : "Use another computer (requires your own recognition software)"}</summary>
+        <OcrConnectionDialog api={api} accountId={accountId} returnFocus={null} onClose={noAction} embedded />
+      </details>
+    </section>
+  </>;
 }
 
 function OriginalIntegrity({ check, onStorage }: { check(): Promise<DesktopCacheIntegrity>; onStorage(): void }) {
@@ -203,7 +225,7 @@ function OriginalIntegrity({ check, onStorage }: { check(): Promise<DesktopCache
     }[state];
   return <section className="desktop-pref-card" aria-labelledby="desktop-integrity-heading">
     <h2 id="desktop-integrity-heading">{zh ? "本机 PDF 完整性" : "Local PDF integrity"}</h2>
-    <p className="desktop-pref-description">{zh ? "核对仍获离线授权的 PDF 副本。" : "Verify cached PDF copies with current offline access."}</p>
+    <p className="desktop-pref-description">{zh ? "检查已下载的 PDF 有没有损坏。" : "Verify cached PDF copies with current offline access."}</p>
     <div className="desktop-pref-actions">
       <button type="button" className="button" disabled={state === "checking"} onClick={() => void inspect()}>
         {zh ? "检查本机 PDF" : "Check local PDFs"}
@@ -276,7 +298,7 @@ function SessionDiagnostics({ read, version, sessionEpoch }: {
   }
 
   return <section className="desktop-pref-card desktop-diagnostics" aria-labelledby="desktop-diagnostics-heading">
-    <h2 id="desktop-diagnostics-heading">{zh ? "本会话诊断" : "Session diagnostics"}</h2>
+    <h2 id="desktop-diagnostics-heading">{zh ? "出错记录" : "Session diagnostics"}</h2>
     <div className="desktop-pref-actions">
       <button type="button" className="button" disabled={data.state === "loading"} onClick={() => void refresh()}>
         {data.state === "idle" ? (zh ? "查看记录" : "View events") : (zh ? "刷新记录" : "Refresh events")}

@@ -34,7 +34,7 @@ function sectionTargets(state: EditorState, zh: boolean) {
     const section = node.attrs.section;
     if (section) number++;
     targets.push({ pos, previous, section, label: section ? (zh ? `第 ${number} 节` : `Section ${number}`)
-      : (zh ? `分页符 · 第 ${index + 1} 块` : `Page break · Block ${index + 1}`) });
+      : (zh ? `分页符 · 第 ${index + 1} 段` : `Page break · Paragraph ${index + 1}`) });
     if ((section && pos <= state.selection.from) || pos === state.selection.from) active = targets.length - 1;
     if (section) previous = resolveSectionSettings(previous, section);
   });

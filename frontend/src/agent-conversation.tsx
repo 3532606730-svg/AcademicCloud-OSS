@@ -1,11 +1,12 @@
 import { describeRunFailureDetail, FAILURE, FailureReference, manuscriptProposalFailure, submittedOperations } from "./agent-failure.tsx";
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { HistoricalTaskStatus } from "./shared-project-tasks.tsx";
 import { deviceTextLabel } from "./device-text-receipt.ts";
 import { DEVICE_PAGE_OCR_ANSWER_MS, lastToolFailure } from "../../backend/src/research-agent/contracts.ts";
 import { ApiError, type AcademicCloudApi } from "./api.ts";
 import { browserSessionStorage } from "./assistant-session.ts";
 import { AgentDecisionCard } from "./agent-decision-card.tsx";
+import { isOwnWriting } from "./direct-writing.ts";
 import { AnswerMarkdown } from "./answer-markdown.tsx";
 import { AgentModelActivity, AgentModelReasoning, HistoricalActivity } from "./agent-model-reasoning.tsx";
 import { AgentToolTrace, AgentTurnView } from "./agent-turn-view.tsx";
@@ -450,7 +451,7 @@ const READER_FAILURE = {
  * One account's dock conversation: the messages Core recorded, the run being followed (with its draft and tool trace), and the decisions it
  * waits for. It renders no local transcript of its own, so a reload shows exactly what Core holds.
  */
-export function AgentConversation({ dock, api, wordContext, visible = true, separateTaskDetails = false, showTranscript = true, onCancel, onResume, onDecide, onPageRetry, onOpenVerifiedPage, onReviewDeviceText, onOpenDiscussionPage, onOpenSource, onOpenSettings }: {
+export function AgentConversation({ dock, api, wordContext, visible = true, separateTaskDetails = false, showTranscript = true, onCancel, onResume, onDecide, directWriting = false, onOpenHistory, onPageRetry, onOpenVerifiedPage, onReviewDeviceText, onOpenDiscussionPage, onOpenSource, onOpenSettings }: {
   dock: ReturnType<typeof useAgentSession>;
   wordContext?:import("./assistant-context.tsx").AssistantContextData;
   visible?: boolean;
@@ -459,6 +460,8 @@ export function AgentConversation({ dock, api, wordContext, visible = true, sepa
   api?: AcademicCloudApi;
   onCancel?: (runId: string, revision: number) => void; onResume?: (runId: string, revision: number) => void;
   onDecide?: (decision: AgentDecision, accept: boolean) => void; onPageRetry?: () => void;
+  /** The researcher lets the assistant write into the own drafts and notes without a question for each change. */
+  directWriting?: boolean; onOpenHistory?: (() => void) | undefined;
   onOpenVerifiedPage?: (runId: string) => void;
   onReviewDeviceText?: (runId: string) => void;
   onOpenDiscussionPage?: (runId: string) => void;
@@ -467,6 +470,13 @@ export function AgentConversation({ dock, api, wordContext, visible = true, sepa
   const { language } = useLanguage();
   const text = (cn: string, en: string) => language === "zh-CN" ? cn : en;
   const state = dock.state;
+  const [approved, setApproved] = useState<{ runId: string; approvalId: string }[]>([]); // Approvals given by the setting; one that failed returns as a card.
+  const written = approved.filter(item => item.runId === state?.run?.runId).map(item => item.approvalId);
+  const automatic = !!(directWriting && visible && onDecide && !dock.busy && !dock.error && state?.run && WAITING.has(state.run.status));
+  const nextWriting = automatic ? dock.decisions.find(decision => decision.proposal.runId === state!.run!.runId && isOwnWriting(decision) &&
+    state!.run!.pendingApprovalIds.includes(decision.approvalId) && !written.includes(decision.approvalId)) : undefined;
+  const write = useEffectEvent((decision: AgentDecision) => { setApproved(items => [...items, { runId: decision.proposal.runId, approvalId: decision.approvalId }]); onDecide?.(decision, true); });
+  useEffect(() => { if (nextWriting) write(nextWriting); }, [nextWriting?.approvalId]);
   const upgrade = upgradeFailure(dock.error);
   if (!state && upgrade) return <p className="agent-dock-error" role="alert">{text(...FAILURE[upgrade]!)}</p>;
   if (!state) return dock.error ? <p className="agent-dock-error" role="alert">{text("无法打开会话。请检查连接后重试。", "Could not open the conversation. Check your connection and try again.")}</p>
@@ -614,7 +624,9 @@ export function AgentConversation({ dock, api, wordContext, visible = true, sepa
     {dock.catalogueCommit?.runId === run?.runId && dock.catalogueCommit && <p className="agent-dock-note" role="status">
       {text("已确认并写入书目元数据。", "Confirmed and saved catalogue metadata.")}
     </p>}
-    {decisions.filter((decision) => !decision.clientExecution || decision.deviceOnly).map((decision) =>
+    {written.length > 0 && !dock.error && <p className="agent-dock-note agent-written" role="status">{text(`已直接写入 ${written.length} 处。`, written.length === 1 ? "Wrote 1 change." : `Wrote ${written.length} changes.`)}
+      {onOpenHistory && <button type="button" onClick={onOpenHistory}>{text("查看与撤销", "Review and undo")}</button>}</p>}
+    {decisions.filter((decision) => (!decision.clientExecution || decision.deviceOnly) && (dock.error || !directWriting || !isOwnWriting(decision))).map((decision) =>
       <AgentDecisionCard key={decision.approvalId} decision={decision} busy={dock.busy}
         {...(visible && wordContext && {wordContext})}
         onConfirm={onDecide && (!decision.deviceOnly || desktopHost()?.compute?.runApprovedOcr) ? (value) => onDecide(value, true) : undefined}

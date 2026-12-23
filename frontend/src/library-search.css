@@ -57,9 +57,12 @@
 .library-saved-views__save label { display: grid; gap: 6px; flex: 1 1 150px; }
 .library-saved-views__save input { width: 100%; min-height: 44px; margin: 0; }
 .research-inbox-item { padding-block: 6px; border-bottom: 1px solid var(--line); }
-.research-inbox-drop { padding: 8px 10px; margin-bottom: 8px; border: 1px dashed var(--line); border-radius: 6px; }
-.research-inbox-drop label { display: grid; gap: 6px; min-width: 0; }
-.research-inbox-drop input { max-width: 100%; }
+.research-inbox-drop { position: relative; margin-bottom: 10px; border: 1px dashed var(--theme-border-strong); border-radius: 8px; background: var(--theme-subtle); }
+.research-inbox-drop:hover { background: var(--theme-hover); }
+.research-inbox-drop:focus-within { outline: 2px solid var(--theme-focus); outline-offset: 1px; }
+.research-inbox-drop label { display: grid; justify-items: center; gap: 4px; min-width: 0; padding: 26px 18px; text-align: center; cursor: pointer; }
+.research-inbox-drop small { color: var(--theme-text-muted); font-size: 12px; font-weight: 400; }
+.research-inbox-drop input { position: absolute; width: 1px; height: 1px; min-height: 0; padding: 0; opacity: 0; }
 .research-inbox-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
 .research-inbox-actions label { min-width: 0; max-width: 100%; }
 .research-inbox-actions select { max-width: 100%; }

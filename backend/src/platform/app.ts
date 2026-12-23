@@ -235,6 +235,7 @@ export interface CreateAppOptions {
   localOcr?: { service: LocalOcrService; retention?: DesktopOcrRetention; contributions?: import("../local-ocr/contributions.js").OcrContributions };
   aiGateway?: { service: AiGatewayService };
   aiModelRegistry?: { service: ModelProviderRegistryService };
+  ocrServices?: { service: import("../ocr-services/service.js").OcrServicesService };
   aiConnection?: { service: AiConnectionService };
   aiProbes?: { service: AiProbeService };
   aiExecution?: { service: AiExecutionService };

@@ -311,7 +311,7 @@ function finish(lines, frame, engine, attempts, reasons, strategy) {
   const vertical = lines.filter(line => line.vertical).length;
   const layout = !lines.length ? "unknown" : vertical === lines.length ? "vertical" : vertical ? "mixed"
     : lines.some(line => line.column !== undefined) ? "columns" : "horizontal";
-  if (!lines.length) reasons.add("low_signal");
+  if (!lines.length && !strategy.service) reasons.add("low_signal");
   if (strategy.layout === "vertical" && !vertical || strategy.direction === "ttb" && !vertical) reasons.add("layout_uncertain");
   let text = "", truncated = false;
   const regions = [], lineBoxes = [], languages = new Set();
@@ -327,22 +327,23 @@ function finish(lines, frame, engine, attempts, reasons, strategy) {
       : ["Arab", "Hebr"].includes(script) ? "rtl" : script.startsWith("Z") ? "unknown" : "ltr";
     const position = { ...line.box, start, end: text.length };
     if (line.located) lineBoxes.push(position);
-    else if (!strategy.cells) reasons.add("missing_geometry");
+    else if (!strategy.cells && !strategy.service) reasons.add("missing_geometry");
     if (line.weak) reasons.add("low_signal");
-    if (language === "und" && script !== "Zyyy") reasons.add("language_uncertain");
+    const unlabelled = language === "und" && script !== "Zyyy" && !strategy.service;
+    if (unlabelled) reasons.add("language_uncertain");
     // A language score can pick a display reading, but cannot break a
     // tie between equally supported transcriptions for review purposes.
     const disputed = line.conflicting || line.splitVote;
     if (disputed) reasons.add("conflicting_readings");
     if (language !== "und") languages.add(language);
-    regions.push({ ...position, source, script, language, direction, orientation, review: line.weak || !!disputed || line.truncated || value.length < line.text.length || language === "und" && script !== "Zyyy" });
+    regions.push({ ...position, source, script, language, direction, orientation, review: line.weak || !!disputed || line.truncated || value.length < line.text.length || unlabelled });
   }
   if (truncated) reasons.add("truncated");
   const { imageWidth, imageHeight, rotation } = frame;
   // Retain local labels even when they cover too little of the page to
   // support a page-wide conclusion. Count letters, not box or whitespace size.
   let known = 0, total = 0;
-  const uncertain = languages.size > 1 && uncertainSwitch(text, regions, lines);
+  const uncertain = languages.size > 1 && !strategy.service && uncertainSwitch(text, regions, lines);
   if (uncertain) {
     uncertain.review = true;
     reasons.add("language_uncertain");
@@ -359,6 +360,40 @@ function finish(lines, frame, engine, attempts, reasons, strategy) {
     ...(lines.some(line => line.pairedNotes) && { pairedNotes:true }),
     ...(lineBoxes.length && { geometry: { imageWidth, imageHeight, rotation, lineBoxes } }),
     analysis: { engine: "windows_media_ocr", languageModel: "franc@6.2.0", layout, orientation, attempts, regions, review: reasons.size > 0, reasons: [...reasons] } };
+}
+
+/**
+ * A page that a recognition service of the account has read (compute-contracts/ocr-services.ts). The local heuristics do not grade the
+ * service: what it leaves out, such as positions, stays unknown. Only a damaged, cut or suspiciously empty answer asks for a review.
+ */
+export async function serviceResult(page, frame, engine, readingOrder) {
+  await loadLanguageModel();
+  const { imageWidth, imageHeight } = frame;
+  const measured = page.lines.map(line => {
+    const info = inspect(line.text), count = [...info.key].length;
+    const width = line.box && line.box.width * imageWidth, height = line.box && line.box.height * imageHeight;
+    // The side of one character, if the text filled its box. A box no thicker than two of them holds a single line.
+    const single = line.box && Math.min(width, height) < 1.9 * Math.sqrt(width * height / Math.max(1, count));
+    return { line, info, count, single, upright: single && count > 1 && height > 1.6 * width, columnar: ["Hani", "Jpan", "Kore", "Mong"].includes(info.script) };
+  });
+  const weight = rows => rows.reduce((sum, row) => sum + row.count, 0);
+  // A block of several lines does not show its direction. It follows the clear lines of its page in scripts that can stand upright.
+  const singles = measured.filter(row => row.single && row.columnar);
+  const verticalPage = weight(singles.filter(row => row.upright)) * 2 > weight(singles) && singles.length > 0;
+  let lines = measured.map(({ line, info, single, upright, columnar }) => {
+    const vertical = line.vertical === true || (single ? upright : verticalPage && !!line.box && columnar);
+    // A model that lost its place repeats one character without end.
+    const damaged = /[\p{Co}\p{Cs}\uFFFD]|(\p{L})\1{11,}/u.test(info.key);
+    return { ...info, text: line.text, source: engine, box: line.box ?? full, orientation: 0, vertical, located: !!line.box, truncated: false, weak: damaged };
+  });
+  if (!page.ordered && lines.every(line => line.located)) lines = await order(lines, "auto", readingOrder, frame);
+  const reasons = new Set();
+  if (page.truncated) reasons.add("truncated");
+  if (!lines.length && await uncoveredInk(frame, [])) reasons.add("uncovered_ink");
+  const result = finish(lines, frame, { version: "1.0.0" }, 1, reasons, { layout: "auto", direction: "auto", service: true });
+  result.truncated ||= page.truncated;
+  result.engine = result.analysis.engine = engine;
+  return { ...result, modelVersion: page.model };
 }
 
 export function columnResult(column, language) {

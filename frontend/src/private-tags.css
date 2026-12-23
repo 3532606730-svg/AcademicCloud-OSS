@@ -4,12 +4,12 @@
 .private-resource-tags button, .private-resource-tags input { font: inherit; }
 .private-resource-tags button { min-height: 28px; max-width: 100%; border: 0; border-radius: 3px; background: transparent; color: inherit; padding: 4px 6px; cursor: pointer; }
 .private-resource-tags button:hover { background: var(--surface-hover, #e9edf3); }
-.private-resource-tags button:focus-visible, .private-resource-tags input:focus-visible { outline: 2px solid #2867b2; outline-offset: 1px; }
+.private-resource-tags button:focus-visible, .private-resource-tags input:focus-visible { outline: 2px solid var(--theme-focus, var(--wb-accent)); outline-offset: 1px; }
 .private-resource-tags button:disabled { cursor: default; opacity: .55; }
 .private-resource-tags ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 2px; }
 .private-resource-tags li { display: flex; align-items: center; flex-wrap: wrap; gap: 3px; min-width: 0; }
 .private-resource-tags li > :first-child { flex: 1; min-width: 0; text-align: start; overflow-wrap: anywhere; }
-.private-resource-tags li > button[aria-pressed="true"] { background: #dce9f9; color: #123b70; }
+.private-resource-tags li > button[aria-pressed="true"] { background: var(--wb-accent-soft); color: var(--wb-accent-ink); }
 .private-resource-tags li > :first-child span { padding-inline-start: 6px; color: var(--text-secondary, #535b67); }
 .private-resource-tags li > span:not(:first-child) { color: var(--text-secondary, #535b67); font-size: 11px; }
 .private-resource-tags form { display: grid; gap: 5px; margin-block: 8px; }
@@ -18,24 +18,29 @@
 .private-resource-tags form > button { justify-self: start; }
 .private-tags-archived { display: flex; align-items: center; gap: 4px; margin-block: 6px; }
 .private-tags-archived input { width: 14px; height: 14px; margin: 0; }
-.private-tag-leave, .private-resource-tags [role="alert"] { margin-block: 6px; padding: 7px; background: var(--surface-muted, #f0f3f7); border-inline-start: 2px solid #3b6ea7; overflow-wrap: anywhere; }
+.private-tag-leave, .private-resource-tags [role="alert"] { margin-block: 6px; padding: 7px; background: var(--surface-muted, #f0f3f7); border-inline-start: 2px solid var(--wb-accent); overflow-wrap: anywhere; }
 .private-tag-leave p, .private-resource-tags [role="alert"] p { margin: 0 0 5px; }
 .private-resource-tags--assign > header { margin-top: 8px; }
-.private-resource-tags--browse {
-  min-width: 0; padding: 12px 14px; border: 1px solid var(--wb-line, #d7dde4);
-  border-radius: var(--wb-radius, 6px); background: var(--wb-surface, white); color: var(--wb-text, #253145);
-}
-.private-resource-tags--browse header { gap: 8px; }
-.private-resource-tags--browse header h3 { margin: 0; font-size: 14px; }
-.private-resource-tags--browse[data-compact] ul { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.private-resource-tags--assign { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.private-resource-tags--assign > :is(header, p, div) { flex-basis: 100%; }
+.private-resource-tags--assign ul { display: contents; }
+.private-resource-tags--assign li > button { flex: none; min-height: 24px; padding: 2px 8px; border-radius: 4px; background: var(--wb-sunken); color: var(--wb-text-2); }
+.private-resource-tags--assign form.private-tag-new { display: block; margin: 0; }
+.private-resource-tags--assign form.private-tag-new input { width: 11em; min-height: 26px; padding: 2px 6px; border-color: transparent; background: transparent; }
+.private-resource-tags--assign form.private-tag-new input:is(:hover, :focus) { background: var(--wb-sunken); }
+.private-resource-tags--browse { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.private-resource-tags--browse:not([data-compact]) { display: block; padding: 12px 14px; border: 1px solid var(--wb-line); border-radius: var(--wb-radius-lg); }
+.private-resource-tags--browse header { gap: 8px; margin: 0; }
+.private-resource-tags--browse header h3 { margin: 0; color: var(--wb-text-2); font-size: 13px; font-weight: 500; }
+.private-resource-tags--browse[data-compact] ul { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; }
 .private-resource-tags--browse[data-compact] li { display: block; max-width: 100%; }
 .private-resource-tags--browse[data-compact] li > :first-child {
   display: inline-flex; align-items: baseline; gap: 5px; min-height: 24px; max-width: 100%; padding: 2px 7px;
-  border: 1px solid var(--wb-line, #d7dde4); border-radius: 6px; background: var(--wb-subtle, #f5f7fa); font-size: 12px;
+  border: 0; border-radius: 4px; color: var(--wb-text); background: var(--wb-sunken); font-size: 13px;
 }
 .private-resource-tags--browse[data-compact] li bdi { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .private-resource-tags--browse[data-compact] li > :first-child span { padding: 0; font-size: 11px; font-variant-numeric: tabular-nums; }
-.private-resource-tags--browse[data-compact] li > button[aria-pressed="true"] { color: var(--wb-accent-ink, #205583); border-color: var(--wb-accent, #4175aa); }
+.private-resource-tags--browse[data-compact] li > button[aria-pressed="true"] { color: var(--wb-accent-ink); background: var(--wb-accent-soft); }
 .workbench-collections .collection-empty-action, .private-tags-empty-action, .private-resource-tags--browse .private-tags-manage {
   display: block; width: fit-content; min-height: 24px; margin: 0; padding: 3px 0; border: 0;
   color: var(--wb-text-2, #536170); background: transparent; font: inherit; font-size: 12px; text-align: start; cursor: pointer;

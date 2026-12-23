@@ -111,7 +111,7 @@ export interface ManuscriptsApi {
       revision: number;
     },
   ): Promise<EvidenceCardView>;
-  listManuscripts(projectId?: string, signal?: AbortSignal): Promise<ManuscriptSummaryView[]>;
+  listManuscripts(projectId?: string, signal?: AbortSignal, includeArchived?: boolean): Promise<ManuscriptSummaryView[]>;
   getManuscript(manuscriptId: string, signal?: AbortSignal): Promise<ManuscriptDetailView>;
   createManuscript(
     projectId: string,
@@ -199,9 +199,9 @@ export function createManuscriptsApi(
       ),
     updateEvidence: (evidenceId, input) =>
       json<{ evidence: EvidenceCardView }>(`/api/evidence/${enc(evidenceId)}`, "PATCH", input).then((r) => r.evidence),
-    listManuscripts: (projectId, signal) =>
+    listManuscripts: (projectId, signal, includeArchived = false) =>
       request<{ manuscripts: ManuscriptSummaryView[] }>(
-        projectId ? `/api/manuscripts?projectId=${enc(projectId)}` : "/api/manuscripts",
+        "/api/manuscripts" + (projectId || includeArchived ? "?" + new URLSearchParams({ ...(projectId && { projectId }), ...(includeArchived && { includeArchived: "true" }) }) : ""),
         signal ? { signal } : {},
       ).then((r) => r.manuscripts),
     getManuscript: (manuscriptId, signal) =>

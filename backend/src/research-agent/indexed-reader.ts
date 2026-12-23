@@ -95,6 +95,7 @@ export function indexedTextRevision(pageTextId:string,textDigest:string,producer
   return "indexed:"+pageTextId+":"+textDigest+":"+encodeURIComponent(producerRevision);
 }
 type ReadCurrent={ input:IndexedPageReadInput; page:ResearchIndexedPage; text:string;start:number;end:number };
+export type ResearchPageRequest = Pick<IndexedPageReadInput,"source"|"physicalPage"|"pageTextId">;
 export interface WorkstationIndexedPage {
   cachedPdf?: {
     run<T>(account:string,library:string,source:SourceVersion,work:()=>T|Promise<T>):Promise<T>;
@@ -104,8 +105,11 @@ export interface WorkstationIndexedPage {
   search?<T>(account:string,input:import("../retrieval/indexed-passage-window.js").DevicePassageRequest,work:(window:import("../retrieval/indexed-passage-window.js").DevicePassageWindow)=>Promise<T>):Promise<T>;
   member?(account:string,library:string):Promise<boolean>;
   currentTitle?(account:string,library:string,source:SourceVersion,page:number): string | undefined;
-  current(account:string,library:string,source:SourceVersion,page:number): ResearchIndexedPage | null;
-  run<T>(account:string,source:SourceVersion,library:string,page:number,read:()=>T,onEmpty?:()=>T):Promise<T|null>;
+  /** With textId, the reading of that id: a page can have the Library's text and the researcher's own. */
+  current(account:string,library:string,source:SourceVersion,page:number,textId?:string): ResearchIndexedPage | null;
+  run<T>(account:string,source:SourceVersion,library:string,page:number,read:()=>T,onEmpty?:()=>T,textId?:string):Promise<T|null>;
+  /** Fetches the pages that `work` is about to open side by side. */
+  together?<T>(account:string,pages:readonly ResearchPageRequest[],work:()=>Promise<T>):Promise<T>;
 }
 function readerSearchScope(libraryId: string, source: SourceVersion): ResearchSearchScope {
   return { libraryId, projectId: null, collectionRevision: null, sources: [source], wholeSources: [source], selections: [] };
@@ -149,7 +153,8 @@ export class ResearchIndexedReader {
   private current(principal:ResearchAgentPrincipal,run:AgentRunState,input:IndexedPageReadInput,knownScope?:ResearchSearchScope,byteShare?:number,memo?:RecheckMemo):ReadCurrent {
     const scope=knownScope??this.scopeFor(principal,run,input.source,input.libraryId,memo);
     if(!scope||scope.libraryId!==input.libraryId||(scope.sources!==null&&!scope.sources.some(s=>sameResearchSource(s,input.source)))) fail("tool_not_allowed");
-    const remote = this.devicePage?.current(principal.accountId,input.libraryId,input.source,input.physicalPage);
+    const remote = this.devicePage?.current(principal.accountId,input.libraryId,input.source,input.physicalPage,input.pageTextId)
+      ?? this.devicePage?.current(principal.accountId,input.libraryId,input.source,input.physicalPage);
     const actual=remote ? input.source : once(memo,`actual:${input.libraryId}:${input.source.resourceId}`,()=>this.actualSource(principal,input.libraryId,input.source.resourceId));
     if(!sameResearchSource(actual,input.source)) fail("source_changed");
     once(memo,`correction:${actual.resourceId}:${actual.sourceId}:${input.physicalPage}`,()=>this.noCorrection(principal,actual,input.physicalPage));
@@ -250,7 +255,7 @@ export class ResearchIndexedReader {
     const {reader,navigation}=this.store.inRunTransaction(context,run=>run.envelope.workspace);
     if (!reader || !navigation.libraryId) fail("context_unavailable");
     return await this.devicePage.run(context.authenticatedAccountId,reader.source,navigation.libraryId,reader.physicalPage,
-      verify,()=>fail("context_unavailable")) ?? fail("context_unavailable");
+      verify,()=>fail("context_unavailable"),reader.selections[0]?.textRevision) ?? fail("context_unavailable");
   }
   /** Read the frozen page from current Core rows. UI readiness is advisory. */
   readCurrentPage(context: CoreExecutionContext, privateReader: ResearchSourceReader, selectionOnly = false): EvidenceRead | IndexedEvidenceRead {
@@ -353,8 +358,8 @@ export class ResearchIndexedReader {
       if (context.signal.aborted) fail("cancelled");
       const input = inputs[index];
       if (!input) return this.readBatch(context,inputs,mayReadDeviceSources);
-      if (device.current(principal.accountId,input.libraryId,input.source,input.physicalPage)) return bind(index+1);
-      const result = await device.run(principal.accountId,input.source,input.libraryId,input.physicalPage,()=>bind(index+1));
+      if (device.current(principal.accountId,input.libraryId,input.source,input.physicalPage,input.pageTextId)) return bind(index+1);
+      const result = await device.run(principal.accountId,input.source,input.libraryId,input.physicalPage,()=>bind(index+1),undefined,input.pageTextId);
       return result ?? fail(input.pageTextId ? "source_changed" : "context_unavailable");
     };
     return bind(0);
@@ -398,14 +403,15 @@ export class ResearchIndexedReader {
       if (context.signal.aborted) fail("cancelled");
       const input = inputs[index];
       if (!input) return read();
-      if (!device || refused.has(index) || device.current(principal.accountId,input.libraryId,input.source,input.physicalPage)) return bind(index+1);
+      if (!device || refused.has(index) || device.current(principal.accountId,input.libraryId,input.source,input.physicalPage,input.pageTextId)) return bind(index+1);
       const skip = (gap?: PageGap) => {
         refuse(index,new ResearchIndexedReadError(input.pageTextId ? "source_changed" : "context_unavailable",undefined,input.pageTextId ? undefined : gap));
         return bind(index+1);
       };
-      return await device.run(principal.accountId,input.source,input.libraryId,input.physicalPage,()=>bind(index+1),()=>skip("no_text")) ?? skip();
+      return await device.run(principal.accountId,input.source,input.libraryId,input.physicalPage,()=>bind(index+1),()=>skip("no_text"),input.pageTextId) ?? skip();
     };
-    const reads = await bind(0), missing = [...refused].sort(([a],[b])=>a-b);
+    const wanted = inputs.filter((_,index)=>!refused.has(index));
+    const reads = await (device?.together ? device.together(principal.accountId,wanted,()=>bind(0)) : bind(0)), missing = [...refused].sort(([a],[b])=>a-b);
     if (!reads.length && !missing.some(([,{reason}])=>PAGE_STATES.has(reason))) throw missing[0]![1].error;
     return { reads, unavailable: missing.map(([index,{reason}])=>({ sourceId:inputs[index]!.source.sourceId, page:inputs[index]!.physicalPage, reason })) };
   }

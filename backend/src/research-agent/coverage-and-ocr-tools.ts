@@ -76,6 +76,8 @@ function liveActor(persistence: Persistence, principal: ResearchAgentPrincipal):
 type DeviceCoverage = {
   libraryId: string; source: SourceVersion; title: string; expiresAt: number; offline: boolean;
   coverage: {pageCount:number|null; nativeTextPages:number; sharedOcrPages:number; coveredPages:number} | null;
+  /** Pages of the copy on this computer that have text, from its text layer or from recognition here. */
+  device?: {pageCount:number; readable:number};
 };
 export type DeviceCoverageRead = (account:string,ids:string[],replay:boolean,signal:AbortSignal)=>Promise<DeviceCoverage[]>;
 
@@ -250,7 +252,7 @@ export function createCoverageAndOcrTools(services: CoverageAndOcrToolServices, 
       if (!device.permitted(run)) throw new ResearchToolError("tool_not_allowed");
       if (grants.length!==ids.length)
         throw new ResearchToolError("source_changed");
-      return grants.map(({source,libraryId,title,expiresAt,coverage,offline},i)=>{
+      return grants.map(({source,libraryId,title,expiresAt,coverage,offline,device:local},i)=>{
         if (source.resourceId!==ids[i]) throw new ResearchToolError("not_found_or_forbidden");
         checkDeviceEdition(context,run,{source,libraryId,expiresAt});
         verifyCoverageEdition(previous,ids.length,i,{source,libraryId});
@@ -259,7 +261,8 @@ export function createCoverageAndOcrTools(services: CoverageAndOcrToolServices, 
           sharedIndex:offline ? "offline" : !coverage ? "unavailable" : "checked",
           pageCount,nativeTextPages:coverage?.nativeTextPages ?? null,sharedOcrPages:coverage?.sharedOcrPages ?? null,coveredPages,
           uncoveredPages:pageCount!==null && coveredPages!==null ? pageCount-coveredPages : null,
-          coverageRatio:pageCount && coveredPages!==null ? Number((coveredPages/pageCount).toFixed(4)) : null};
+          coverageRatio:pageCount && coveredPages!==null ? Number((coveredPages/pageCount).toFixed(4)) : null,
+          ...(local && {onThisComputer:{pageCount:local.pageCount,readablePages:local.readable}})};
       });
     });
   }
@@ -273,7 +276,7 @@ export function createCoverageAndOcrTools(services: CoverageAndOcrToolServices, 
       requiredPermissions: device ? ["source:read"] : ["source:read", "own_private_ocr"],
       timeoutMs: 15_000,
       maxOutputBytes: 262_144,
-      description: device ? "Check shared index coverage for authorized Library PDFs by resourceIds. Counts cover indexed text, not all readable pages. Unknown counts or zero indexed pages do not establish that a PDF needs OCR. Read the requested pages to verify. Private OCR, duplicates and prices are not measured." :
+      description: device ? "Check how much text Library PDFs have, by resourceIds. The counts cover the Library's shared index. onThisComputer counts the pages of the local copy that can be read because of a text layer or recognition on this computer. When it is missing, unknown or zero shared counts do not establish that a PDF needs OCR: read the requested pages to verify. Duplicates and prices are not measured." :
         "Inspect factual text coverage, file identity (size and exact checksum to distinguish same-title multi-volume works from true duplicates), " +
         "and upfront DeepSeek Cloud OCR cost/eligibility for 1 to 50 authorized PDF resourceIds. " +
         "Use this before deciding whether a PDF lacks usable text or needs OCR (never infer missing text from search zero-hits or ocr_waiting alone).",

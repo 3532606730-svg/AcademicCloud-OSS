@@ -12,7 +12,7 @@ import type { ResearchSourceAccountCreateInput, ResearchSourceAccountUpdateInput
 import { RESEARCH_SOURCE_TEMPLATES } from "./templates.js";
 import type { ResearchSourceDocumentInput } from "./public-contracts.js";
 import type { ResearchSourcesRuntime } from "./runtime.js";
-import { findGlobalAcademicDatabase, listGlobalAcademicDatabaseCatalog, type GlobalDatabaseCatalogEntry } from "./global-catalog.js";
+import { filterCatalog, findGlobalAcademicDatabase, listGlobalAcademicDatabaseCatalog, type CatalogFilter, type GlobalDatabaseCatalogEntry } from "./global-catalog.js";
 import type { FederatedAcademicSearchService, FederatedSearchInput, FederatedSearchResponse } from "./federated-search.js";
 import type { CbetaSearchMode } from "./cbeta.js";
 import { matchesCatalogDefinition } from "./catalog-identity.js";
@@ -75,20 +75,9 @@ export class ResearchSourcesService {
   getSharedManifests(): SharedSourceManifestService | undefined {
     return this.sharedManifests;
   }
-  catalog(filter?: { region?: GlobalDatabaseCatalogEntry["region"]; authModel?: string; query?: string }): GlobalDatabaseCatalogEntry[] {
-    const builtIn = listGlobalAcademicDatabaseCatalog(filter);
-    if (!this.sharedManifests) return builtIn;
-    const dynamic = this.sharedManifests.listActiveCatalogEntries().filter((entry) => {
-      if (filter?.region && entry.region !== filter.region) return false;
-      if (filter?.authModel && entry.authModel !== filter.authModel) return false;
-      if (filter?.query?.trim()) {
-        const q = filter.query.trim().toLowerCase();
-        const hay = `${entry.key} ${entry.name} ${entry.nativeName} ${entry.domain}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-    return [...builtIn, ...dynamic];
+  catalog(filter?: CatalogFilter): GlobalDatabaseCatalogEntry[] {
+    if (!this.sharedManifests) return listGlobalAcademicDatabaseCatalog(filter);
+    return filterCatalog([...listGlobalAcademicDatabaseCatalog(), ...this.sharedManifests.listActiveCatalogEntries()], filter);
   }
   activateCatalogEntry(accountId: string, key: string): { definition: ResearchSourceDefinitionView; account: ResearchSourceAccountView; created: boolean } {
     return this.persistence.runInTransaction(() => {

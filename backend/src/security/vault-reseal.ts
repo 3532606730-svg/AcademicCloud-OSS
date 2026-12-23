@@ -3,12 +3,13 @@ import { openSecret, sealSecret } from "./sealed-secret.js";
 import { VaultKeyringError, type VaultKeyring } from "./vault-keyring.js";
 
 /**
- * Stored credential domains and the authenticated data each vault binds (ServerAiCredentialVault, ServerSourceCredentialVault).
+ * Stored credential domains and the authenticated data each vault binds (ServerAiCredentialVault, ServerSourceCredentialVault, OcrServiceVault).
  * Re-sealing keeps that binding exactly; only the key version, nonce, ciphertext and tag change.
  */
 const DOMAINS = [
   { name: "ai", table: "ai_model_provider_credentials", subject: "provider_id", label: "academiccloud-ai-vault-v1" },
   { name: "researchSources", table: "research_source_credentials", subject: "source_account_id", label: "academiccloud-source-vault-v1" },
+  { name: "ocrServices", table: "ocr_service_credentials", subject: "service_id", label: "academiccloud-ocr-vault-v1" },
 ] as const;
 type Domain = (typeof DOMAINS)[number]["name"];
 interface Row { handle: string; account_id: string; subject: string; credential_revision: number; origin: string; key_version: string; nonce: Buffer; ciphertext: Buffer; tag: Buffer }
@@ -18,7 +19,7 @@ const rows = (database: SqliteDatabase, domain: (typeof DOMAINS)[number]) => dat
 
 /** Stored credentials per domain and key version. Reads no secret. */
 export function vaultKeyUsage(database: SqliteDatabase): Record<Domain, Record<string, number>> {
-  const usage = { ai: {}, researchSources: {} } as Record<Domain, Record<string, number>>;
+  const usage = Object.fromEntries(DOMAINS.map(({ name }) => [name, {}])) as Record<Domain, Record<string, number>>;
   for (const domain of DOMAINS) for (const row of database.prepare<[], { key_version: string; n: number }>(
     `SELECT key_version, count(*) AS n FROM ${domain.table} GROUP BY key_version ORDER BY key_version`).all()) usage[domain.name][row.key_version] = row.n;
   return usage;
@@ -30,7 +31,7 @@ export function vaultKeyUsage(database: SqliteDatabase): Record<Domain, Record<s
  */
 export function resealCredentials(database: SqliteDatabase, keyring: VaultKeyring): Record<Domain, { resealed: number; current: number }> {
   return database.transaction(() => {
-    const result = { ai: { resealed: 0, current: 0 }, researchSources: { resealed: 0, current: 0 } };
+    const result = Object.fromEntries(DOMAINS.map(({ name }) => [name, { resealed: 0, current: 0 }])) as Record<Domain, { resealed: number; current: number }>;
     for (const domain of DOMAINS) {
       const update = database.prepare<[string, Buffer, Buffer, Buffer, string, string]>(
         `UPDATE ${domain.table} SET key_version = ?, nonce = ?, ciphertext = ?, tag = ? WHERE handle = ? AND key_version = ?`);

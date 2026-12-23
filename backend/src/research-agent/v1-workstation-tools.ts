@@ -1,4 +1,3 @@
-import { disclosedPageMatch } from "./device-page-disclosure.js";
 import { operationLibrary } from "./catalogue-contract.js";
 import { RESEARCH_LIBRARY_ID_FIELD, RESEARCH_LIBRARY_ID_NOTE, type AgentRunState, type CoreExecutionContext, type Json } from "./contracts.js";
 import { windowOf, wordFormatUsage, wordMoveUsage } from "../manuscripts/review-window.js";
@@ -56,14 +55,19 @@ const editionFields = (row: HoldingRow) => {
     ...(row.language && {language:row.language}), ...(type && {type})};
 };
 const LISTED_AUTHORS = 12;
-/** One line of a Library list. An edition's source comes from a title search, so a long list stays short. */
+/** One line of a Library list. A page of up to 30 rows also carries the edition to read. Longer pages stay short. */
+const LISTED_EDITIONS = 30;
+const editionSource = (row: HoldingRow) => row.holding?.sourceId ? {source:{resourceId:row.fileId,sourceId:row.holding.sourceId,artifactId:row.holding.artifactId,artifactVersionId:row.holding.versionId}} : {};
+const rowLibrary = (row: HoldingRow) => row.holding && "libraryId" in row.holding && typeof row.holding.libraryId === "string" ? row.holding.libraryId : null;
+const listedHoldings = (page: LibrarySearchPage, libraryId: string | null) => page.results.map(row => ({...listedHolding(row),
+  ...(page.results.length <= LISTED_EDITIONS && {...editionSource(row), ...(libraryId === null && rowLibrary(row) && {libraryId:rowLibrary(row)})})}));
 const listedHolding = (row: HoldingRow) => ({resourceId:row.fileId, title:row.catalogueDisplayTitle.slice(0,400),
   ...(row.authorLabels?.length && {authors:row.authorLabels.slice(0,LISTED_AUTHORS)}),
   ...(row.authorLabels?.length > LISTED_AUTHORS && {moreAuthors:row.authorLabels.length-LISTED_AUTHORS}),
   ...(row.date && {date:row.date}), ...editionFields(row)});
 const holdingSummaries = (page:LibrarySearchPage, libraryId?: string) => page.results.map(row =>
-  ({libraryId:libraryId ?? (row.holding && "libraryId" in row.holding && typeof row.holding.libraryId === "string" ? row.holding.libraryId : null),resourceId:row.fileId,catalogueOrigin:catalogueOrigin(page),title:row.catalogueDisplayTitle,...(row.displayName && {filename:row.displayName}),authors:row.authorLabels,date:row.date,...editionFields(row),
-    ...(row.holding?.sourceId && {source:{resourceId:row.fileId,sourceId:row.holding.sourceId,artifactId:row.holding.artifactId,artifactVersionId:row.holding.versionId}})}));
+  ({libraryId:libraryId ?? rowLibrary(row),resourceId:row.fileId,catalogueOrigin:catalogueOrigin(page),title:row.catalogueDisplayTitle,...(row.displayName && {filename:row.displayName}),authors:row.authorLabels,date:row.date,...editionFields(row),
+    ...editionSource(row)}));
 function searchWorkspace(deps: V1WorkstationAgentDeps, context: CoreExecutionContext, input: Record<string,unknown>, representedHoldings?: ReadonlySet<string>) {
   if (!deps.globalSearch) throw new ResearchToolError("capability_unavailable");
   try {
@@ -254,7 +258,7 @@ function buildV1WorkstationTools(deps: V1WorkstationAgentDeps, historicalV37 = f
   // 1. Global Hybrid Search
   tools.push(makeReadTool(
     "global_hybrid_search", "global_hybrid_search_v2",
-    "Unified global search across Library holdings, full-text PDF pages, private page notes, evidence cards, research projects, persistent project memory, translations, and manuscripts. Supports mode='exact' (strict philological match) vs mode='hybrid' (simplified/traditional/historical variant folding 异体字), returning explicit matchKind and jump locators. Without query it lists the Library's holdings with authors, date, language and type, e.g. to survey, count or date them; follow nextCursor for the rest. On the workstation cloudHoldings lists matching online catalogue records and devicePageMatches lists separately authorized cached page locators with native_text, windows_ocr_unverified or account_private_ocr_correction and its revision. These are matches only. For saved private transcriptions use read_classical_transcriptions or search_academic_corpus with authorization. The Reader can explicitly send a saved OCR transcription for one turn." + RESEARCH_LIBRARY_ID_NOTE,
+    "Unified global search across Library holdings, full-text PDF pages, private page notes, evidence cards, research projects, persistent project memory, translations, and manuscripts. Supports mode='exact' (strict philological match) vs mode='hybrid' (simplified/traditional/historical variant folding 异体字), returning explicit matchKind and jump locators. Without query it lists the Library's holdings with authors, date, language and type, e.g. to survey, count or date them; follow nextCursor for the rest. On the workstation cloudHoldings lists matching online catalogue records and devicePageMatches lists pages of the PDFs on this computer: native_text, own_ocr_unverified (recognised here, not proofread) or account_private_ocr_correction (the researcher's own correction, with its revision). These are matches only. Read the pages with read_indexed_pages. For saved private transcriptions use read_classical_transcriptions or search_academic_corpus with authorization." + RESEARCH_LIBRARY_ID_NOTE,
     [], ["query", "mode", "kinds", "libraryId", "projectId", "limit", "cursor", "sort"],
     {
       query: { type: "string", minLength: 1, maxLength: 300, description:"Search term. Omit query to list the Library's holdings, or the results of the search or filter open in the Library." },
@@ -785,15 +789,7 @@ async function searchDeviceLibrary(deps: V1WorkstationAgentDeps, context: CoreEx
     if (run.envelope.scope.kind === "library" && hit?.libraryId !== run.envelope.scope.libraryId) return [];
     if (!allowed && run.envelope.workspace.navigation.operationLibraryId && hit?.libraryId!==libraryId) return [];
     if (allowed && ((libraryId && hit?.libraryId !== libraryId) || !hit?.sourceId || !accepts(hit.resourceId, hit.sourceId))) return [];
-    if (!external) return [hit];
-    if (!libraryId || hit?.libraryId !== libraryId) return [];
-    const representation = disclosedPageMatch(hit);
-    if (representation && representation === hit.representation) return [hit];
-    if (representation) {
-      return [{title:hit.title,libraryId,resourceId:hit.resourceId,sourceId:hit.sourceId,...(hit.source && {source:hit.source}),
-        physicalPage:hit.physicalPage,representation}];
-    }
-    return [];
+    return external && (!libraryId || hit?.libraryId !== libraryId) ? [] : [hit];
   }) : [];
   const books = holdings ? holdingSummaries(holdings, libraryId ?? undefined).filter(book =>
     (!cachedTitles || (holdings.catalogueOrigin === "device_cache" && book.libraryId && book.source)) &&
@@ -979,7 +975,7 @@ export function createV1WorkstationTools(deps: V1WorkstationAgentDeps,
         if (!open) return {ok:true as const,value:json({observation:LIBRARY_LISTING,catalogueOrigin:catalogueOrigin(page),libraryId,
           // Cached copies come in no particular order.
           ...(page.catalogueOrigin !== "device_cache" && {sort}),
-          items:page.results.map(listedHolding),hasMore:page.nextCursor !== null,nextCursor:page.nextCursor}),receiptIds:[],operationReceiptId:null};
+          items:listedHoldings(page,libraryId),hasMore:page.nextCursor !== null,nextCursor:page.nextCursor}),receiptIds:[],operationReceiptId:null};
         return {ok:true as const,value:json({observation:"current_library_search",catalogueOrigin:catalogueOrigin(page),libraryId,query,filters,sort,...(mode && {mode}),
           items:holdingSummaries(page),hasMore:page.nextCursor !== null,nextCursor:page.nextCursor}),receiptIds:[],operationReceiptId:null};
       }

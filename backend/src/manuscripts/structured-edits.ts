@@ -3,11 +3,12 @@ import { applyWordReviewEdit, reviewEdits, isReviewEdit, type ReviewStamp } from
 import { applyResearchEdit, researchInsert, researchEdit, sharedResearchInsert, sharedResearchEdit, type ResearchSource } from "./research-edits.js";
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { canEditManuscriptNoteText, replaceManuscriptNoteText, renameManuscriptCaption, captionTargets, captionReferenceTarget, refreshCaptionNumbers, numberManuscriptCaption, BODY_TABLE_LIMITS, bindReviewCells, remapWordReview, MAX_MANUSCRIPT_BYTES, type ManuscriptFigure, resizeManuscriptFigure, manuscriptReplacement, validManuscriptTocSettings, patchParagraphFormat, validParagraphFormat, validParagraphFormatPatch, type ParagraphFormatPatch, academicStyleRoles, paragraphStyleRoles, setManuscriptNoteSize, setParagraphRole, validAcademicStyles, formatManuscriptBlock, mergeManuscriptPageSettings, validFontRules, validTypography,
+import { assertNotesUnused, conflict, findQuotation, invalid, plainBlockText, replaceListEntries, replaceQuotedText, rewriteQuotation, withoutNoteMarks } from "./text-edits.js";
+import { manuscriptBlockRuns, manuscriptCellText, canEditManuscriptNoteText, replaceManuscriptNoteText, renameManuscriptCaption, captionTargets, captionReferenceTarget, refreshCaptionNumbers, numberManuscriptCaption, BODY_TABLE_LIMITS, bindReviewCells, remapWordReview, MAX_MANUSCRIPT_BYTES, type ManuscriptFigure, resizeManuscriptFigure, manuscriptReplacement, validManuscriptTocSettings, patchParagraphFormat, validParagraphFormat, validParagraphFormatPatch, type ParagraphFormatPatch, academicStyleRoles, paragraphStyleRoles, setManuscriptNoteSize, setParagraphRole, validAcademicStyles, formatManuscriptBlock, mergeManuscriptPageSettings, validFontRules, validTypography,
   researchTableEdit, type ManuscriptFootnoteRun, type ManuscriptFormatChange, type ManuscriptPageSettings } from "@academiccloud/compute-contracts/manuscript-types";
 import { fontFace, isRunningContent, mergeRunningContent, type RunningContent, noteNumberFormats, runningNumberFormats, isPageColumns, isSectionSettings, sectionKinds, type SectionSettings } from "@academiccloud/compute-contracts/manuscript-page-layout";
 import type { ManuscriptBlockNode, ManuscriptDocumentV1, ManuscriptInlineNode } from "../contracts/manuscripts.js";
-import { ManuscriptError, normalizeManuscriptDocument } from "./validation.js";
+import { normalizeManuscriptDocument } from "./validation.js";
 
 const index = z.int().min(1).max(5000);
 const position = z.int().min(0).max(5000).describe("Original block to insert after. 0 means the beginning.");
@@ -114,6 +115,7 @@ const selectionEdit=z.strictObject({
   ...characterFields,
 }).refine(edit=>Object.keys(characterFields).some(key=>Object.hasOwn(edit,key)));
 const boundSelectionEdit=selectionEdit.safeExtend({selection:selectionLocation});
+const listEntries = z.array(text.min(1)).min(1).max(2000);
 const standardEdit = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("page"), settings: page }),
   z.strictObject({ op: z.literal("format"), target,
@@ -121,13 +123,15 @@ const standardEdit = z.discriminatedUnion("op", [
     styleRole: z.enum(paragraphStyleRoles).optional().describe("Assign a paragraph to an existing style. Only for paragraph blocks."),
     ...characterFields }),
   z.strictObject({ op: z.literal("heading"), blockIndex: index, level: z.union([level, z.literal(0)]).describe("0 converts to paragraph") }),
-  z.strictObject({ op: z.literal("replace"), blockIndex: index, expectedText: text.min(1), replacementText: text }),
+  z.strictObject({ op: z.literal("replace"), blockIndex: index, expectedText: text.min(1), replacementText: text })
+    .describe("Reword a passage of a paragraph, heading, quotation or one list entry. Quote it exactly as read, with its note marks such as [fn1], and keep every mark at its place in the new wording. A whole paragraph may be quoted. Formatting stays with the words that stay."),
   z.strictObject({ op: z.literal("move"), blockIndex: index, after: position }),
-  z.strictObject({ op: z.literal("remove"), blockIndex: index, expectedText: text.describe("Exact full block text. No notes or links. Empty for page breaks.") }),
+  z.strictObject({ op: z.literal("remove"), blockIndex: index, expectedText: text.describe("Exact full block text, for a long table its caption or first rows. Empty for page breaks. Notes in the block are removed with it.") }),
   z.strictObject({ op: z.literal("insert"), after: position, block: z.union([
     z.strictObject({ type: z.enum(["paragraph", "blockquote"]), text, ...insertFormat }),
     z.strictObject({ type: z.literal("heading"), level, text, ...insertFormat }),
     z.strictObject({ type: z.literal("page_break"), section:section.optional() }),
+    z.strictObject({ type: z.literal("list"), ordered: z.boolean(), items: listEntries }),
     z.strictObject({ type: z.literal("table"), headerRow: z.boolean(), rows: z.array(z.array(text).min(1).max(BODY_TABLE_LIMITS.columns)).min(1).max(BODY_TABLE_LIMITS.rows) }),
   ]) }),
   z.strictObject({ op: z.literal("cell"), blockIndex: index, row: index, column: index, expectedText: text, replacementText: text }),
@@ -141,12 +145,20 @@ const noteTextEdit = z.strictObject({
   .describe("Replace one editable original footnote or endnote. Match the complete current text exactly. Preserve placement and links.");
 function unambiguousNotes(edits: readonly {op:string; noteId?:string}[]) {
   const changed=new Set<string>();
-  for (const edit of edits) if (edit.op==="note_text" && edit.noteId) {
+  for (const edit of edits) if ((edit.op==="note_text" || edit.op==="remove_note") && edit.noteId) {
     if (changed.has(edit.noteId)) return false;
     changed.add(edit.noteId);
   }
   return !edits.some(edit=>edit.op==="note" && edit.noteId && changed.has(edit.noteId));
 }
+/** Changes a researcher makes with one key in the editor. Added for private drafts together with their review card. */
+const listEdit = z.strictObject({ op: z.literal("list"), blockIndex: index, expectedText: text.min(1), items: listEntries, ordered: z.boolean().optional() })
+  .describe("Give a list new entries: add, remove, reorder, split or reword them. Copy the whole current list to expectedText and supply every entry of the new list without its dash. Keep the note marks of entries that stay.");
+const removeNoteEdit = z.strictObject({ op: z.literal("remove_note"), noteId: z.string().min(1).max(64), expectedText: noteBody })
+  .describe("Delete one footnote or endnote with its mark. Copy its complete current text to expectedText.");
+const quotationEdit = z.strictObject({ op: z.literal("block_quotation"), blockIndex: index, enabled: z.boolean() })
+  .describe("Set a paragraph as an indented quotation, or a quotation as an ordinary paragraph again.");
+const draftEdits = [listEdit, removeNoteEdit, quotationEdit] as const;
 const noteSizeEdit = z.strictObject({
   op: z.literal("format"), target: z.enum(["footnotes", "endnotes"]),
   typography: z.strictObject({ fontSizePt: z.number().min(4).max(72).multipleOf(0.5) }),
@@ -210,9 +222,9 @@ export const sharedManuscriptEdits=z.array(z.xor([...sharedEdits,...boundCaption
   .refine(edits=>edits.length===1 || !edits.some(e=>"target" in e && e.target==="selection"));
 export const priorManuscriptEdits = z.array(z.xor(priorEdits)).min(1).max(64);
 const privateEdits=[...priorEdits,...reviewEdits] as const;
-export const notePrivateRequests=z.array(z.xor([...privateEdits,...captionEdits,selectionEdit,noteTextEdit])).min(1).max(MAX_EDITS);
+export const notePrivateRequests=z.array(z.xor([...privateEdits,...captionEdits,selectionEdit,noteTextEdit,...draftEdits])).min(1).max(MAX_EDITS);
 export const noteSharedRequests=z.array(z.xor([...sharedEdits,...captionEdits,selectionEdit,noteTextEdit])).min(1).max(MAX_EDITS);
-export const manuscriptEdits = z.array(z.xor([...privateEdits,...boundCaptionEdits,boundSelectionEdit,noteTextEdit])).min(1).max(MAX_EDITS)
+export const manuscriptEdits = z.array(z.xor([...privateEdits,...boundCaptionEdits,boundSelectionEdit,noteTextEdit,...draftEdits])).min(1).max(MAX_EDITS)
   .refine(unambiguousNotes)
   .refine(edits=>edits.length===1 || !edits.some(e=>isReviewEdit(e) || ("target" in e && e.target==="selection")));
 export type ManuscriptEdit = z.infer<typeof manuscriptEdits>[number];
@@ -252,9 +264,6 @@ export function captionEditTarget(source: ManuscriptBlockNode, edit: Extract<Man
   return captionReferenceTarget(source,part,fallback);
 }
 
-function invalid(): never { throw new ManuscriptError("invalid_input"); }
-function conflict(): never { throw new ManuscriptError("conflict"); }
-
 function mapRuns(block: ManuscriptBlockNode, fn: (run: ManuscriptInlineNode) => ManuscriptInlineNode): ManuscriptBlockNode {
   if ("children" in block) return { ...block, children: block.children.map(fn) };
   if (block.type === "list") return { ...block, items: block.items.map(item => item.map(fn)) };
@@ -263,64 +272,25 @@ function mapRuns(block: ManuscriptBlockNode, fn: (run: ManuscriptInlineNode) => 
   return block;
 }
 
-function replacementRange(block: ManuscriptBlockNode, edit: Pick<Replacement,"expectedText">) {
-  if (block.type === "toc" || block.type === "page_break" || block.type === "table" || block.type === "figure" || !edit.expectedText.trim()) invalid();
-  // A second occurrence split across formatting runs still makes the
-  // visible selection ambiguous. Never skip it and edit a later link.
-  if (edit.expectedText.includes("\0")) invalid();
-  const groups = block.type === "list" ? block.items : [block.children];
-  let found: {group:number;start:number} | undefined;
-  for (const [group,nodes] of groups.entries()) {
-    const visible = nodes.map(node => node.type === "text" ? node.text : "\0").join("");
-    const start = visible.indexOf(edit.expectedText);
-    if (start < 0) continue;
-    if (found || visible.indexOf(edit.expectedText,start+1)>=0) invalid();
-    found={group,start};
-  }
-  if (!found) return conflict();
-  const {group,start}=found;
-  const nodes=groups[group]!;
-  const parts=[];
-  let offset=0;
-  for (const [index,node] of nodes.entries()) {
-    if (node.type!=="text") { offset++; continue; }
-    const from=Math.max(0,start-offset);
-    const to=Math.min(node.text.length,start+edit.expectedText.length-offset);
-    if (from<to) parts.push({node,index,from,to,text:node.text.slice(from,to),href:node.href});
-    offset+=node.text.length;
-  }
-  if (parts.some(({node})=>node.captionReference)) invalid();
-  return {block,group,nodes,parts};
-}
-
+/** A cross-reference replaces a placeholder in one plain run. */
 export function captionPlaceholder(block: ManuscriptBlockNode, edit: Pick<Replacement,"expectedText">) {
-  const range=replacementRange(block,edit);
-  if (range.parts.length!==1 || range.parts[0]!.href) invalid();
-  return range;
+  const groups = "children" in block ? [block.children] : block.type === "list" ? block.items : invalid("block_type");
+  const {group,nodes,spans} = findQuotation(groups,edit.expectedText);
+  const {node,index,from,to} = spans[0]!;
+  if (spans.length!==1 || node.type!=="text" || node.href || node.captionReference || node.captionSequence) return invalid("text_has_field");
+  return {group,nodes,node,index,from,to};
 }
 
 function replaceText(original: ManuscriptBlockNode, edit: Replacement, bookmark?:string): ManuscriptBlockNode {
-  const {block,group,nodes,parts}=bookmark ? captionPlaceholder(original,edit) : replacementRange(original,edit);
-  if (bookmark) {
-    const {index,node,from,to}=parts[0]!;
-    const updated=[...nodes];
-    updated.splice(index,1,
-      ...(from ? [{...node,text:node.text.slice(0,from)}] : []),
-      {...node,text:edit.replacementText,captionReference:{bookmark,hyperlink:true}},
-      ...(to<node.text.length ? [{...node,text:node.text.slice(to)}] : []));
-    if (block.type!=="list") return {...block,children:updated};
-    return {...block,items:block.items.map((item,i)=>i===group ? updated : item)};
-  }
-  const replacement=manuscriptReplacement(parts,edit.replacementText);
-  if (!replacement) return conflict();
+  if (!bookmark) return replaceQuotedText(original,edit.expectedText,edit.replacementText);
+  const {group,nodes,node,index,from,to}=captionPlaceholder(original,edit);
   const updated=[...nodes];
-  for (const [i,{index,node,from,to}] of parts.entries()) {
-    updated[index]={...node,text:node.text.slice(0,from)+replacement[i]!+node.text.slice(to)};
-  }
-  if (block.type!=="list") return {...block,children:updated};
-  const items=[...block.items];
-  items[group]=updated;
-  return {...block,items};
+  updated.splice(index,1,
+    ...(from ? [{...node,text:node.text.slice(0,from)}] : []),
+    {...node,text:edit.replacementText,captionReference:{bookmark,hyperlink:true}},
+    ...(to<node.text.length ? [{...node,text:node.text.slice(to)}] : []));
+  if ("children" in original) return {...original,children:updated};
+  return original.type==="list" ? {...original,items:original.items.map((item,i)=>i===group ? updated : item)} : original;
 }
 
 function applySectionPatch(previous: SectionSettings | null | undefined, patch: z.infer<typeof sectionPatch>): SectionSettings {
@@ -360,21 +330,28 @@ export function editManuscript(doc: ManuscriptDocumentV1, edits: readonly Manusc
   let blocks = [...doc.blocks];
   const referenceChanges:Record<number,string>={};
   const noteSizeChanges: Record<number, number> = {};
+  /** What disappears beyond the quoted words, so that the review card can name it. */
+  const removals: Record<number, { notes: string[]; rows?: number; columns?: number }> = {};
+  const removeNotes = (sequence: number, runs: readonly ManuscriptInlineNode[]) => {
+    assertNotesUnused(blocks, runs);
+    const notes = runs.flatMap(run => run.type === "footnote" && !run.referenceTo ? [run.text.slice(0, 400).toWellFormed()] : []);
+    if (notes.length) removals[sequence] = { ...removals[sequence], notes };
+  };
   const figureChanges: Record<number, {before:ReturnType<typeof figureMetadata>; after?:ReturnType<typeof figureMetadata>}> = {};
   const ids = new Set(blocks.map(block => block.id));
   if (ids.size !== blocks.length) invalid();
   const insertedAfter = new Map<number, ManuscriptBlockNode>();
   const locate = (index: number) => {
-    const id = doc.blocks[index - 1]?.id ?? invalid();
+    const id = doc.blocks[index - 1]?.id ?? invalid("block_not_found");
     const position = blocks.findIndex(block => block.id === id);
-    return position >= 0 ? position : conflict();
+    return position >= 0 ? position : conflict("block_not_found");
   };
   for (const [sequence, edit] of edits.entries()) {
     switch (edit.op) {
       case "review":
       case "comment":
       case "reply":
-        if (edits.length!==1) invalid();
+        if (edits.length!==1) invalid("send_alone");
         reviewResult=applyWordReviewEdit(blocks,wordReview ?? {comments:[],revisions:[]},edit,signature);
         blocks=reviewResult.blocks;
         wordReview=reviewResult.next;
@@ -386,7 +363,7 @@ export function editManuscript(doc: ManuscriptDocumentV1, edits: readonly Manusc
       case "research": {
         const i = locate(edit.blockIndex);
         const block = blocks[i]!;
-        if (block.type !== "table") invalid();
+        if (block.type !== "table") invalid("block_type");
         const result = applyResearchEdit(block.id,edit,block,sources,revision,sequence,sourceNotes);
         if (wordReview) wordReview=bindReviewCells(wordReview,[result.initial]);
         blocks[i] = recordTable(sequence,result);
@@ -395,9 +372,9 @@ export function editManuscript(doc: ManuscriptDocumentV1, edits: readonly Manusc
       case "rename_caption": {
         const i=locate(edit.blockIndex);
         const source=blocks[i]!;
-        if (source.type!=="table" && source.type!=="figure") invalid();
-        if ((source.caption ?? "")!==edit.expectedText) conflict();
-        if (edit.expectedText===edit.replacementText) invalid();
+        if (source.type!=="table" && source.type!=="figure") invalid("block_type");
+        if ((source.caption ?? "")!==edit.expectedText) conflict("text_not_matched");
+        if (edit.expectedText===edit.replacementText) invalid("nothing_to_change");
         try { blocks[i]=renameManuscriptCaption(source,edit.replacementText); }
         catch { invalid(); }
         break;
@@ -406,8 +383,8 @@ export function editManuscript(doc: ManuscriptDocumentV1, edits: readonly Manusc
       case "reference_caption": {
         const i=locate(edit.op==="number_caption" ? edit.blockIndex : edit.sourceBlockIndex);
         const source=blocks[i]!;
-        if (source.type!=="table" && source.type!=="figure") invalid();
-        if (edit.op==="number_caption" && (source.caption ?? "")!==edit.expectedText) conflict();
+        if (source.type!=="table" && source.type!=="figure") invalid("block_type");
+        if (edit.op==="number_caption" && (source.caption ?? "")!==edit.expectedText) conflict("text_not_matched");
         const series=edit.op==="number_caption" ? edit.sequence : source.captionNumber?.sequence;
         if (!series) invalid();
         const bookmark=source.captionNumber?.bookmark ?? "AC_"+createHash("sha256").update(source.id).digest("hex").slice(0,32);
@@ -424,7 +401,7 @@ export function editManuscript(doc: ManuscriptDocumentV1, edits: readonly Manusc
               const key=edit.expectedBookmark.toLowerCase();
               if (edits.every(e=>e.op==="reference_caption")) referenceChanges[sequence]=target.text;
               const body=blocks[j]!;
-              if (!("children" in body) && body.type!=="list") invalid();
+              if (!("children" in body) && body.type!=="list") invalid("block_type");
               const selected=edit.selection && selectedCaptionRun(blocks,edit.selection);
               if (selected && (edits.length!==1 || selected.blockIndex!==edit.blockIndex)) conflict();
               let matched=false;
@@ -447,7 +424,7 @@ export function editManuscript(doc: ManuscriptDocumentV1, edits: readonly Manusc
       case "figure": {
         const i = locate(edit.blockIndex);
         const block = blocks[i]!;
-        if (block.type !== "figure") invalid();
+        if (block.type !== "figure") invalid("block_type");
         const updated = adjustFigure(block,edit.settings);
         figureChanges[sequence] = { before:figureMetadata(block), after:figureMetadata(updated) };
         blocks[i] = updated;
@@ -456,14 +433,16 @@ export function editManuscript(doc: ManuscriptDocumentV1, edits: readonly Manusc
       case "toc": {
         const i = locate(edit.blockIndex);
         const block = blocks[i]!;
-        if (block.type !== "toc" || !validManuscriptTocSettings(edit.settings)) invalid();
+        if (block.type !== "toc") invalid("block_type");
+        if (!validManuscriptTocSettings(edit.settings)) invalid();
         blocks[i] = { ...block, ...edit.settings };
         break;
       }
       case "section": {
         const i = locate(edit.blockIndex);
         const block = blocks[i]!;
-        if (block.type !== "page_break" || (!block.section && edit.settings === null)) invalid();
+        if (block.type !== "page_break") invalid("block_type");
+        if (!block.section && edit.settings === null) invalid("nothing_to_change");
         blocks[i] = {...block,section:edit.settings === null ? null : applySectionPatch(block.section,edit.settings)};
         break;
       }
@@ -488,7 +467,7 @@ export function editManuscript(doc: ManuscriptDocumentV1, edits: readonly Manusc
           } else if (data.type === "figure") {
             const {type, sourceBlockIndex, ...changes} = data;
             const original = doc.blocks[sourceBlockIndex - 1];
-            if (original?.type !== type) invalid();
+            if (original?.type !== type) invalid(original ? "block_type" : "block_not_found");
             const copy=adjustFigure(original,changes);
             if (copy.captionNumber) {
               const {bookmark:_,labelBookmark:_label,captionBookmark:_caption,titleBookmark:_title,...captionNumber}=copy.captionNumber;
@@ -498,6 +477,8 @@ export function editManuscript(doc: ManuscriptDocumentV1, edits: readonly Manusc
           } else if (data.type === "page_break") {
             if (data.section && !isSectionSettings(data.section)) invalid();
             block = { id, type:"page_break", ...(data.section && {section:data.section}) };
+          } else if (data.type === "list") {
+            block = { id, type:"list", ordered:data.ordered, items:data.items.map(item => [{ type:"text", text:item }]) };
           } else block = { id, ...data };
         }
         const anchor = edit.after === 0 ? -1 : locate(edit.after);
@@ -510,7 +491,7 @@ export function editManuscript(doc: ManuscriptDocumentV1, edits: readonly Manusc
       }
       case "format": {
         if (edit.target==="selection") {
-          if (edits.length!==1) invalid();
+          if (edits.length!==1) invalid("send_alone");
           const {op,target,expectedText,selection,...marks}=edit;
           formatSelection(blocks,selection,expectedText,marks as ManuscriptFormatChange);
           break;
@@ -539,11 +520,11 @@ export function editManuscript(doc: ManuscriptDocumentV1, edits: readonly Manusc
         const matches = typeof target === "number" ? [locate(target)] :
           blocks.flatMap((b, i) => (target === "all" ? b.type !== "page_break" && b.type !== "toc" && b.type !== "figure" :
             b.type === (target === "paragraphs" ? "paragraph" : target === "blockquotes" ? "blockquote" : "heading")) ? [i] : []);
-        if (!matches.length) invalid();
+        if (!matches.length) invalid("block_type");
         for (const i of matches) {
           const b = blocks[i]!;
           if (b.type === "figure" || b.type === "toc" || b.type === "page_break" || ((firstLineIndent !== undefined || styleRole) && b.type !== "paragraph")
-            || ((align || paragraphFormat) && !("children" in b))) invalid();
+            || ((align || paragraphFormat) && !("children" in b))) invalid("block_type");
           const assigned = styleRole ? setParagraphRole(b, styleRole) : b;
           const styled = characterChange ? formatManuscriptBlock(assigned, marks as ManuscriptFormatChange) : assigned;
           if (!("children" in styled)) {
@@ -566,10 +547,10 @@ export function editManuscript(doc: ManuscriptDocumentV1, edits: readonly Manusc
             if (n.type !== "footnote") return n;
             if (edit.op === "note_text") {
               if (n.id !== edit.noteId) return n;
-              if (!canEditManuscriptNoteText(n)) invalid();
-              if (n.text !== edit.expectedText) conflict();
+              if (!canEditManuscriptNoteText(n)) invalid(n.referenceTo ? "note_is_reference" : "note_in_editor");
+              if (n.text !== edit.expectedText) conflict("text_not_matched");
               count++;
-              return replaceManuscriptNoteText(n, edit.text) ?? invalid();
+              return replaceManuscriptNoteText(n, edit.text) ?? invalid("note_in_editor");
             }
             if (n.referenceTo === edit.noteId) return { ...n, placement: edit.placement };
             if (n.referenceTo || n.id !== edit.noteId) return n;
@@ -577,15 +558,46 @@ export function editManuscript(doc: ManuscriptDocumentV1, edits: readonly Manusc
             return { ...n, placement: edit.placement };
           });
         }
-        if (count !== 1) invalid();
+        if (count !== 1) invalid("note_not_found");
+        break;
+      }
+      case "remove_note": {
+        const removed: ManuscriptFootnoteRun[] = [];
+        const without = (runs: readonly ManuscriptInlineNode[]) => runs.filter(run => {
+          if (run.type !== "footnote" || run.id !== edit.noteId) return true;
+          if (run.text !== edit.expectedText) conflict("text_not_matched");
+          removed.push(run);
+          return false;
+        });
+        blocks = blocks.map(b => "children" in b ? { ...b, children: without(b.children) }
+          : b.type === "list" ? { ...b, items: b.items.map(without) }
+          : b.type === "table" ? { ...b, rows: b.rows.map(row => row.map(cell => typeof cell === "string" ? cell : without(cell))) } : b);
+        if (removed.length !== 1) invalid("note_not_found");
+        assertNotesUnused(blocks, removed);
         break;
       }
       default: {
         const i = locate(edit.blockIndex);
         const block = blocks[i]!;
         if (edit.op === "replace") blocks[i] = replaceText(block, edit);
+        if (edit.op === "list") {
+          if (block.type !== "list") invalid("block_type");
+          if (plainBlockText(block) !== withoutNoteMarks(edit.expectedText).trimEnd()) conflict("text_not_matched");
+          const items = replaceListEntries(block, edit.items);
+          const kept = new Set(items.flat());
+          blocks[i] = { ...block, items, ...(edit.ordered !== undefined && { ordered: edit.ordered }) };
+          removeNotes(sequence, block.items.flat().filter(run => !kept.has(run)));
+        }
+        if (edit.op === "block_quotation") {
+          if (block.type !== "paragraph" && block.type !== "blockquote") invalid("block_type");
+          if ((block.type === "blockquote") === edit.enabled) invalid("nothing_to_change");
+          if (block.type === "paragraph") {
+            const { firstLineIndent: _indent, ...body } = setParagraphRole(block, "body");
+            blocks[i] = { ...body, type: "blockquote" };
+          } else blocks[i] = { ...block, type: "paragraph" };
+        }
         if (edit.op === "heading") {
-          if (block.type !== "heading" && block.type !== "paragraph") invalid();
+          if (block.type !== "heading" && block.type !== "paragraph") invalid("block_type");
           const body = block.type === "paragraph" ? setParagraphRole(block, "body") : block;
           if (edit.level === 0 && body.paragraphFormat?.headingNumbering) {
             // A later edit in this same proposal can promote the paragraph again.
@@ -593,24 +605,28 @@ export function editManuscript(doc: ManuscriptDocumentV1, edits: readonly Manusc
           } else blocks[i] = edit.level === 0 ? { ...body, type: "paragraph" } : { ...body, type: "heading", level: edit.level };
         }
         if (edit.op === "remove") {
-          if (block.type !== "figure" && block.type !== "toc" && block.type !== "page_break" && (!("children" in block) || block.children.some(n => n.type !== "text" || n.href))) invalid();
           if (block.type === "figure") figureChanges[sequence] = { before:figureMetadata(block) };
-          const original = block.type === "figure" ? block.caption : block.type === "toc" || block.type === "page_break" ? "" : block.children.map(n => n.text).join("");
-          if (original !== edit.expectedText) conflict();
+          const original = plainBlockText(block), expected = withoutNoteMarks(edit.expectedText);
+          if (original !== expected && !(block.type === "page_break" && expected === "---") &&
+            !(block.type === "table" && expected.trim() && (block.caption === expected || original.startsWith(expected)))) conflict("text_not_matched");
           blocks.splice(i, 1);
+          if (block.type === "table") removals[sequence] = { notes: [], rows: block.rows.length, columns: block.rows[0]?.length ?? 0 };
+          removeNotes(sequence, manuscriptBlockRuns(block));
         }
         if (edit.op === "cell") {
-          if (block.type !== "table" || block.research) invalid();
+          if (block.type !== "table" || block.research) invalid("block_type");
           const cell = block.rows[edit.row - 1]?.[edit.column - 1];
-          if (cell === undefined) conflict();
+          if (cell === undefined) conflict("block_not_found");
           const rows = block.rows.map(row => [...row]);
-          const run = typeof cell === "string" ? undefined : cell[0];
-          if (typeof cell !== "string" && (cell.length !== 1 || run?.type !== "text" || run.href || run.captionReference)) {
-            throw new ManuscriptError("invalid_input", "cannot flatten a structured cell");
+          const plain = typeof cell === "string" ? cell : cell.length === 1 && cell[0]!.type === "text" && !cell[0]!.href && !cell[0]!.captionReference ? cell[0] : undefined;
+          if (plain !== undefined) {
+            if ((typeof plain === "string" ? plain : plain.text) !== edit.expectedText) conflict("text_not_matched");
+            rows[edit.row - 1]![edit.column - 1] = typeof plain === "string" ? edit.replacementText : [{ ...plain, text: edit.replacementText }];
+          } else if (typeof cell !== "string") {
+            // Notes, links and fields in the cell stay, as in a paragraph.
+            if (manuscriptCellText(cell) !== withoutNoteMarks(edit.expectedText)) conflict("text_not_matched");
+            rows[edit.row - 1]![edit.column - 1] = rewriteQuotation(findQuotation([cell], edit.expectedText), edit.expectedText, edit.replacementText);
           }
-          if ((run?.text ?? cell) !== edit.expectedText) conflict();
-          rows[edit.row - 1]![edit.column - 1] = run?.type === "text"
-            ? [{ ...run, text: edit.replacementText }] : edit.replacementText;
           blocks[i] = { ...block, rows };
         }
       }
@@ -629,11 +645,13 @@ export function editManuscript(doc: ManuscriptDocumentV1, edits: readonly Manusc
   // Keep explicit defaults (e.g. endnote -> footnote) for the service merge.
   const content = { ...doc, pageSettings, blocks, ...(wordReview && {wordReview:remapWordReview(wordReview,blocks)}) };
   // Bound repeated copies before decoding and serializing the assembled document.
-  if (blocks.reduce((bytes,b) => bytes + (b.type === "figure" ? b.src.length : 0),0) > MAX_MANUSCRIPT_BYTES) invalid();
+  if (blocks.reduce((bytes,b) => bytes + (b.type === "figure" ? b.src.length : 0),0) > MAX_MANUSCRIPT_BYTES) invalid("draft_too_large");
   const result = normalizeManuscriptDocument(content, doc);
   const encoded = JSON.stringify(result);
-  if (encoded === JSON.stringify(doc) || Buffer.byteLength(encoded) > MAX_MANUSCRIPT_BYTES) invalid();
+  if (encoded === JSON.stringify(doc)) invalid("nothing_to_change");
+  if (Buffer.byteLength(encoded) > MAX_MANUSCRIPT_BYTES) invalid("draft_too_large");
   return { content:{...content,blocks:[...refreshCaptionNumbers(blocks)],...(result.wordReview && {wordReview:result.wordReview})}, ...(reviewResult && {wordReviewChange:reviewResult.wordReviewChange,reviewSummary:reviewResult.summary}), ...(Object.keys(researchChanges).length && {researchChanges}),
     ...(Object.keys(referenceChanges).length && {referenceChanges}),
-    ...(Object.keys(figureChanges).length && {figureChanges}), ...(Object.keys(noteSizeChanges).length && {noteSizeChanges}), digest: createHash("sha256").update(encoded).digest("hex") };
+    ...(Object.keys(figureChanges).length && {figureChanges}), ...(Object.keys(noteSizeChanges).length && {noteSizeChanges}),
+    ...(Object.keys(removals).length && {removals}), digest: createHash("sha256").update(encoded).digest("hex") };
 }

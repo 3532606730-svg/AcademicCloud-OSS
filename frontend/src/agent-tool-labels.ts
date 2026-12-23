@@ -55,7 +55,7 @@ export const TOOL_LABELS: Record<string, [string, string]> = {
   format_scholarly_citation: ["生成规范引文", "Format scholarly citation"],
   list_saved_library_views: ["查看已保存检索视图", "List saved library views"],
   run_saved_library_view: ["运行已保存检索视图", "Run saved library view"],
-  list_research_inbox: ["查看研究收件箱", "List research inbox"],
+  list_research_inbox: ["查看待整理的资料", "List research inbox"],
   global_hybrid_search: ["搜索馆藏和研究资料", "Search library and research materials"],
   read_project_memory: ["读取项目记忆", "Read project memory"],
   save_project_memory_entry: ["准备记录项目记忆", "Prepare saving project memory"],

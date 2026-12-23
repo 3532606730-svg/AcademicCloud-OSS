@@ -15,7 +15,7 @@ export function useDefaultLibraryId(api: AcademicCloudApi, known?: string | null
   return known ?? found;
 }
 
-export type HoldingChoice = { fileId: string; title: string; holding?: LibraryHolding | undefined; mediaType?: string | null | undefined };
+export type HoldingChoice = { fileId: string; title: string; byline?: string; holding?: LibraryHolding | undefined; mediaType?: string | null | undefined };
 type Results = { items: HoldingChoice[]; nextCursor: string | null };
 
 export function useHoldingSearch(api: AcademicCloudApi, libraryId: string, zh: boolean, query: string,
@@ -28,7 +28,10 @@ export function useHoldingSearch(api: AcademicCloudApi, libraryId: string, zh: b
     const controller = new AbortController();
     const {signal} = controller;
     function choice(holding: LibraryHolding): HoldingChoice {
-      return {fileId:holding.file.id, title:libraryHoldingDisplayTitle(holding,zh ? "zh-CN" : "en"),
+      const name = holding.canonicalTitle?.trim(), authors = (holding.authorLabels ?? []).map(label => label.trim()).filter(Boolean);
+      // The title leads; a paper by thirty authors must not push it out of sight.
+      return {fileId:holding.file.id, title:name ? [name,holding.editionStatement?.trim()].filter(Boolean).join(" ") : libraryHoldingDisplayTitle(holding,zh ? "zh-CN" : "en"),
+        ...(name && {byline:[authors.slice(0,3).join("、") + (authors.length > 3 ? (zh ? " 等" : " et al.") : ""), holding.date].filter(Boolean).join(" · ")}),
         holding, mediaType:holding.file.mediaType};
     }
     async function load(): Promise<Results> {
@@ -83,7 +86,7 @@ export function HoldingPicker({api,libraryId,available,zh,linked,onPick}:{
         const added = linked?.has(item.fileId);
         const action = added ? (zh ? "已添加" : "Added") : linked ? (zh ? "添加" : "Add") : (zh ? "附上" : "Attach");
         return <li key={item.fileId}><button type="button" data-file-id={item.fileId} disabled={picking || added}
-          onClick={() => void pick(item)}><span>{item.title}</span><span>{action}</span></button></li>;
+          onClick={() => void pick(item)}><span>{item.title}{item.byline && <small>{item.byline}</small>}</span><span>{action}</span></button></li>;
       })}</ul> : <p role="status">{zh ? "本页没有匹配的文献。" : "No matching documents on this page."}</p>}
     {results?.nextCursor && <button type="button" onClick={() => setCursor(results.nextCursor)}>{zh ? "下一页" : "Next page"}</button>}
     {cursor && <button type="button" onClick={() => setCursor(null)}>{zh ? "返回首页" : "First page"}</button>}

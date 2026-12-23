@@ -13,6 +13,7 @@ import { syncReaderProtocol as syncPackagedReaderProtocol } from "./protocol-reg
 import { checkLocalReviewCopy, docxFileName, isExportableDocxManuscript, isPrintableManuscript, prepareManuscriptDocxJob, prepareManuscriptPrintJob, printFileName, readLocalDocxPrintJob, sanitizeExportBaseName, stopPendingPrints, writeExportedDocx, writeExportedPdf } from "./print-pdf.mjs";
 import { DesktopOriginalCache, originalRequest } from "./original-cache.mjs";
 import { coreUnavailable, DesktopOfflineAccess } from "./offline-access.mjs";
+import { windowsInstallerPath } from "./windows-release.mjs";
 import { DesktopPageNotes } from "./offline-notes.mjs";
 import { DesktopHighlights } from "./offline-highlights.mjs";
 import { DesktopEvidence } from "./offline-evidence.mjs";
@@ -96,12 +97,19 @@ function windowAppearance() {
   return { backgroundColor, ...(process.platform === "win32" && !nativeTheme.inForcedColorsMode && { accentColor: backgroundColor }) };
 }
 
+// The page draws the title row (--frame-title). Windows keeps its three buttons, moving, snapping and forced colours.
+function titleButtons() {
+  return { height: 40, ...(!nativeTheme.inForcedColorsMode && {
+    color: windowAppearance().backgroundColor, symbolColor: nativeTheme.shouldUseDarkColors ? "#e3e2e0" : "#37352f" }) };
+}
+
 function refreshWindowAppearance() {
   const { backgroundColor, accentColor } = windowAppearance();
   for (const win of [activeWindow, preferencesWindow]) {
     if (!win || win.isDestroyed()) continue;
     win.setBackgroundColor(backgroundColor);
     if (process.platform === "win32") win.setAccentColor(accentColor ?? null);
+    if (process.platform === "win32" && win === activeWindow) win.setTitleBarOverlay(titleButtons());
   }
 }
 
@@ -188,7 +196,7 @@ function nativeWindow(desktopSession, originals, { running, keepInTray, cleanupT
   const window = new BrowserWindow({
     width: 1480, height: 960, minWidth: 860, minHeight: 620, show: false,
     title: "AcademicCloud Desktop", ...windowAppearance(),
-    autoHideMenuBar: false,
+    ...(process.platform === "win32" && { titleBarStyle: "hidden", titleBarOverlay: titleButtons() }),
     webPreferences: {
       session: desktopSession, preload: join(appRoot, "src", "preload.cjs"),
       additionalArguments: firstWorkspaceRun ? ["--academiccloud-first-run"] : [],
@@ -343,6 +351,19 @@ if (process.platform === "win32" && squirrelEvent) {
           detail,buttons:[t("取消", "Cancel"),t("仅允许此次", "Allow once")],defaultId:0,cancelId:0,noLink:true});
         return answer.response === 1 && trustedFrame(event);
       },
+      confirmOcrService: async (event, service) => {
+        const window = preferencesFrame(event) ? preferencesWindow : activeWindow;
+        if (!trustedFrame(event) && !preferencesFrame(event) || !window?.isVisible()) return false;
+        const plain = text => text.replace(/[\u0000-\u001f\u202a-\u202e\u2066-\u2069]/gu, " ");
+        const name = plain(service.name), host = plain(service.host);
+        const answer = await dialog.showMessageBox(window, {type:"question",title:t("AcademicCloud · 文字识别", "AcademicCloud · Text recognition"),
+          message:service.local ? t(`用“${name}”识别文字？`, `Recognize text with “${name}”?`) : t(`把书页图片发送到“${name}”识别？`, `Send page images to “${name}” for recognition?`),
+          detail:service.local ? t(`书页图片会送到你自己网络里的 ${host}，不经过互联网。`, `Page images go to ${host} in your own network, not over the internet.`)
+            : t(`地址：${host}\n只发送你要识别的那几页，不发送文件名和其他资料。费用由该服务按你的账号收取。\n以后使用这个服务不再询问；地址改变后会重新询问。`,
+              `Address: ${host}\nOnly the pages you ask for are sent, without file names or other material. The service charges your own account.\nYou will not be asked again for this service unless its address changes.`),
+          buttons:[t("取消", "Cancel"),t("允许", "Allow")],defaultId:1,cancelId:0,noLink:true});
+        return answer.response === 1 && (trustedFrame(event) || preferencesFrame(event));
+      },
       confirmModelBudget: async (event, zh, en, unlimited) => {
         if (!preferencesFrame(event)) return false;
         const answer = await dialog.showMessageBox(preferencesWindow, {type:"question",title:unlimited ? t("AcademicCloud · 模型授权", "AcademicCloud · Model access") : t("AcademicCloud · 本机模型预算", "AcademicCloud · Local model budget"),
@@ -372,6 +393,8 @@ if (process.platform === "win32" && squirrelEvent) {
     const evidence = new DesktopEvidence({ origin, profile, storage: safeStorage, access: offline });
     const manuscripts = new DesktopManuscripts({ session: desktopSession, origin, profile, storage: safeStorage, access: offline });
     const originals = new DesktopOriginalCache({ session: desktopSession, origin, profile, offline });
+    setTimeout(() => void originals.renewLeases(), 15_000).unref();
+    setInterval(() => void originals.renewLeases(), 10 * 60_000).unref();
     let quitState = "open";
     let workspaceCommandDocumentReady = false;
     let publicCatalogHost;
@@ -597,6 +620,12 @@ if (process.platform === "win32" && squirrelEvent) {
       if (!trustedFrame(event) || !["light", "dark", "system"].includes(mode)) return;
       if (nativeTheme.themeSource !== mode) nativeTheme.themeSource = mode;
     });
+    // The menu button in the title row opens the application menu where it stands.
+    ipcMain.handle("desktop:window-menu", (event, x, y) => {
+      if (!trustedFrame(event) && !offlineFrame(event) || !activeWindow || ![x, y].every(Number.isFinite)) return;
+      const zoom = activeWindow.webContents.getZoomFactor();
+      Menu.getApplicationMenu()?.popup({ window: activeWindow, x: Math.max(0, Math.round(x * zoom)), y: Math.max(0, Math.round(y * zoom)) });
+    });
     ipcMain.on("desktop:available-commands", (event, ids, shortcut, language) => {
       if (!workspaceCommandDocumentReady || !trustedFrame(event)) return;
       const selection = workstationCommandSelection(ids);
@@ -623,8 +652,10 @@ if (process.platform === "win32" && squirrelEvent) {
     });
     ipcMain.handle("desktop:open-page", (event, target) => {
       if (!preferencesFrame(event) || typeof target?.resourceId !== "string" ||
-        typeof target.sourceId !== "string" || !Number.isSafeInteger(target.page)) return false;
-      const link = readerLinkRequest([`ac://reader/v1/${target.resourceId}/${target.sourceId}/${target.page}`]);
+        typeof target.sourceId !== "string" || (target.page !== undefined && !Number.isSafeInteger(target.page))) return false;
+      const link = readerLinkRequest([`ac://reader/v1/${target.resourceId}/${target.sourceId}/${target.page ?? 1}`]);
+      // Without a page the reader goes on where it was left.
+      if (link && target.page === undefined) link.physicalPage = null;
       if (!link || !activeWindow || !isDesktopPage(activeWindow.webContents.getURL(), origin)) return false;
       pendingReaderLink = link;
       openWorkstation();
@@ -656,6 +687,11 @@ if (process.platform === "win32" && squirrelEvent) {
         return choice.response === 1;
       }, allowed);
     });
+    // Copies without a publisher signature are updated by hand: the official installer opens in the browser.
+    ipcMain.handle("desktop:download-update", event => {
+      if (!preferencesFrame(event) || !updateOrigin || fixture) return false;
+      return shell.openExternal(new URL(windowsInstallerPath, updateOrigin).href).then(() => true, () => false);
+    });
     ipcMain.handle("desktop:diagnostics", async event => {
       if (!preferencesFrame(event)) return null;
       const entries = await diagnostics.recent();
@@ -675,6 +711,7 @@ if (process.platform === "win32" && squirrelEvent) {
     ipcMain.handle("device:request", (event, request, searchId) => {
       if (preferencesFrame(event) && !(typeof request?.path === "string" && (
         (request.path.startsWith("/api/ai-gateway/") && request.path !== "/api/ai-gateway/ocr-review") ||
+        /^\/api\/ocr-services(?:\/|$)/u.test(request.path) ||
         (request.method === "GET" && request.path === "/api/reader/local-ocr/cloud-engines")
       ))) {
         return { ok: false, code: "not_authorized" };
@@ -882,7 +919,7 @@ if (process.platform === "win32" && squirrelEvent) {
       if (trustedFrame(event) || offlineFrame(event)) return originals.release(handle);
     });
     ipcMain.handle("original:summary", event =>
-      trustedFrame(event) || offlineFrame(event) || preferencesFrame(event) ? originals.cacheSummary() : { totalBytes: 0, maxBytes: 0, entries: [] });
+      trustedFrame(event) || offlineFrame(event) || preferencesFrame(event) ? originals.renewLeases().then(() => originals.cacheSummary()) : { totalBytes: 0, maxBytes: 0, entries: [] });
     ipcMain.handle("original:check-integrity", async event => {
       if (!preferencesFrame(event)) return { state: "unavailable" };
       const { sender } = event;
@@ -919,22 +956,25 @@ if (process.platform === "win32" && squirrelEvent) {
     ipcMain.handle("compute:extract", (event, key) =>
       trustedFrame(event) || offlineFrame(event) || preferencesFrame(event) ? compute.extractCachedBook(key) : { ok: false, code: "forbidden" });
     const ocrPlanner = event => (...args) => device.ocrDecision(event,...args);
+    const ocrService = event => id => device.openOcrService(event, id);
     ipcMain.handle("compute:cached-ocr", (event, action, language) =>
       trustedFrame(event) || offlineFrame(event) || preferencesFrame(event) ? cachedOcr.command(action, language, ocrPlanner(event)) : null);
     ipcMain.handle("compute:ocr", (event, key, language) =>
-      trustedFrame(event) || offlineFrame(event) || preferencesFrame(event) ? compute.recognizeMissing(key, language, undefined, undefined, undefined, { plan:ocrPlanner(event) }) : { ok: false, code: "forbidden" });
+      trustedFrame(event) || offlineFrame(event) || preferencesFrame(event) ? compute.recognizeMissing(key, language, undefined, undefined, undefined, { plan:ocrPlanner(event), openService:ocrService(event) }) : { ok: false, code: "forbidden" });
     ipcMain.handle("compute:recognize-reader-book", (event, handle, language) =>
-      trustedFrame(event) || offlineFrame(event) ? compute.recognizeReaderBook(handle, language, ocrPlanner(event)) : { ok: false, code: "forbidden" });
+      trustedFrame(event) || offlineFrame(event) ? compute.recognizeReaderBook(handle, language, ocrPlanner(event), ocrService(event)) : { ok: false, code: "forbidden" });
     ipcMain.handle("compute:reader-book-coverage", (event, handle) =>
       trustedFrame(event) || offlineFrame(event) ? compute.readerBookCoverage(handle) : null);
     ipcMain.handle("compute:cancel-reader-book", (event, handle) =>
       trustedFrame(event) || offlineFrame(event) ? compute.cancelReaderBook(handle) : false);
     ipcMain.handle("compute:recognize-reader-page", (event, handle, page, language, region) =>
-      trustedFrame(event) || offlineFrame(event) ? compute.recognizeReaderPage(handle, page, language, region, ocrPlanner(event)) : { ok: false, code: "forbidden" });
+      trustedFrame(event) || offlineFrame(event) ? compute.recognizeReaderPage(handle, page, language, region, ocrPlanner(event), ocrService(event)) : { ok: false, code: "forbidden" });
     ipcMain.handle("compute:correct-page-ocr", (event,handle,page,revision,text,region) =>
       trustedFrame(event) || offlineFrame(event) ? compute.correctPageOcr(handle,page,revision,text,region) : {ok:false,code:"source_unavailable"});
     ipcMain.handle("compute:read-page-ocr", (event, handle, page, region) =>
       trustedFrame(event) || offlineFrame(event) ? compute.readPageOcr(handle, page, region) : { state: "unavailable" });
+    ipcMain.handle("compute:read-book-ocr", (event, handle) =>
+      trustedFrame(event) || offlineFrame(event) ? compute.readBookOcr(handle) : null);
     ipcMain.handle("compute:retention-pages", (event, key) =>
       trustedFrame(event) || preferencesFrame(event) ? compute.listRetentionPages(key).catch(() => null) : null);
     ipcMain.handle("compute:retain-ocr", (event, key, requestId) =>
@@ -1050,7 +1090,16 @@ if (process.platform === "win32" && squirrelEvent) {
       const result = await recoverOverlay(event,evidence,"evidence.recover");
       return trustedFrame(event) && result.ok ? result.pending.length : null;
     });
-    ipcMain.handle("offline:retry", event => { if (offlineFrame(event) && activeWindow) void loadCore(activeWindow); });
+    ipcMain.handle("offline:retry", async (event, reading) => {
+      if (!offlineFrame(event) || !activeWindow) return;
+      // The workstation opens the page that was being read without a connection.
+      if (typeof reading?.key === "string" && Number.isSafeInteger(reading.page)) {
+        const source = (await offline.manage([reading.key]).catch(() => null))?.entries.find(entry => entry.key === reading.key)?.source;
+        const link = source && readerLinkRequest([`ac://reader/v1/${source.resourceId}/${source.sourceId}/${reading.page}`]);
+        if (link) pendingReaderLink = link;
+      }
+      if (offlineFrame(event) && activeWindow) void loadCore(activeWindow);
+    });
     ipcMain.handle("manuscript:begin-shared", async (event, target) => {
       const unavailable = {kind:"unavailable"};
       if (!trustedFrame(event)) return unavailable;

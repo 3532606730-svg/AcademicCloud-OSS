@@ -1,0 +1,49 @@
+/* Drafts read like pages in a list: name first, everything else quiet. */
+.draft-list { margin: 0; padding: 0; list-style: none; container: drafts / inline-size; }
+.draft-row {
+  display: grid; grid-template-columns: 18px minmax(0, 1fr) 132px 104px 28px; align-items: center; gap: 10px;
+  min-height: 38px; padding: 0 6px 0 8px; border-radius: 6px; color: var(--wb-text-3); font-size: 13px;
+}
+.draft-list[data-projects] .draft-row { grid-template-columns: 18px minmax(0, 1.6fr) minmax(0, 1fr) 132px 104px 28px; }
+.draft-row + .draft-row { box-shadow: 0 -1px 0 var(--wb-line-soft); }
+.draft-row:hover, .draft-row:has(:focus-visible) { background: var(--wb-row-hover, var(--wb-hover)); }
+.draft-row > svg { color: var(--wb-text-3); }
+html .draft-row .draft-open {
+  min-width: 0; min-height: 38px; padding: 0; border: 0; overflow: hidden; color: var(--wb-text); background: none; cursor: pointer;
+  font: 500 14px/1.4 var(--wb-font); text-align: start; text-overflow: ellipsis; white-space: nowrap;
+}
+html .draft-row .draft-open:disabled { color: var(--wb-text-2); cursor: default; }
+.draft-row form { min-width: 0; }
+html .draft-row form input { width: 100%; min-height: 30px; padding: 2px 8px; font: 500 14px/1.4 var(--wb-font); }
+.draft-row :is(.draft-project, .draft-size, time) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+html .draft-row .draft-more {
+  display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 6px; color: var(--wb-text-2); background: none; opacity: 0; cursor: pointer;
+}
+.draft-row:is(:hover, :focus-within) .draft-more { opacity: 1; }
+html .draft-row .draft-more:hover { background: color-mix(in srgb, currentColor 10%, transparent); }
+@container drafts (max-width: 640px) {
+  .draft-list .draft-row, .draft-list[data-projects] .draft-row { grid-template-columns: 18px minmax(0, 1fr) 96px 28px; }
+  .draft-row :is(.draft-project, .draft-size) { display: none; }
+}
+.draft-archive { margin-top: 20px; color: var(--wb-text-2); font-size: 13px; }
+.draft-archive summary { padding: 6px 8px; border-radius: 6px; cursor: pointer; }
+.draft-create { position: relative; display: flex; align-items: center; gap: 6px; }
+
+.writing-home { box-sizing: border-box; width: 100%; max-width: 1040px; margin: 0 auto; padding: 36px 44px 60px; }
+.writing-home > header { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; margin-bottom: 18px; }
+.writing-home h1 { flex: 1; min-width: 0; margin: 0; color: var(--wb-text); font: 700 28px/1.3 var(--wb-font); }
+.writing-home-tools { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; padding-bottom: 8px; border-bottom: 1px solid var(--wb-line); }
+.writing-home-tools label { display: inline-flex; align-items: center; gap: 6px; color: var(--wb-text-2); font-size: 13px; }
+html .writing-home-tools select { max-width: 320px; min-height: 28px; border-color: transparent; background-color: transparent; font-size: 13px; }
+html .writing-home-tools select:hover { background-color: var(--wb-hover); }
+.writing-home-tools .button:last-child { margin-inline-start: auto; }
+.writing-home-empty { padding: 40px 8px; color: var(--wb-text-2); font-size: 14px; line-height: 1.7; }
+.writing-home-empty strong { display: block; margin-bottom: 4px; color: var(--wb-text); font-size: 16px; }
+@media (max-width: 900px) { .writing-home { padding: 24px 20px 40px; } }
+
+html textarea.draft-title.draft-title.draft-title {
+  box-sizing: border-box; display: block; width: 100%; margin: 0; padding: 0; border: 0; resize: none; overflow: hidden; field-sizing: content;
+  color: inherit; background: none; font: inherit; letter-spacing: inherit; text-align: inherit;
+}
+html textarea.draft-title.draft-title.draft-title:focus { outline: 0; box-shadow: none; }
+.ms-opening { margin: 0; padding: 36px 44px; color: var(--wb-text-2); font-size: 14px; }

@@ -90,3 +90,9 @@ export function formatBytes(bytes: number): string {
   }
   return `${value < 10 ? value.toFixed(1) : value.toFixed(0)} ${units[index]}`;
 }
+
+/** "PDF" rather than "application/pdf". */
+export function fileKind(name: string, mediaType: string | null | undefined): string {
+  const ending = /\.([a-z0-9]{1,8})$/iu.exec(name)?.[1] ?? mediaType?.split("/")[1];
+  return ending?.toUpperCase() ?? "";
+}

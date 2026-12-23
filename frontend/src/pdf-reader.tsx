@@ -1,5 +1,5 @@
 import { isImeKey } from "./ime-key.ts";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type RefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import type { PDFDocumentLoadingTask, PDFDocumentProxy, PDFPageProxy, RenderTask, TextLayer } from "pdfjs-dist";
 import type { DocumentInitParameters } from "pdfjs-dist/types/src/display/api";
 import { loadPdfEngine, pdfDocumentOptions, type PdfEngine } from "./pdf-engine.ts";
@@ -12,10 +12,11 @@ import { ContributionVersions, OcrContributionPanel } from "./ocr-contributions.
 import { CurrentPageOcr, type ReaderLocalOcr } from "./local-ocr-ui.tsx";
 import { WholeBookOcr } from "./local-ocr-book-ui.tsx";
 import type { BookOcrDocument } from "./local-ocr-book-controller.ts";
+import { ReaderSelectionMenu, type SelectionAction } from "./reader-selection-menu.tsx";
 import { ReaderIcon, ReaderToolbar, type ReaderOcrView, type ReaderPanel } from "./reader-toolbar.tsx";
 import { PdfThumbnails } from "./pdf-thumbnails.tsx";
 import { readPdfPageTexts, MAX_TEXT_CHARS } from "./pdf-text.ts";
-import { readRecognizedPage, recognizedTextLayer, usableReaderNative, type ReaderSharedText, type RecognizedReaderPage } from "./shared-reader-text.ts";
+import { deviceReading, looksBlank, readRecognizedPage, recognizedTextLayer, usableReaderNative, type ReaderSharedText, type RecognizedReaderPage } from "./shared-reader-text.ts";
 import { useAssistantBroker, usePublishAssistantContext } from "./assistant-context.tsx";
 import { desktopHost } from "./desktop-host.ts";
 import type { VerifiedReaderPage } from "../../backend/src/research-agent/session-service.ts";
@@ -93,12 +94,16 @@ export interface PdfReaderProps {
   scholarGuard?: RefObject<(() => boolean) | null>;
   onNewNote?: (selected?: { physicalPage: number; quote: string }) => void;
   onSaveEvidence?: ((payload: { physicalPage: number; quote: string }) => void) | undefined;
+  /** Puts the passage with a footnote into the draft that is open beside this document. */
+  onQuoteToDraft?: ((payload: { physicalPage: number; quote: string; origin: string; requestId: string }) => Promise<void>) | undefined;
   evidenceFromSelection?: boolean;
   v1Api?: V1WorkstationApi;
   /** Typed AI actions on the current selection; omitted where no AI gateway is composed. */
   localOcr?: ReaderLocalOcr | undefined;
   sharedText?: ReaderSharedText | undefined;
   focusReading?: boolean;
+  /** Further actions on this document, placed at the end of the reading tools. */
+  toolbarActions?: ReactNode;
 }
 
 const MAX_CANVAS_PIXELS = 12_000_000;
@@ -221,7 +226,14 @@ export function PdfReader(props: PdfReaderProps) {
   const remoteSize = props.remoteSource?.size;
   const { language } = useLanguage();
   const zh = language === "zh-CN";
-  const [recognizedState, setRecognizedState] = useState<{ source: ReaderSharedText; revision: number; value: RecognizedReaderPage } | null>(null);
+  const [recognizedState, setRecognizedState] = useState<{ source: ReaderSharedText | undefined; device: string | undefined; revision: number; value: RecognizedReaderPage } | null>(null);
+  /** A scanned page that nobody has read yet, and the page the researcher just asked to have read. */
+  const [unreadPage, setUnreadPage] = useState<number | null>(null);
+  const [scanRequest, setScanRequest] = useState<number | null>(null);
+  const [scanHintClosed, setScanHintClosed] = useState(false);
+  /** An own second computer is only offered once it has been paired, and only used when chosen here. */
+  const [pairedDevice, setPairedDevice] = useState(false);
+  const [viaPaired, setViaPaired] = useState(false);
   const [nativeTextReady, setNativeTextReady] = useState<NativeTextReady | null>(null);
   const localScholarGuard = useRef<(() => boolean) | null>(null);
   const scholarGuard = props.scholarGuard ?? localScholarGuard;
@@ -292,8 +304,8 @@ export function PdfReader(props: PdfReaderProps) {
   const [renderedScale, setRenderedScale] = useState(1);
   const [paintedOcrPage, setPaintedOcrPage] = useState<PaintedOcrPage | null>(null);
   const [ocrRefresh, setOcrRefresh] = useState(0);
-  const recognizedPage = props.sharedText && recognizedState?.source.api === props.sharedText.api
-    && recognizedState.source.resourceId === props.sharedText.resourceId && recognizedState.source.sourceId === props.sharedText.sourceId
+  const recognizedPage = recognizedState && recognizedState.device === props.deviceOcrHandle && recognizedState.source?.api === props.sharedText?.api
+    && recognizedState.source?.resourceId === props.sharedText?.resourceId && recognizedState.source?.sourceId === props.sharedText?.sourceId
     && recognizedState.value.page === page && recognizedState.revision === ocrRefresh ? recognizedState.value : null;
   const [deviceBookBusy, setDeviceBookBusy] = useState(false);
   const [bookOcrBusy, setBookOcrBusy] = useState(false);
@@ -323,6 +335,7 @@ export function PdfReader(props: PdfReaderProps) {
     if (scholarGuard.current?.() === false) return;
     setScholarlyOpen(false);
     setReview(null);
+    setViaPaired(false);
     panelTrigger.current = trigger;
     if (nextOcrView) setOcrView(nextOcrView);
     setPanel((current) => current === next && !nextOcrView ? null : next);
@@ -375,7 +388,7 @@ export function PdfReader(props: PdfReaderProps) {
   const busy = !document || rendering || navigationPending;
 
   useEffect(() => { alive.current = true; return () => { alive.current = false; textOperation.current++; textController.current?.abort(); }; }, []);
-  useEffect(() => { textOperation.current++; textController.current?.abort(); setTextBusy(false); setResults([]); setSelection(null); setToolMessage("");
+  useEffect(() => { textOperation.current++; textController.current?.abort(); setTextBusy(false); setResults([]); setSelection(null); setToolMessage(""); setScanHintClosed(false);
     setPanel(current => (current === "device-ocr" || current === "device-book") && localFile && props.deviceOcrHandle ? current : null);
   }, [url, localFile, retry]);
   useEffect(() => { highlightRequest.current++; highlightSaving.current = false; setPendingHighlight(null); setSaving(false); }, [url, localFile, retry]);
@@ -584,19 +597,31 @@ export function PdfReader(props: PdfReaderProps) {
 
   useEffect(() => {
     setRecognizedState(null);
-    const source = props.sharedText, ready = nativeTextReady;
-    if (!source || !ready || geometry.current !== ready.geometry || usableReaderNative(ready.text)) return;
+    setUnreadPage(null);
+    const source = props.sharedText, ready = nativeTextReady, device = props.deviceOcrHandle, readDevice = device ? desktopHost()?.compute?.readPageOcr : undefined;
+    if (!ready || !source && !readDevice || geometry.current !== ready.geometry || usableReaderNative(ready.text)) return;
+    let blank: boolean | undefined;
     let stopped = false, layer: HTMLDivElement | null = null, timer = 0;
-    let displayedText: string | undefined, retryDelay = 2000, pending = false;
+    let displayedText: string | undefined, ownText = false, retryDelay = 2000, pending = false;
     const visible = () => window.document.visibilityState !== "hidden";
     let active: AbortController | null = null;
-    const current = () => !stopped && geometry.current === ready.geometry
-      && callbacks.current.sharedText?.api === source.api && callbacks.current.sharedText.resourceId === source.resourceId
-      && callbacks.current.sharedText.sourceId === source.sourceId;
+    const current = () => !stopped && geometry.current === ready.geometry && callbacks.current.deviceOcrHandle === device
+      && callbacks.current.sharedText?.api === source?.api && callbacks.current.sharedText?.resourceId === source?.resourceId
+      && callbacks.current.sharedText?.sourceId === source?.sourceId;
+    // The researcher's own reading comes first; the Library may hold one that somebody shared.
+    const read = async (signal: AbortSignal) => {
+      const own = device && readDevice ? await readDevice(device, ready.geometry.page).then(value => deviceReading(value, ready.geometry.page), () => null) : null;
+      return own ?? (source ? readRecognizedPage(source, props.localOcr, ready.geometry.page, signal) : null);
+    };
     const clear = () => {
       displayedText = undefined;
       layer?.remove(); layer = null; ready.element.hidden = false;
       setRecognizedState(null); setTextUnavailable(true);
+    };
+    const unread = () => {
+      clear();
+      blank ??= looksBlank(ready.geometry.sheet.querySelector("canvas"));
+      setUnreadPage(blank ? null : ready.geometry.page);
     };
     const load = async () => {
       if (!current() || !visible() || active) return;
@@ -606,9 +631,9 @@ export function PdfReader(props: PdfReaderProps) {
       let deadline = 0;
       try {
         const timeout = new Promise<never>((_, reject) => { deadline = window.setTimeout(() => reject(new Error("connection_timeout")), 5000); });
-        const value = await Promise.race([readRecognizedPage(source, props.localOcr, ready.geometry.page, abort.signal), timeout]);
+        const value = await Promise.race([read(abort.signal), timeout]);
         if (!current() || abort.signal.aborted) return;
-        if (!value) { clear(); return; }
+        if (!value) { unread(); return; }
         // Recheck access without replacing a live text selection on an unchanged page.
         const snapshot = JSON.stringify(value);
         if (snapshot === displayedText) return;
@@ -617,16 +642,17 @@ export function PdfReader(props: PdfReaderProps) {
         const next = recognizedTextLayer(value, ready.geometry.viewport.width, ready.geometry.viewport.height, delta);
         layer?.remove(); layer = next; ready.element.hidden = true;
         if (layer) ready.geometry.sheet.append(layer);
-        displayedText = snapshot;
-        setRecognizedState({ source, revision: ocrRefresh, value }); setTextUnavailable(!layer);
-      } catch { if (current() && !abort.signal.aborted) clear(); }
+        displayedText = snapshot; ownText = !value.shared;
+        setUnreadPage(null);
+        setRecognizedState({ source, device, revision: ocrRefresh, value }); setTextUnavailable(!layer);
+      } catch { if (current() && !abort.signal.aborted) { if (device) unread(); else clear(); } }
       finally {
         window.clearTimeout(deadline);
         abort.abort();
         if (active === abort && current() && visible()) {
           active = null;
-          // Visible results need prompt revocation. Empty scans have no task status.
-          const delay = displayedText ? 4000 : retryDelay;
+          // Shared text needs prompt revocation. This computer announces changes to its own readings.
+          const delay = displayedText ? ownText ? 60000 : 4000 : retryDelay;
           retryDelay = displayedText ? 2000 : Math.min(60000, retryDelay * 2);
           timer = window.setTimeout(load, pending ? 250 : delay);
         }
@@ -658,7 +684,7 @@ export function PdfReader(props: PdfReaderProps) {
       window.removeEventListener("online", refresh);
       layer?.remove(); ready.element.hidden = false;
     };
-  }, [nativeTextReady, props.sharedText?.api, props.sharedText?.resourceId, props.sharedText?.sourceId, props.localOcr?.api, props.localOcr?.accountId, ocrRefresh, rotation]);
+  }, [nativeTextReady, props.deviceOcrHandle, props.sharedText?.api, props.sharedText?.resourceId, props.sharedText?.sourceId, props.localOcr?.api, props.localOcr?.accountId, ocrRefresh, rotation]);
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: 0, left: 0 });
@@ -716,9 +742,13 @@ export function PdfReader(props: PdfReaderProps) {
       if (!current || rendering || navigationPending || !selected || selected.isCollapsed || selected.rangeCount !== 1) { setSelection(null); return; }
       const textLayer = current.sheet.querySelector(".textLayer:not([hidden])");
       const range = selected.getRangeAt(0);
-      if (!textLayer?.contains(range.startContainer) || !textLayer.contains(range.endContainer)) { setSelection(null); return; }
+      // Some services return the words without their place on the page. They can be quoted from the text beside it.
+      const reading = contextRef.current?.querySelector("[data-reading]");
+      const beside = !!reading?.contains(range.startContainer) && reading.contains(range.endContainer);
+      if (!beside && (!textLayer?.contains(range.startContainer) || !textLayer.contains(range.endContainer))) { setSelection(null); return; }
       const text = selected.toString().trim();
       if (!text || text.length > 8000) { setSelection(null); return; }
+      if (beside) { setSelection({ physicalPage: current.page, text, rects: [], color: "yellow" }); return; }
       const bounds = current.sheet.getBoundingClientRect();
       const [x0, y0, x1, y1] = current.pdfPage.view as [number, number, number, number];
       if (!bounds.width || !bounds.height || x1 <= x0 || y1 <= y0) { setSelection(null); return; }
@@ -778,7 +808,7 @@ export function PdfReader(props: PdfReaderProps) {
     catch { setToolMessage(zh ? "无法访问剪贴板，请选中文字后使用 Ctrl/Cmd+C" : "Clipboard unavailable; select text and press Ctrl/Cmd+C"); }
   };
   const createHighlight = async () => {
-    if (!selection || selection.physicalPage !== page || !props.onCreateHighlight || saving || highlightSaving.current || busy) return;
+    if (!selection?.rects.length || selection.physicalPage !== page || !props.onCreateHighlight || saving || highlightSaving.current || busy) return;
     const draft = selection;
     const request = ++highlightRequest.current;
     highlightSaving.current = true;
@@ -827,6 +857,7 @@ export function PdfReader(props: PdfReaderProps) {
     const chunks: string[] = [];
     let totalChars = 0, nonempty = false, reachedLimit = false;
     try {
+      const recognized = new Map((props.deviceOcrHandle && await desktopHost()?.compute?.readBookOcr?.(props.deviceOcrHandle).catch(() => null) || []).map(item => [item.page, item]));
       for (let physicalPage=start; physicalPage<=end; physicalPage++) {
         if (isCancelled()) return;
         if (Date.now() > deadline) { reachedLimit = true; break; }
@@ -837,7 +868,8 @@ export function PdfReader(props: PdfReaderProps) {
         if (isCancelled()) return;
         const entry = result.pages[0];
         if (!entry) break;
-        const text = entry.text;
+        const saved = recognized.get(physicalPage);
+        const text = !saved ? entry.text : !usableReaderNative(entry.text) ? saved.text : saved.supplement ? entry.text + "\n" + saved.text : entry.text;
         totalChars += text.length;
         nonempty ||= !!text.trim();
         if (mode === "export") chunks.push((zh ? "第 " : "Page ") + physicalPage + (zh ? " 页" : "") + "\n" + text + "\n");
@@ -857,7 +889,7 @@ export function PdfReader(props: PdfReaderProps) {
         await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
       }
       if (isCancelled()) return;
-      if (!nonempty) { setToolMessage(props.localOcr ? (zh ? "此范围没有可提取的 PDF 原生文字；扫描页可使用当前页OCR。" : "No native PDF text in this range; scanned pages can use current-page OCR.") : (zh ? "此范围没有可提取的 PDF 原生文字。" : "No native PDF text in this range.")); return; }
+      if (!nonempty) { setToolMessage(ocrPanel ? (zh ? "这份文献还没有文字，请先识别（阅读工具 → 识别文字）。" : "This document has no text yet. Recognize it first (Reading tools → Recognize text).") : (zh ? "此范围没有可提取的文字。" : "There is no text in this range.")); return; }
       if (mode === "export") {
         if (reachedLimit) { setToolMessage(zh ? "已达到本次文字或时间上限，请缩小页码范围后导出" : "Text or time limit reached; export a smaller page range"); return; }
         const objectUrl = URL.createObjectURL(new Blob(["\ufeff", chunks.join("\n")], { type: "text/plain;charset=utf-8" }));
@@ -866,7 +898,7 @@ export function PdfReader(props: PdfReaderProps) {
         link.click(); window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
       }
       setToolMessage(mode === "export" ? (zh ? "已请求导出，请检查浏览器下载。" : "Export requested. Check your browser downloads.") : (reachedLimit ? (zh ? "已达到本次搜索上限，请缩小页码范围继续" : "Search limit reached; narrow the page range to continue") : (zh ? "搜索完成，共 " + found.length + " 处" : "Search complete: " + found.length + " matches")));
-    } catch { if (!isCancelled()) setToolMessage(zh ? "读取原生文字失败，请重试" : "Could not read native text; please retry"); }
+    } catch { if (!isCancelled()) setToolMessage(zh ? "没有读到文字，请重试" : "Could not read the text; please retry"); }
     finally { if (textController.current === controller) textController.current = null; if (!isCancelled()) setTextBusy(false); }
   };
 
@@ -949,20 +981,40 @@ export function PdfReader(props: PdfReaderProps) {
   const onDevice = panel === "device-book" || panel === "device-ocr";
   const changeOcrScope = (scope: ReaderOcrView) => {
     setOcrView(scope);
-    if (scope === "book") setPanel(onDevice && preferDeviceBook ? "device-book" : "ocr");
-    else setPanel(onDevice && canScanOnDevice ? "device-ocr" : "ocr");
+    if (scope === "book") setPanel(!viaPaired && preferDeviceBook ? "device-book" : "ocr");
+    else setPanel(!viaPaired && canScanOnDevice ? "device-ocr" : "ocr");
   };
+  const servicesApi = props.localOcr?.api.services, servicesAccount = props.localOcr?.accountId;
+  const ocrServices = useMemo(() => servicesApi && servicesAccount ? { api: servicesApi, accountId: servicesAccount } : undefined, [servicesApi, servicesAccount]);
   const deviceOcrHandle = props.deviceOcrHandle;
   const deviceOcrSource = props.contextIdentity;
   const correctionScope = JSON.stringify([props.localOcr?.accountId,deviceOcrHandle,deviceOcrSource?.resourceId,deviceOcrSource?.sourceId]);
   const bookScope = ocrSourceKey || correctionScope;
   const correctionDrafts = useMemo<DeviceCorrectionDrafts>(() => new Map(), [correctionScope,localFile]);
+  // The workstation's assistant reads recognised pages itself. An assistant on a server only gets this page, for one question.
+  const readsOwnPages = !!desktopHost()?.localCore;
   const askWithDeviceOcr = assistantBroker?.available && validPage && !navigationPending && deviceOcrHandle && deviceOcrSource
     ? (correctionRevision?:number) => assistantBroker.ask({ message: "", scope: "page", send: false,
-      devicePageOcr: { handle: deviceOcrHandle, resourceId: deviceOcrSource.resourceId, sourceId: deviceOcrSource.sourceId, physicalPage: page,
-        ...(correctionRevision && {correctionRevision}) } })
+      ...(!readsOwnPages && { devicePageOcr: { handle: deviceOcrHandle, resourceId: deviceOcrSource.resourceId, sourceId: deviceOcrSource.sourceId, physicalPage: page,
+        ...(correctionRevision && {correctionRevision}) } }) })
     : undefined;
-  const panelTitle = panel === "device-book" ? (zh ? "整书识别" : "Whole-book OCR") : panel === "device-ocr" ? (zh ? "本机 OCR 结果" : "On-device OCR results") : panel === "recognized-text" ? (zh ? "识别文字" : "Recognized text") : panel === "search" ? (zh ? "文内搜索与导出" : "Search and export") : panel === "outline" ? (zh ? "文档目录" : "Document outline") : panel === "thumbnails" ? (zh ? "页面缩略图" : "Page thumbnails") : panel === "highlights" ? (zh ? "我的高亮" : "My highlights") : panel === "ai" ? (zh ? "AI 助手" : "AI assistant") : (zh ? "私有OCR" : "Private OCR");
+  const ocrPanel = canScanOnDevice ? "device-ocr" as const : props.localOcr ? "ocr" as const : localOcrRead && deviceOcrHandle ? "device-ocr" as const : canScanBook ? "device-book" as const : undefined;
+  const panelTitle = review && panel === "device-ocr" ? (zh ? "回答所用的文字" : "Text used for this answer") : onBook || panel === "device-ocr" || panel === "ocr" ? (zh ? "识别文字" : "Text recognition")
+    : panel === "recognized-text" ? (zh ? "本页文字" : "Page text") : panel === "search" ? (zh ? "搜索与导出" : "Search and export") : panel === "outline" ? (zh ? "目录" : "Outline") : panel === "thumbnails" ? (zh ? "缩略图" : "Thumbnails")
+    : panel === "highlights" ? (zh ? "我的高亮" : "My highlights") : (zh ? "AI 助手" : "AI assistant");
+  const paired = props.localOcr?.api, lookForPaired = onDevice && !review && !!paired;
+  useEffect(() => {
+    if (!lookForPaired || !paired) return;
+    const request = new AbortController();
+    void paired.devices(request.signal).then(devices => { if (!request.signal.aborted) setPairedDevice(devices.some(device => !device.revokedAt)); }, () => {});
+    return () => request.abort();
+  }, [lookForPaired, paired]);
+  const otherDevice = props.localOcr && !review && (onDevice ? pairedDevice : panel === "ocr" && (onBook ? canScanBook : canScanOnDevice)) &&
+    <button type="button" className="pdf-reader__text-button" onClick={() => {
+      setViaPaired(onDevice);
+      setOcrView(onBook ? "book" : "page");
+      setPanel(onDevice ? "ocr" : onBook ? "device-book" : "device-ocr");
+    }}>{onDevice ? (zh ? "改用已配对的电脑识别" : "Use a paired computer instead") : (zh ? "← 返回" : "← Back")}</button>;
 
   const assistantNative = nativeTextReady?.geometry.page === page && geometry.current === nativeTextReady.geometry
     && paintedOcrPage?.isCurrent() && usableReaderNative(nativeTextReady.text) ? nativeTextReady.text : null;
@@ -987,6 +1039,31 @@ export function PdfReader(props: PdfReaderProps) {
 
   const [translationSelection, setTranslationSelection] = useState<{ physicalPage: number; quote: string } | null>(null);
   const currentExcerpt = !busy && selection?.physicalPage === page ? { physicalPage: page, quote: selection.text.trim() } : null;
+  const quoting = useRef(false);
+  const quoteToDraft = async () => {
+    if (!currentExcerpt || !props.onQuoteToDraft || quoting.current) return;
+    quoting.current = true;
+    setToolMessage(zh ? "正在核对出处并放入文稿…" : "Checking the source and adding it to the draft…");
+    // Text read by a machine stays marked as such in the footnote.
+    const origin = !recognizedPage ? "" : recognizedPage.contributor ? (zh ? "公共校订 · " : "Shared correction · ") + recognizedPage.contributor
+      : recognizedPage.origin === "human_correction" ? (zh ? "据本人校订文字" : "own corrected text") : (zh ? "机器识别文字，未校订" : "machine-read text, not corrected");
+    try {
+      await props.onQuoteToDraft({ ...currentExcerpt, origin, requestId: crypto.randomUUID() });
+      window.getSelection()?.removeAllRanges();
+      if (alive.current) setToolMessage(zh ? "已引用到文稿，出处写在脚注里。在文稿中按 Ctrl+Z 可以撤销。" : "Quoted in the draft with its source in a footnote. Press Ctrl+Z in the draft to undo.");
+    } catch {
+      if (alive.current) setToolMessage(zh ? "没有放入文稿：原件或文稿刚有变化，请再试一次。" : "Not added: the original or the draft just changed. Try again.");
+    } finally { quoting.current = false; }
+  };
+  const selectionActions: SelectionAction[] = !currentExcerpt ? [] : [
+    ...(props.onQuoteToDraft ? [{ label: zh ? "引用到文稿" : "Quote in draft", main: true, run: () => void quoteToDraft() }] : []),
+    ...(props.onSaveEvidence ? [{ label: zh ? "证据卡" : "Evidence card", run: () => props.onSaveEvidence?.(currentExcerpt) }] : []),
+    ...(props.onCreateHighlight && selection?.rects.length ? [{ label: zh ? "高亮" : "Highlight", disabled: saving, run: () => void createHighlight() }] : []),
+    ...(props.onNewNote ? [{ label: zh ? "记笔记" : "Take note", run: () => props.onNewNote?.(currentExcerpt) }] : []),
+    ...(props.v1Api && props.contextIdentity?.libraryId && !scholarlyOpen ? [{ label: zh ? "翻译" : "Translate", run: () => openTranslation() }] : []),
+    ...(!props.manuscriptPreview && assistantBroker?.available ? [{ label: zh ? "问助手" : "Ask assistant", run: () => assistantBroker.setPresentation("dock") }] : []),
+    { label: zh ? "复制" : "Copy", run: () => void copySelection() },
+  ];
   const openTranslation = () => {
     if (scholarlyOpen) { if (scholarGuard.current?.() !== false) setScholarlyOpen(false); return; }
     setTranslationSelection(currentExcerpt);
@@ -996,11 +1073,13 @@ export function PdfReader(props: PdfReaderProps) {
 
   return (
     <section className="pdf-reader" onKeyDown={onKeyDown} aria-label={zh ? `PDF 阅读器：${title}` : `PDF reader: ${title}`}>
-      <ReaderToolbar zh={zh} page={page} pageDraft={pageDraft} pageCount={pageCount} navigationPending={navigationPending} ready={!!document} busy={busy} renderedScale={renderedScale} fitWidth={zoom === "width"} selection={!!selection} canHighlight={!!props.onCreateHighlight} saving={saving} hasHighlights={!!props.highlights} highlightCount={props.highlights?.length ?? 0} showHighlights={showHighlights} hasOcr={!!props.localOcr} preferDeviceBook={preferDeviceBook} hasDeviceOcr={!!localOcrRead && (!!props.deviceOcrHandle || canScanOnDevice)} canScanOnDevice={canScanOnDevice} hasAssistant={!props.manuscriptPreview && !!assistantBroker?.available} focusReading={props.focusReading ?? false} activePanel={panel} onPageDraft={setPageDraft} onSubmitPage={submitPage} onNavigate={goToPage} onZoom={changeZoom} onFitWidth={() => setZoom("width")} onCopy={() => void copySelection()} onHighlight={() => void createHighlight()} onNewNote={props.onNewNote ? () => props.onNewNote?.(currentExcerpt ?? undefined) : undefined}
+      <ReaderToolbar actions={props.toolbarActions} zh={zh} page={page} pageDraft={pageDraft} pageCount={pageCount} navigationPending={navigationPending} ready={!!document} busy={busy} renderedScale={renderedScale} fitWidth={zoom === "width"} selection={!!selection} canHighlight={!!props.onCreateHighlight} saving={saving} hasHighlights={!!props.highlights} highlightCount={props.highlights?.length ?? 0} showHighlights={showHighlights} ocrPanel={ocrPanel} highlightable={!selection || selection.rects.length > 0} hasAssistant={!props.manuscriptPreview && !!assistantBroker?.available} focusReading={props.focusReading ?? false} activePanel={panel} onPageDraft={setPageDraft} onSubmitPage={submitPage} onNavigate={goToPage} onZoom={changeZoom} onFitWidth={() => setZoom("width")} onCopy={() => void copySelection()} onHighlight={() => void createHighlight()} onNewNote={props.onNewNote ? () => props.onNewNote?.(currentExcerpt ?? undefined) : undefined}
         onTranslation={props.v1Api && props.contextIdentity?.libraryId ? openTranslation : undefined} translationOpen={scholarlyOpen} evidenceSelectionNeeded={props.evidenceFromSelection === true && selection?.physicalPage !== page} onSaveEvidence={props.onSaveEvidence ? () => {
         if (busy || (props.evidenceFromSelection && !currentExcerpt)) return;
         props.onSaveEvidence?.({ physicalPage: page, quote: currentExcerpt?.quote ?? "" });
       } : undefined} onRotate={(direction) => setRotation((value) => (value + (direction === "left" ? 270 : 90)) % 360)} onShowHighlights={setShowHighlights} onOpenPanel={(next, trigger, view) => { if (next === "ai") { assistantBroker?.setPresentation("dock"); return; } openPanel(next, trigger, view); }} />
+      {selectionActions.length > 0 && <ReaderSelectionMenu area={contextRef.current?.contains(window.getSelection()?.anchorNode ?? null) ? contextRef : scrollRef}
+        quote={currentExcerpt!.quote} actions={selectionActions} zh={zh} />}
       <div className={`pdf-reader__body${panel ? " pdf-reader__body--context" : ""}${panel === "thumbnails" ? " pdf-reader__body--thumbnails" : ""}`}>
       <div ref={scrollRef} className="pdf-reader__viewport" tabIndex={0} onPointerDown={(event) => event.currentTarget.focus({ preventScroll: true })}
         role="region" aria-label={zh ? "PDF 页面，左右方向键翻页，滚动至页边继续翻页" : "PDF page; Left / Right to navigate, scroll past page edges to turn"} aria-busy={busy && !error && !invalidPage}>
@@ -1015,54 +1094,55 @@ export function PdfReader(props: PdfReaderProps) {
         </div>}
         <div ref={surfaceRef} className="pdf-reader__surface" hidden={!!error || invalidPage} />
       </div>
+      {unreadPage === page && canScanOnDevice && !onDevice && panel !== "ocr" && !scanHintClosed && !busy && !deviceBookBusy && !props.manuscriptPreview &&
+        <div className="pdf-reader__scan-hint" role="note"><span>{zh ? "这一页是扫描图，还不能搜索、划选和引用。" : "This page is a scan. It cannot be searched, selected or cited yet."}</span>
+          <button type="button" onClick={event => { setScanRequest(page); openPanel("device-ocr", event.currentTarget, "page"); }}>{zh ? "识别这一页" : "Read this page"}</button>
+          {canScanBook && <button type="button" onClick={event => openPanel(preferDeviceBook ? "device-book" : "ocr", event.currentTarget, "book")}>{zh ? "识别整本" : "Read the whole book"}</button>}
+          <button type="button" className="pdf-reader__icon-button" aria-label={zh ? "关闭提示" : "Close this hint"} onClick={() => setScanHintClosed(true)}><ReaderIcon name="close" /></button>
+        </div>}
       <aside ref={contextRef} className={`pdf-reader__context${panel ? " is-open" : ""}`} data-panel={panel ?? "closed"} data-ocr-view={ocrView} aria-label={panel ? panelTitle : undefined}>
         {panel && <header className="pdf-reader__context-heading"><h3 ref={contextHeading} tabIndex={-1}>{panelTitle}</h3><button type="button" className="pdf-reader__icon-button" aria-label={zh ? "关闭阅读侧栏" : "Close reader panel"} onClick={closePanel}><ReaderIcon name="close" /></button></header>}
         <div className="pdf-reader__context-content">
           {panel === "thumbnails" && document && <PdfThumbnails document={document} page={page} navigationPending={navigationPending} onNavigate={navigateThumbnail} onThumbnailSettled={thumbnailSettled} zh={zh} rotation={rotation} />}
           {panel === "search" && <div className="pdf-reader__panel">
             <form className="pdf-reader__search-form" onSubmit={(event) => { event.preventDefault(); void readText("search"); }}>
-              <input type="text" aria-label={zh ? "搜索 PDF 原生文字" : "Search native PDF text"} placeholder={zh ? "在文档中搜索" : "Search this document"} value={query} maxLength={200} onChange={(event) => setQuery(event.target.value)} />
+              <input type="text" aria-label={zh ? "在文档中搜索" : "Search this document"} placeholder={zh ? "在文档中搜索" : "Search this document"} value={query} maxLength={200} onChange={(event) => setQuery(event.target.value)} />
               <div className="pdf-reader__search-range"><label>{zh ? "从" : "From"}<input aria-label={zh ? "文字操作起始页" : "Text operation first page"} type="number" min="1" max={pageCount ?? 1} value={rangeStart} onChange={(event) => setRangeStart(event.target.value)} /></label><label>{zh ? "到" : "To"}<input aria-label={zh ? "文字操作结束页" : "Text operation last page"} type="number" min="1" max={pageCount ?? 1} placeholder={String(pageCount ?? 1)} value={rangeEnd} onChange={(event) => setRangeEnd(event.target.value)} /></label></div>
               <div className="pdf-reader__panel-actions"><button type="submit" disabled={!document || textBusy || !query.trim()}>{zh ? "搜索" : "Search"}</button><button type="button" disabled={!document || textBusy} onClick={() => void readText("export")}>{zh ? "导出文字" : "Export text"}</button>{textBusy && <button type="button" onClick={cancelTextOperation}>{zh ? "取消" : "Cancel"}</button>}</div>
             </form>
-            <p className="pdf-reader__hint">{zh ? "搜索与导出原生文字，默认整份文献。" : "Search or export native text. The whole document is read unless you set a page range."}{(canScanOnDevice || props.localOcr) && <button type="button" className="pdf-reader__inline-action" onClick={() => setPanel(canScanOnDevice ? "device-ocr" : "ocr")}>{zh ? "扫描页使用OCR" : "Use OCR for scanned pages"}</button>}</p>
+            <p className="pdf-reader__hint">{zh ? "搜索整份文献，识别过的扫描页也能搜到。" : "Searches the whole document, including recognized scans."}{ocrPanel && <button type="button" className="pdf-reader__inline-action" onClick={() => { setOcrView("page"); setPanel(ocrPanel); }}>{zh ? "识别扫描页的文字" : "Recognize scanned pages"}</button>}</p>
             {!!results.length && <p className="pdf-reader__result-count">{zh ? `${results.length} 处匹配` : `${results.length} matches`}</p>}
             <ol className="pdf-reader__results">{results.map((result, index) => <li key={index}><button type="button" onClick={() => goToPage(result.page)}><strong>{zh ? "第 " + result.page + " 页" : "Page " + result.page}</strong><span>{result.excerpt}</span></button></li>)}</ol>
           </div>}
           {(props.localOcr || canScanBook) && !review && (panel === "ocr" || panel === "device-book" || (panel === "device-ocr" && canScanOnDevice)) &&
-            <div className="pdf-reader__ocr-tabs" role="group" aria-label={zh ? "OCR范围" : "OCR scope"}>
+            <div className="pdf-reader__ocr-tabs" role="group" aria-label={zh ? "识别范围" : "Pages to read"}>
               {(canScanOnDevice || props.localOcr) && <button type="button" aria-pressed={!onBook} onClick={() => changeOcrScope("page")}>{zh ? "当前页" : "Current page"}</button>}
-              <button type="button" aria-pressed={onBook} onClick={() => changeOcrScope("book")}>{zh ? "整书" : "Whole book"}</button>
+              <button type="button" aria-pressed={onBook} onClick={() => changeOcrScope("book")}>{zh ? "整本书" : "Whole book"}</button>
             </div>}
-          {canScanBook && compute && <DesktopBookOcr key={bookScope} compute={compute} handle={deviceOcrHandle}
+          {canScanBook && compute && <DesktopBookOcr key={bookScope} compute={compute} services={ocrServices} handle={deviceOcrHandle}
             prepare={props.cacheForPageOcr} visible={panel === "device-book"} blocked={bookOcrBusy || pageOcrBusy || !!props.cachingForOcr || !document}
             onBusyChange={setDeviceBookBusy} onReview={target => {
               if (!canScanOnDevice) return navigateThumbnail(target);
               goToPage(target);
               changeOcrScope("page");
             }} zh={zh} />}
-          {props.localOcr && !review && (onDevice || panel === "ocr") && (onBook ? canScanBook : canScanOnDevice) &&
-            <button type="button" className="pdf-reader__text-button" onClick={() => {
-              setOcrView(onBook ? "book" : "page");
-              setPanel(onDevice ? "ocr" : onBook ? "device-book" : "device-ocr");
-            }}>
-              {onDevice ? (zh ? "其他设备或云端" : "Other devices or cloud") : (zh ? "在本机识别" : "On this device")}
-            </button>}
+          {!onDevice && otherDevice}
           {panel === "device-ocr" && (props.deviceOcrHandle || props.cacheForPageOcr) && localOcrRead &&
-            <DesktopPageOcrPanel key={`${correctionScope}:${url}:${page}`} drafts={correctionDrafts} handle={props.deviceOcrHandle} physicalPage={page} read={localOcrRead} zh={zh}
+            <DesktopPageOcrPanel key={`${correctionScope}:${url}:${page}`} services={ocrServices} drafts={correctionDrafts} handle={props.deviceOcrHandle} physicalPage={page} read={localOcrRead} zh={zh}
               contribution={props.contextIdentity?.libraryId && props.localOcr?.api.contributions && props.contextIdentity.sourceId === props.localOcr.sourceId &&
                 props.contextIdentity.resourceId === props.localOcr.resourceId ? text => <OcrContributionPanel api={props.localOcr!.api.contributions!}
                   page={{resourceId: props.localOcr!.resourceId, sourceId: props.localOcr!.sourceId, physicalPage: page}} text={text}/> : undefined}
-              prepare={props.cacheForPageOcr}
+              prepare={props.cacheForPageOcr} scanNow={scanRequest === page} onScanStarted={() => setScanRequest(null)}
               frame={paintedOcrPage?.isCurrent() && geometry.current?.page === page ? geometry.current : null}
               {...(review?.physicalPage === page && review.sourceId === deviceOcrSource?.sourceId && review.deviceText && { review: review.deviceText })}
               {...(canScanOnDevice && compute && { compute, scanReady: validPage && !deviceBookBusy && !props.cachingForOcr && !navigationPending && !busy && !error && geometry.current?.page === page })}
-              {...(askWithDeviceOcr ? { onAsk: askWithDeviceOcr } : {})} />}
+              {...(askWithDeviceOcr ? { onAsk: askWithDeviceOcr, askOnce: !readsOwnPages } : {})} />}
+          {onDevice && otherDevice}
           {panel === "recognized-text" && <div className="pdf-reader__panel pdf-reader__recognized-plain">
             {recognizedPage ? <><p>{recognizedPage.contributor ? (zh ? "公共校订 · " : "Shared correction · ") + recognizedPage.contributor : recognizedPage.origin === "human_correction" ? (zh ? "人工校对 · 仅自己可见" : "Human correction · private") : recognizedPage.shared ? (zh ? "共享机器识别" : "Shared machine OCR") : (zh ? "私有机器识别" : "Private machine OCR")}</p>
               {recognizedPage.engineId && <small>{recognizedPage.engineId}</small>}
               {recognizedPage.truncated && <p>{zh ? "本页识别文字不完整。" : "OCR text of this page is incomplete."}</p>}
-              <pre>{recognizedPage.text}</pre>
+              <pre data-reading>{recognizedPage.text}</pre>
               {props.localOcr?.api.contributions && props.contextIdentity?.libraryId && <ContributionVersions key={ocrSourceKey + ":" + page}
                 api={props.localOcr.api.contributions} page={{resourceId:props.contextIdentity.resourceId, sourceId:props.contextIdentity.sourceId, physicalPage:page}}/>}</> : <p>{zh ? "本页暂无已保存的识别文字。" : "No saved recognition text for this page."}</p>}
           </div>}
@@ -1102,8 +1182,8 @@ export function PdfReader(props: PdfReaderProps) {
       {toolMessage && <div className="pdf-reader__tool-status" role="status">{toolMessage}</div>}
       <div className="pdf-reader__status" role="status">
         <span>{pageCount && !busy && !error && validPage ? (zh ? `第 ${page} / ${pageCount} 页` : `Page ${page} of ${pageCount}`) : "\u00a0"}</span>
-        {(deviceBookBusy || bookOcrBusy || pageOcrBusy) && <button type="button" className="pdf-reader__ocr-status" onClick={(event) => openPanel(deviceBookBusy ? "device-book" : "ocr", event.currentTarget, deviceBookBusy || bookOcrBusy ? "book" : "page")}>{zh ? "OCR任务进行中" : "OCR task active"}</button>}
-        <span>{recognizedPage && <button type="button" className="pdf-reader__recognized-status" onClick={(event) => openPanel("recognized-text", event.currentTarget)}>{recognizedPage.origin === "human_correction" ? (zh ? "人工校对 · 查看文字" : "Human correction · Read text") : (zh ? "机器识别 · 查看文字" : "Machine OCR · Read text")}</button>}{textUnavailable ? (zh ? "本页文字暂不可选中" : "Text selection unavailable on this page") : (zh ? "PDF 页码" : "Physical PDF pages")}</span>
+        {(deviceBookBusy || bookOcrBusy || pageOcrBusy) && <button type="button" className="pdf-reader__ocr-status" onClick={(event) => openPanel(deviceBookBusy ? "device-book" : "ocr", event.currentTarget, deviceBookBusy || bookOcrBusy ? "book" : "page")}>{zh ? "正在识别文字" : "Recognizing text"}</button>}
+        <span>{recognizedPage && <button type="button" className="pdf-reader__recognized-status" onClick={(event) => recognizedPage.device ? openPanel("device-ocr", event.currentTarget, "page") : openPanel("recognized-text", event.currentTarget)}>{recognizedPage.origin === "human_correction" ? (zh ? "人工校对 · 查看文字" : "Human correction · Read text") : (zh ? "机器识别 · 查看文字" : "Machine OCR · Read text")}</button>}{textUnavailable ? (zh ? "本页文字暂不可选中" : "Text selection unavailable on this page") : null}</span>
       </div>
     </section>
   );

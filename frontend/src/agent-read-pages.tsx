@@ -5,6 +5,14 @@ import type { ChangeHistoryEntry, DocumentTranslation, V1WorkstationApi } from "
 import type { AgentSessionApi } from "./agent-session.ts";
 import { useLanguage } from "./i18n-react.tsx";
 
+/** Translations the assistant saved for this page. */
+function savedByAssistant(item: ChangeHistoryEntry, { resourceId, sourceId, physicalPage }: VerifiedReaderPage): boolean {
+  const saved = item.after as Partial<DocumentTranslation> | null;
+  return item.entityType === "translation" && item.actorKind === "agent" && item.actionKind === "create" &&
+    saved?.id === item.entityId && saved.fileId === resourceId && saved.sourceId === sourceId &&
+    saved.physicalPage === physicalPage && typeof saved.sourceText === "string" && typeof saved.translatedText === "string";
+}
+
 export function AgentReadPages({ runId, load, openPage, citePage, disabled, translations }: {
   runId: string;
   load: NonNullable<AgentSessionApi["readPages"]>;
@@ -27,6 +35,14 @@ export function AgentReadPages({ runId, load, openPage, citePage, disabled, tran
     });
     return () => stop.abort();
   }, [load, offset, runId]);
+  const [translated, setTranslated] = useState<ChangeHistoryEntry[]>([]);
+  const found = !!batch?.pages.length;
+  useEffect(() => {
+    if (!translations || !found) return;
+    let stale = false;
+    void translations.listChangeHistory(200, "translation").then(({ entries }) => { if (!stale) setTranslated(entries); }, () => { /* The pages stay usable without it. */ });
+    return () => { stale = true; };
+  }, [translations, found]);
   function select(next: number | null) {
     setBatch(undefined);
     setOffset(next);
@@ -39,8 +55,8 @@ export function AgentReadPages({ runId, load, openPage, citePage, disabled, tran
   }
   const preceding = batch?.precedingPage;
   return <div className="agent-search-sources">
-    {!citePage && <button type="button" className="ga-cite" aria-expanded={offset !== null}
-      onClick={() => select(offset === null ? 0 : null)}>{zh ? "本轮读取的原文页" : "PDF pages read in this answer"}</button>}
+    {!citePage && <button type="button" className="agent-source-toggle" aria-expanded={offset !== null}
+      onClick={() => select(offset === null ? 0 : null)}>{zh ? "读过的原文页" : "PDF pages read in this answer"}</button>}
     {offset !== null && <div>
       {batch === undefined && <p role="status">{zh ? "正在核对原件…" : "Checking the original PDFs…"}</p>}
       {batch === null && <p role="alert">{zh ? "暂时无法核对原件。" : "Could not verify the original PDFs."}</p>}
@@ -64,7 +80,7 @@ export function AgentReadPages({ runId, load, openPage, citePage, disabled, tran
               <button type="button" className={citePage ? "ga-cite ms-ai-source" : "ga-cite"} disabled={disabled}
                 aria-label={label} onClick={() => openPage(runId, page.resourceId, page.sourceId, page.physicalPage)}>
                 {grouped ? location : label}</button>
-              {translations && <PageTranslationHistory api={translations} page={page} compact={grouped} />}
+              {translations && translated.some(item => savedByAssistant(item, page)) && <PageTranslationHistory api={translations} page={page} compact={grouped} />}
               {citePage && <button type="button" className="button button--quiet ms-mini-btn" disabled={disabled}
                 onClick={() => citePage(page, batch.pages.length === 1 && batch.nextOffset === null && batch.previousOffset === null)}>
                 {zh ? "采纳为该段脚注" : "Insert as footnote"}</button>}
@@ -72,6 +88,8 @@ export function AgentReadPages({ runId, load, openPage, citePage, disabled, tran
           })}</ul>
         </div>;
       })}
+      {found && !!batch?.unverified && <p>{zh ? `另有 ${batch.unverified} 页现在无法核对，可能是原件已移除、替换或暂时打不开。`
+        : `${batch.unverified} more ${batch.unverified === 1 ? "page" : "pages"} could not be checked now. The original may have been removed, replaced or be unavailable.`}</p>}
       {batch?.previousOffset != null && <button type="button" onClick={() => select(batch.previousOffset)}>{zh ? "上一组" : "Previous pages"}</button>}
       {batch?.nextOffset != null && <button type="button" onClick={() => select(batch.nextOffset)}>{zh ? "下一组" : "Next pages"}</button>}
     </div>}
@@ -95,12 +113,7 @@ export function PageTranslationHistory({ api, page, compact }: { api: V1Workstat
     setChanges(undefined);
     void api.listChangeHistory(200, "translation", {resourceId,sourceId,physicalPage}).then(({entries:items}) => {
       if (stale) return;
-      setChanges(items.filter(item => {
-        const saved = item.after as Partial<DocumentTranslation> | null;
-        return item.entityType === "translation" && item.actorKind === "agent" && item.actionKind === "create" &&
-          saved?.id === item.entityId && saved.fileId === resourceId && saved.sourceId === sourceId &&
-          saved.physicalPage === physicalPage && typeof saved.sourceText === "string" && typeof saved.translatedText === "string";
-      }));
+      setChanges(items.filter(item => savedByAssistant(item, {resourceId,sourceId,physicalPage})));
     }, () => { if (!stale) setChanges(null); });
     return () => { stale = true; window.removeEventListener("ac-translations-synced", reload); };
   }, [api, expanded, resourceId, sourceId, physicalPage, revision]);

@@ -1,4 +1,4 @@
-import { manuscriptSourceLocation } from "../../backend/src/contracts/manuscripts.ts";
+import { manuscriptNoteText } from "../../backend/src/contracts/manuscripts.ts";
 import type { EvidenceCardView, ManuscriptBlockNode, ManuscriptFootnoteSourceLink } from "../../backend/src/contracts/manuscripts.ts";
 import { makeBlockId } from "./manuscript-editor-utils.ts";
 import type { ProjectDetailResponse } from "./manuscript-api.ts";
@@ -37,9 +37,8 @@ export function citedEvidenceBlocks(project: ProjectDetailResponse, selected: Ev
     const title = current.sourceTitle?.trim() || source?.displayTitle || (current.libraryId === null
       ? (zh ? "私人 PDF" : "Private PDF") : (zh ? "馆藏原件" : "Library original"));
     const locator = current.locator ?? current.mappedLocator ?? null;
-    const location = manuscriptSourceLocation(current.physicalPage, locator, zh);
     const basis = current.comparisonTextBasis === "ocr" ? "OCR" : origin;
-    const text = [citations[index]?.trim() || title, location, basis].filter(Boolean).join(" · ");
+    const text = manuscriptNoteText(citations[index]?.trim() || title, current.physicalPage, locator, zh, basis);
     const sourceLink: ManuscriptFootnoteSourceLink = {
       projectSourceId:current.projectSourceId, evidenceCardId:current.id, libraryId:current.libraryId, fileId:current.fileId,
       sourceId:current.sourceId, physicalPage:current.physicalPage, locator, citationLabel:title,

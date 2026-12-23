@@ -143,7 +143,7 @@ export function normalizeCitationRequest(value: unknown): CitationRequest {
     if (side !== undefined && (type !== "folio" || (side !== "recto" && side !== "verso"))) {
       throw new CitationError("invalid_input");
     }
-    if ((type === "custom") !== (label !== undefined)) throw new CitationError("invalid_input");
+    // Without a label the value of a custom locator is printed as it stands.
     if (type !== "custom" && label !== undefined) throw new CitationError("invalid_input");
     return {
       type,

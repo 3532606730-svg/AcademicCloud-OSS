@@ -22,9 +22,10 @@ export function AgentTurnView({ state, inlineTrace = true, busy = false, deviceO
   if (!run) return null;
   const running = run.status === "running";
   const modelQueued = running && run.modelQueued === true;
+  const modelRetry = running ? run.modelRetry : undefined;
   const resumable = run.status === "paused" || run.status === "waiting_approval" || run.status === "waiting_client";
   // Draft text is not output yet: it is the step being written, shown after the settled answer and withdrawable.
-  const shownDraft = running && !modelQueued ? draft : "";
+  const shownDraft = running && !modelQueued && !modelRetry ? draft : "";
   const events = state.events.filter(event => event.runId === run.runId);
   const progress = running && !shownDraft && !run.pauseRequested
     ? latestResearchActivity(events, text) : null;
@@ -39,6 +40,8 @@ export function AgentTurnView({ state, inlineTrace = true, busy = false, deviceO
     : run.status === "queued" ? text("已排队", "Queued")
     : run.pauseRequested ? text("当前步骤结束后暂停", "Pausing after this step")
     : modelQueued ? text("正在排队，等待模型可用", "Queued · Waiting for the model")
+    : modelRetry ? modelRetry === "busy" ? text("模型服务繁忙，稍候自动重试", "The model service is busy. Trying again shortly.")
+      : text("暂时连不上模型服务，正在重试", "Could not reach the model service. Trying again.")
     : shownDraft || (running && state.writingActive) ? text("正在撰写", "Writing")
     : running && state.reasoningActive ? <span>{progress && <>{progress} · </>}<span>{text("模型正在思考", "Model is thinking")}</span></span>
     : running ? progress ?? text("进行中", "In progress") : text("状态待确认", "Status unavailable");
@@ -165,6 +168,9 @@ function summarizeToolEvents(events: AgentSessionState["events"]): SummarizedToo
 function latestResearchActivity(events: AgentSessionState["events"], text:(cn:string,en:string)=>string) {
   const epoch = events.at(-1)?.leaseEpoch;
   const trace = summarizeToolEvents(events.filter(event => event.leaseEpoch === epoch));
+  const group = trace.findLast(item => item.state === "started" && !!item.investigation)?.investigation;
+  if (group) return text(`正在分头查 ${group.total} 个问题`, `Checking ${group.total} questions`)
+    + (group.reported ? text(` · 已完成 ${group.reported} 个`, ` · ${group.reported} done`) : "");
   const current = trace.findLast(item => item.state === "started")
     ?? trace.reduce<SummarizedToolItem | undefined>((last,item) => !last || item.sequence > last.sequence ? item : last, undefined);
   if (!current || !Object.hasOwn(TOOL_LABELS,current.toolName)) return null;
