@@ -12,9 +12,9 @@ I built AcademicCloud because choosing papers to upload to an AI assistant assum
 
 AcademicCloud is a research workstation for individuals and teams. Start with a question. The assistant searches the collections you select and have permission to use. When it cites a page, you can open the source, check the context and save the passage with your notes. Carry the reference into a draft for a colleague to review.
 
-![The library shows six recently opened reading guides above a catalog of titles, authors and historical periods](docs/screenshots/library.png)
+![The library shows recently read documents and their last page above a catalog of titles, authors, dates and types](docs/screenshots/library.png)
 
-*The library in Windows 0.5.2, with 26 original bibliographic guides. Each progress bar refers to a two-page guide.*
+*The library in the Windows 0.5.3 beta, with 24 public documents for demonstration. The cards at the top show recently read items and the page each was left on.*
 
 ```mermaid
 flowchart TD
@@ -43,27 +43,27 @@ Try widening the scope of this example to all the collections you can access on 
 
 ## Write up a finding and invite review
 
-**The assistant proposes a footnote. You decide.** Two quotations in this draft had no notes. The assistant found the pages and proposed one footnote for each, showing the passage, the text of the note and the PDF page. The draft stays as it is until you confirm.
+**The assistant proposes a footnote. You decide.** This draft opens with the thirty-six definitions of Book I and names no source. The assistant checked page 32 of the Waseda manuscript and proposed a footnote, showing where it goes, the passage and the PDF page. The draft stays as it is until you confirm. If you would rather not confirm each note, you can turn on direct writing for your own drafts and notes. Every change can still be undone.
 
 ![The draft on the left. On the right, a proposed footnote with its passage, source and confirmation button](docs/screenshots/footnote-proposal.png)
 
 *Windows 0.5.3 beta, DeepSeek Flash.*
 
-**From a footnote back to the scan in 14 seconds**
+**From a footnote back to the page**
 
-![An evidence card becomes a footnote. Following the note opens the scanned source page.](docs/media/writing.gif)
+![Clicking the link beside a footnote opens page 32 of the manuscript next to the draft.](docs/media/writing.gif)
 
-*One [public-domain page](https://commons.wikimedia.org/w/index.php?oldid=1318837096) from chapter 3 of the Shiji. A human wrote the text. A script operated the Chinese 0.5.2 client. The recording is sped up and skips the intervening export.*
+*Recorded in the Windows 0.5.3 beta with the Chinese interface. The pointer was drawn in afterwards. The manuscript is in the public domain and belongs to Waseda University Library (ニ02 00687).*
 
-A shipment of tea leaves Hankou, arrives in Shanghai and sails on to London. Three entries appear in port records. How many exports should a historian count? These two sample drafts show the Chinese interface in the Windows 0.5.2 private beta.
+These two sample drafts discuss one variant reading in the Chinese Elements. The Waseda manuscript says that lines pile up (積) into a surface. The Siku quanshu and Congshu jicheng editions say that a line spreads out (展) into one.
 
-**Explain assumptions in a footnote.** In the first draft, the author uses a hypothetical route to explain how ports count shipments. The first footnote makes that assumption explicit. The second recommends keeping the original units so another reader can check the conversions.
+**State the edition and page in a footnote.** Each of the four notes names the edition and page it relies on. Where no printed page number is visible, the note says that the number refers to the digital file. The first edition from the late Ming has not been checked, and the text says so.
 
-![The editor shows the sample article, two note markers and both footnotes on the same page](docs/screenshots/writing.png)
+![The editor shows the sample article, its note markers and four footnotes, each with a link back to the original page](docs/screenshots/writing.png)
 
-**Discuss a specific sentence.** In a separate shared draft, a colleague suggests explaining why adding up every port’s trade figures can overstate national trade. The author can compare the wording, reply, accept the change or reject it. The reviewer uses a demo account.
+**Discuss a specific sentence.** In a separate shared draft, a colleague suggests adding that the manuscript’s own text does not match the sense of this commentary. The author can compare the wording, reply, accept the change or reject it. The reviewer uses a demo account.
 
-![The shared draft highlights deleted and proposed text beside a pending suggestion and review controls](docs/screenshots/review.png)
+![The shared draft highlights the proposed sentence beside a pending suggestion and review controls](docs/screenshots/review.png)
 
 ## Quick start
 
