@@ -1726,7 +1726,7 @@ export class DesktopLocalCompute {
         if (!saved) throw Object.assign(new Error("source_unavailable"), { code: "source_unavailable" });
       }
       failure = code;
-      failedPages += 1;
+      state.failedPages = failedPages += 1;
       state.processedPages += 1;
       progress();
     };

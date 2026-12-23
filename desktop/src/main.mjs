@@ -958,7 +958,7 @@ if (process.platform === "win32" && squirrelEvent) {
     const ocrPlanner = event => (...args) => device.ocrDecision(event,...args);
     const ocrService = event => id => device.openOcrService(event, id);
     ipcMain.handle("compute:cached-ocr", (event, action, language) =>
-      trustedFrame(event) || offlineFrame(event) || preferencesFrame(event) ? cachedOcr.command(action, language, ocrPlanner(event)) : null);
+      trustedFrame(event) || offlineFrame(event) || preferencesFrame(event) ? cachedOcr.command(action, language, ocrPlanner(event), ocrService(event)) : null);
     ipcMain.handle("compute:ocr", (event, key, language) =>
       trustedFrame(event) || offlineFrame(event) || preferencesFrame(event) ? compute.recognizeMissing(key, language, undefined, undefined, undefined, { plan:ocrPlanner(event), openService:ocrService(event) }) : { ok: false, code: "forbidden" });
     ipcMain.handle("compute:recognize-reader-book", (event, handle, language) =>

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ocrServiceChoice, type OcrServiceConfig, type OcrServiceView } from "@academiccloud/compute-contracts";
+import { foldHan } from "@academiccloud/compute-contracts/han-fold";
 import type { ModelProviderView } from "../../backend/src/model-providers/contracts.ts";
 import type { ModelRegistryApi } from "./ai-gateway-api.ts";
 import { useLanguage } from "./i18n-react.tsx";
@@ -135,7 +136,8 @@ function OcrTrial({ trial, name, zh, onClose }: { trial: Trial; name: string; zh
   const [sample, setSample] = useState<{ png: string; expected: readonly string[] }>();
   useEffect(() => { void import("../../backend/src/ocr-services/sample-page.ts").then(({ SAMPLE_PAGE }) => setSample(SAMPLE_PAGE), () => {}); }, []);
   const text = trial.state === "done" ? trial.value.page.lines.map(line => line.text).join("\n") : "";
-  const compact = (value: string) => value.normalize("NFKC").replace(/\s+/gu, "").toLowerCase();
+  // 黄 for 黃 is the same character in another form, so it counts as read.
+  const compact = (value: string) => foldHan(value.normalize("NFKC")).replace(/\s+/gu, "").toLowerCase();
   const missed = sample?.expected.filter(part => !compact(text).includes(compact(part))) ?? [];
   return <section className="settings-trial" aria-label={tr("试读结果", "Trial result")}>
     <header><strong>{tr(`${name} · 试读示例页`, `${name} · sample page`)}</strong>

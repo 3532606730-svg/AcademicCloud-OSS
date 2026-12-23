@@ -429,6 +429,12 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
       // History unmounts the composer. Wait for its return without changing the draft or scope.
       if (historyOpen) { setHistoryOpen(false); return; }
       handledRequest.current = request.id;
+      if (request.aboutSelection) {
+        setExcludeSelection(false);
+        // An earlier question may have been limited to a library or collection, or to a page since left.
+        // Asking about a marked passage reads that passage; it never widens the earlier limit.
+        if (scopeChanged || !["auto", "selection", "page"].includes(scope)) selectScope("selection");
+      }
       if (context.manuscriptId) focusOrigin.current = {manuscriptId:context.manuscriptId};
       composer.current?.focus({preventScroll:true});
       return;

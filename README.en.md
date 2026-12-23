@@ -1,12 +1,12 @@
 # AcademicCloud
 
-[中文](README.md) · 0.5.3 beta · Source code under AGPL-3.0-only
+[中文](README.md) · 0.5.4 beta · Source code under AGPL-3.0-only
 
 **Let AI search the library you’ve built over the years. Follow a citation back to the page.**
 
-![The assistant lists three editions of Euclid’s Elements in Chinese with PDF page numbers and the wording of each](docs/screenshots/assistant.png)
+![Page 9 of the Siku edition of the Chinese Elements on the left, and on the right the assistant's table of the definition of a line in four editions with quotations and page numbers](docs/screenshots/assistant.png)
 
-*Windows 0.5.3 beta, Chinese interface. The demo library holds 24 public documents and the question named no file. DeepSeek Flash found three editions of the Chinese Elements and quoted the same sentence from each. The Waseda manuscript uses a different verb from the other two. The text of these three pages had been recognized and corrected beforehand.*
+*Windows 0.5.4 beta, Chinese interface. The question asked how four editions of Euclid's Elements define a line: the Latin of 1482, the English of 1570, the Chinese Siku text and Heath's translation of 1908. DeepSeek Flash read four pages and put the quotations in a table. A page number opens that page on the left. The text of the first three was recognised and corrected beforehand. Heath's is uncorrected machine recognition.*
 
 I built AcademicCloud because choosing papers to upload to an AI assistant assumes I can remember which ones matter. Sometimes the paper that would change my argument is the one I’ve forgotten I read.
 
@@ -103,7 +103,7 @@ The catalog has **131 source configurations** by unique key. It lists 109 as fre
 
 ## Beta observations and limits
 
-These were separate Windows 0.5.2 tests with different materials and tasks. See the [change notes](docs/changes-0.5.3.md) for what 0.5.3 does differently.
+These were separate Windows 0.5.2 tests with different materials and tasks. See the change notes for [0.5.3](docs/changes-0.5.3.md) and [0.5.4](docs/changes-0.5.4.md) for what has changed since.
 
 - **Parallel reading.** In a local Qwen3.5-4B test, two branches made overlapping requests and each returned a report with page references for its paper. A group in 0.5.2 had up to three branches. Since 0.5.3 one question can be split into eight, with three running at a time on a local model. Concurrency depends on the model and interface. One pause-and-restart test produced no branch reports. Both came back on a repeat run.
 - **Offline follow-up.** In a separate test, two public papers were cached. After a restart offline, the researcher asked a follow-up question and opened page two from a citation.

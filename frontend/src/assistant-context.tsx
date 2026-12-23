@@ -45,6 +45,8 @@ type Presentation = "closed" | "dock" | "expanded";
 export interface AssistantRequest {
   reviewDraft?: { signal:AbortSignal; verify:()=>Promise<boolean> };
   focusOnly?: boolean;
+  /** The question is about the passage marked in the open document. */
+  aboutSelection?: boolean;
   conversationId?: string;
   savedSearch?: import("../../backend/src/research-agent/deep-research-service.ts").SavedSearchContext;
   id: number; message?: string; scope?: "task" | "discussion" | "auto" | "general" | "page" | "selection" | "library"; send: boolean;

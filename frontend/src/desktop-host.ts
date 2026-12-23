@@ -238,6 +238,8 @@ export interface DesktopComputeJob {
   kind?: "ocr";
   state: "running" | "succeeded" | "failed" | "cancelled";
   processedPages: number;
+  /** Pages a recognition service could not read. They count as processed and stay open. */
+  failedPages?: number;
   nonEmptyPages: number;
   missingCount: number;
   totalBytesRead: number;
@@ -369,8 +371,8 @@ interface DesktopHostBridge {
     coverage(): Promise<DesktopLocalBookCoverage[]>;
     onTextReady?(callback: () => void): () => void;
     extract(key: string): Promise<{ ok: true; coverage: DesktopLocalBookCoverage } | { ok: false; code: string }>;
-    ocr?(key: string, language: string): Promise<{ ok: true; coverage: DesktopLocalBookCoverage } | { ok: false; code: string }>;
-    cachedOcr?(action: "status" | "start" | "resume" | "stop" | "undo", languageOrUndoToken?: string): Promise<CachedOcrStatus | null>;
+    ocr?(key: string, method: string | DesktopOcrStrategy): Promise<{ ok: true; coverage: DesktopLocalBookCoverage } | { ok: false; code: string }>;
+    cachedOcr?(action: "status" | "start" | "resume" | "stop" | "undo", methodOrUndoToken?: string | DesktopOcrStrategy): Promise<CachedOcrStatus | null>;
     cancelOcr?(jobId: string): Promise<boolean>;
     recognizeReaderBook?(handle: string, strategy: string | DesktopOcrStrategy): Promise<{ ok: true; coverage: DesktopLocalBookCoverage; failedPages?: number; failure?: string } | { ok: false; code: string }>;
     readerBookCoverage?(handle: string): Promise<DesktopLocalBookCoverage | null>;

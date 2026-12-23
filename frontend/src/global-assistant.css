@@ -354,6 +354,8 @@ html .global-assistant .ga-composer textarea { display: block; width: 100%; min-
 .ga-markdown .ga-cite { display: inline; padding: 0 2px; border: 0; border-radius: 3px; background: var(--wb-accent-soft); color: var(--wb-accent-ink);
   font: inherit; font-size: 0.92em; cursor: pointer; white-space: nowrap; }
 .ga-markdown span.ga-cite { cursor: default; }
+/* Citations and page links that wrap keep their lines on the left. */
+.agent-dock .ga-cite, .agent-dock details button { text-align: start; }
 .ga-markdown .ga-cite:has(bdi) { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .ga-markdown button.ga-cite:hover { text-decoration: underline; }
 .ga-markdown button.ga-cite:focus-visible { outline: 2px solid var(--wb-accent); outline-offset: 1px; }

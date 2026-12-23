@@ -307,6 +307,8 @@
 .pdf-reader__panel .ocr-submission > label > input[type="checkbox"] { width: 1rem; height: 1rem; flex: none; margin: .16rem 0 0; }
 .pdf-reader__panel .ocr-submission > section { margin-block: .85rem; }
 .pdf-reader__recognized-plain select { max-width: 100%; }
+/* The correction box starts on its own line under the recognised lines. */
+.pdf-reader__recognized-plain label { display: block; margin-top: 10px; }
 .pdf-reader__recognized-plain textarea { display: block; width: 100%; box-sizing: border-box; resize: vertical; font: inherit; line-height: 1.65; }
 .pdf-reader__compare-region { display: grid; gap: .4rem; margin-block: .6rem; }
 .pdf-reader__compare-region textarea:read-only { background: transparent; color: inherit; }

@@ -1,4 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { ocrContract, ocrServicesContract } from "./windows-ocr.mjs";
+
+const { desktopOcrStrategy } = await ocrContract();
+const { stopsOcrBook } = await ocrServicesContract();
+// The next book would meet the same obstacle, so the batch waits for the researcher. A page that a service cannot read is not one.
+const pausing = new Set(["aborted", "session_changed", "busy", "engine_unavailable", "language_unavailable",
+  "service_declined", "service_busy", "service_down", "service_unreachable"]);
 
 // Count review flags independently of text availability. A searchable page can still need review.
 export function recordCompletedOcrBook(status, coverage) {
@@ -23,7 +30,8 @@ export class CachedOcrBatch {
     this.#run = undefined;
   }
 
-  async command(action, language, plan) {
+  /** `input` is a language tag or a whole strategy that may name a recognition service. For undo it is the token of the last batch. */
+  async command(action, input, plan, openService) {
     const binding = (await this.offline.sessionKey())?.key;
     if (!binding) return null;
     const observed = this.#run;
@@ -40,7 +48,7 @@ export class CachedOcrBatch {
     if (action === "status") return previous?.status ?? null;
     if (previous?.undoing) return null;
     if (action === "undo") {
-      if (!previous?.batchId || !language || language !== previous.status.undoToken ||
+      if (!previous?.batchId || !input || input !== previous.status.undoToken ||
           !["finished","stopped"].includes(previous.status.state)) return null;
       previous.undoing = true;
       try {
@@ -58,7 +66,10 @@ export class CachedOcrBatch {
       }
       return previous?.status ?? null;
     }
-    if ((action !== "start" && action !== "resume") || typeof language !== "string" || !language || language.length > 48) return null;
+    if (action !== "start" && action !== "resume") return null;
+    const strategy = desktopOcrStrategy(input, "missing");
+    if (strategy?.scope !== "missing") return null;
+    const { language } = strategy;
     if (["running", "stopping"].includes(previous?.status?.state)) return previous.status;
     const resume = previous?.status?.state === "stopped" || previous?.status?.failed > 0;
     // A stale Resume click must never become a new scan of the entire cache.
@@ -72,13 +83,13 @@ export class CachedOcrBatch {
     const staleKeys = new Set(cache.stale?.map(entry => entry.key));
     const keys = resume ? previous.keys.filter(key => available.has(key) || staleKeys.has(key)) : [...available];
     const batchId = (resume && previous.batchId) || randomUUID();
-    const run = { binding, keys, batchId, controller: new AbortController(), status: {
+    const run = { binding, keys, batchId, input, controller: new AbortController(), status: {
       state: "running", language, total: keys.length, completed: 0, failed: 0, searchable: 0, empty: 0, reason: null,
       ...(resume && previous.status.undoToken && {undoToken:randomUUID()}),
     } };
     this.#run = run;
     try {
-      if (this.compute.saveBatchSelection && !await this.compute.saveBatchSelection(binding, language, keys, batchId)) {
+      if (this.compute.saveBatchSelection && !await this.compute.saveBatchSelection(binding, input, keys, batchId)) {
         throw new Error("storage_unavailable");
       }
     } catch {
@@ -91,11 +102,11 @@ export class CachedOcrBatch {
       this.#run = { binding, revision };
       return null;
     }
-    void this.#process(run, available, plan);
+    void this.#process(run, available, plan, openService);
     return run.status;
   }
 
-  async #process(run, entries, plan) {
+  async #process(run, entries, plan, openService) {
     const {status, controller} = run;
     const {language} = status;
     const {signal} = controller;
@@ -107,8 +118,8 @@ export class CachedOcrBatch {
           status.reason = "original_not_cached";
           continue;
         }
-        const result = await this.compute.recognizeMissing(key, language, undefined, signal, undefined, {
-          plan, batchId:run.batchId, onProgress:({saved})=>{ if (saved) status.undoToken ??= randomUUID(); },
+        const result = await this.compute.recognizeMissing(key, run.input, undefined, signal, undefined, {
+          plan, openService, batchId:run.batchId, onProgress:({saved})=>{ if (saved) status.undoToken ??= randomUUID(); },
         });
         if (signal.aborted) break;
         if (result.ok) {
@@ -118,11 +129,11 @@ export class CachedOcrBatch {
           if (book.nativeScanPending || book.processedPages !== book.pageCount ||
               (book.recognizedMissingPages ?? 0) + empty !== book.missingTextPagesCount) {
             status.failed++;
-            status.reason = "partial";
+            status.reason = result.failure ?? "partial";
             continue;
           }
           recordCompletedOcrBook(status, book);
-        } else if (["aborted", "session_changed", "busy", "engine_unavailable", "language_unavailable"].includes(result?.code)) {
+        } else if (pausing.has(result?.code) || stopsOcrBook(result?.code)) {
           status.reason = result.code;
           break;
         } else {

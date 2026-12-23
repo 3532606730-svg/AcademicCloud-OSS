@@ -16,9 +16,13 @@ import { DesktopOcrRetentionPanel } from "./desktop-ocr-retention-panel.tsx";
 import { useLanguage } from "./i18n-react.tsx";
 import type { DesktopRetentionApi } from "./local-ocr-api.ts";
 import { useModalDialog } from "./use-modal-dialog.ts";
-import { installedOcrLanguages, ocrFallbackNotice, OcrLanguageOptions } from "./desktop-ocr-options.tsx";
+import { automaticOcr, installedOcrLanguages, ocrFallbackNotice, OcrLanguageOptions } from "./desktop-ocr-options.tsx";
+import { useUsualOcrEngine } from "./use-ocr-services.ts";
 import { marked, searchMatchLabel } from "./search-match.tsx";
 import "./desktop-workstation-panel.css";
+
+/** A page that a recognition service could not read is done with for now, but nothing was saved for it. */
+function savedPages(job: DesktopComputeJob): number { return job.processedPages - (job.failedPages ?? 0); }
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 MB";
@@ -83,6 +87,7 @@ export function DesktopWorkstationDialog({ host, onClose, onOpenOffline, onOpenC
   const [statusUnavailable, setStatusUnavailable] = useState(false);
   const [jobs, setJobs] = useState<DesktopComputeJob[] | null>(null);
   const [languageChoice, setLanguageChoice] = useState<string>();
+  const [usualEngine] = useUsualOcrEngine(accountId);
   useEffect(() => { setLanguageChoice(undefined); setCachedOcr(null); }, [accountId]);
   useEffect(() => { confirmUndo(undefined); }, [accountId,section,cachedOcr?.undoToken]);
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -162,7 +167,10 @@ export function DesktopWorkstationDialog({ host, onClose, onOpenOffline, onOpenC
   const ocrLanguages = installedOcrLanguages(caps);
   const interrupted = cachedOcr && !batchRunning && (cachedOcr.state === "stopped" || cachedOcr.failed > 0);
   const batchChoice = languageChoice ?? (interrupted ? cachedOcr.language : undefined) ?? "auto";
-  const ocrLanguage = ocrLanguages.length ? (ocrLanguages.includes(batchChoice) ? batchChoice : "auto") : "";
+  // The service chosen in the settings reads these pages too. It finds the language itself.
+  const service = usualEngine === "auto" ? null : usualEngine;
+  const ocrLanguage = service ? "auto" : ocrLanguages.length ? (ocrLanguages.includes(batchChoice) ? batchChoice : "auto") : "";
+  const ocrMethod = service ? automaticOcr("missing", service) : ocrLanguage;
   const languageNames = ocrLanguages.length ? new Intl.DisplayNames([language], { type: "language" }) : null;
   const computing = Boolean(extractingKey || workingOcr || requestingBatch);
 
@@ -170,7 +178,7 @@ export function DesktopWorkstationDialog({ host, onClose, onOpenOffline, onOpenC
     if (!host.compute?.cachedOcr || requestingBatch) return;
     setRequestingBatch(true);
     try {
-      const status = await host.compute.cachedOcr(action, action === "undo" ? undoToken : ocrLanguage);
+      const status = await host.compute.cachedOcr(action, action === "undo" ? undoToken : ocrMethod);
       if (action === "undo") {
         confirmUndo(undefined);
         setStatusMessage(status?.undonePages === undefined
@@ -248,7 +256,7 @@ export function DesktopWorkstationDialog({ host, onClose, onOpenOffline, onOpenC
     setOcrKey(key);
     setStatusMessage(zh ? "正在识别缺少文字的页面。结果保存到本机。" : "Recognizing pages without text and saving the results on this device.");
     try {
-      const result = await host.compute.ocr(key, ocrLanguage);
+      const result = await host.compute.ocr(key, ocrMethod);
       if (result.ok) {
         const recognized = result.coverage.ocrTextPages ?? 0;
         const missing = result.coverage.missingTextPagesCount;
@@ -418,8 +426,8 @@ export function DesktopWorkstationDialog({ host, onClose, onOpenOffline, onOpenC
 
     {statusMessage && <p className="dw-status" role="status">{statusMessage}</p>}
     {ocrJob && <div className="dw-status">
-      <span>{zh ? `正在识别《${ocrJob.title}》 · 已保存 ${ocrJob.processedPages}/${ocrJob.missingCount} 页` :
-        `Recognizing “${ocrJob.title}” · ${ocrJob.processedPages}/${ocrJob.missingCount} pages saved`}</span>
+      <span>{zh ? `正在识别《${ocrJob.title}》 · 已保存 ${savedPages(ocrJob)}/${ocrJob.missingCount} 页${ocrJob.failedPages ? ` · ${ocrJob.failedPages} 页没有读出` : ""}` :
+        `Recognizing “${ocrJob.title}” · ${savedPages(ocrJob)}/${ocrJob.missingCount} pages saved${ocrJob.failedPages ? ` · ${ocrJob.failedPages} not read` : ""}`}</span>
       {host.compute?.backgroundOcr && <small>{zh ? "关闭窗口后可在系统托盘查看进度。" : "Close the window to follow progress in the system tray."}</small>}
       {host.compute?.cancelOcr && !batchRunning && <button type="button" className="button button--quiet button--small"
         onClick={() => { void host.compute?.cancelOcr?.(ocrJob.jobId).catch(() => false); }}>{zh ? "停止识别" : "Stop OCR"}</button>}
@@ -527,7 +535,9 @@ export function DesktopWorkstationDialog({ host, onClose, onOpenOffline, onOpenC
         </div>
         <p className="muted">{zh ? "下载后断网也能阅读，最长 24 小时，之后联网一次即可续上。单份 PDF 最大 512 MB，磁盘需另留 512 MB。"
           : "Each PDF can be up to 512 MiB. Keep another 512 MiB free on disk. Offline access lasts up to 24 hours in this session. Reconnect to renew it."}</p>
-        {host.compute?.ocr && ocrLanguage && (section === "ocr" || Boolean(host.compute.cachedOcr && cache?.entries.length) || coverage.some(item => item.missingTextPagesCount > (item.recognizedMissingPages ?? item.ocrTextPages ?? 0))) && (
+        {service && host.compute?.ocr && !!cache?.entries.length && <p className="muted">{zh ? "识别时使用你在“文字识别”里选定的服务。"
+          : "Recognition uses the service you chose under Text recognition."}</p>}
+        {host.compute?.ocr && !service && ocrLanguage && (section === "ocr" || Boolean(host.compute.cachedOcr && cache?.entries.length) || coverage.some(item => item.missingTextPagesCount > (item.recognizedMissingPages ?? item.ocrTextPages ?? 0))) && (
           <label>{zh ? "识别语言" : "OCR language"}{" "}
             <select value={ocrLanguage} disabled={computing} onChange={event => setLanguageChoice(event.target.value)}>
               <OcrLanguageOptions languages={ocrLanguages} zh={zh}/>
@@ -603,7 +613,7 @@ export function DesktopWorkstationDialog({ host, onClose, onOpenOffline, onOpenC
                         <button type="button" className="button button--small" disabled={computing || Boolean(busyKey)}
                           onClick={() => void handleOcr(entry.key)}>
                           {needsScan ? (zh ? "识别整本文字" : "Recognize book text")
-                            : zh ? `本机识别 ${remainingOcr} 页` : `Recognize ${remainingOcr} ${remainingOcr === 1 ? "page" : "pages"} locally`}
+                            : zh ? `${service ? "" : "本机"}识别 ${remainingOcr} 页` : `Recognize ${remainingOcr} ${remainingOcr === 1 ? "page" : "pages"}${service ? "" : " locally"}`}
                         </button>
                       )}
                       {retentionApi && host.compute?.retentionPages && host.compute.retainOcr && cache.online &&
@@ -693,7 +703,7 @@ export function DesktopWorkstationDialog({ host, onClose, onOpenOffline, onOpenC
             <span><bdi>{job.title}</bdi> · {job.kind === "ocr" ? "OCR" : zh ? "文字提取" : "Text extraction"}</span>
             <small>{(zh ? { running: "执行中", succeeded: "已完成", failed: "失败", cancelled: "已取消" }
               : { running: "Running", succeeded: "Completed", failed: "Failed", cancelled: "Cancelled" })[job.state]}
-              {" · "}{job.processedPages} {zh ? "页" : "pages"}</small>
+              {" · "}{savedPages(job)} {zh ? "页" : "pages"}</small>
           </li>)}</ul>}
     </div>}
 

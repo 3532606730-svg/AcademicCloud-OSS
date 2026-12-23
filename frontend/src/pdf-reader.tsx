@@ -1061,7 +1061,7 @@ export function PdfReader(props: PdfReaderProps) {
     ...(props.onCreateHighlight && selection?.rects.length ? [{ label: zh ? "高亮" : "Highlight", disabled: saving, run: () => void createHighlight() }] : []),
     ...(props.onNewNote ? [{ label: zh ? "记笔记" : "Take note", run: () => props.onNewNote?.(currentExcerpt) }] : []),
     ...(props.v1Api && props.contextIdentity?.libraryId && !scholarlyOpen ? [{ label: zh ? "翻译" : "Translate", run: () => openTranslation() }] : []),
-    ...(!props.manuscriptPreview && assistantBroker?.available ? [{ label: zh ? "问助手" : "Ask assistant", run: () => assistantBroker.setPresentation("dock") }] : []),
+    ...(!props.manuscriptPreview && assistantBroker?.available ? [{ label: zh ? "问助手" : "Ask assistant", run: () => assistantBroker.ask({ focusOnly: true, aboutSelection: true, send: false }) }] : []),
     { label: zh ? "复制" : "Copy", run: () => void copySelection() },
   ];
   const openTranslation = () => {

@@ -199,7 +199,8 @@
 .research-page--workbench .research-private-label { font-size: 11px; white-space: nowrap; }
 .research-page--workbench .research-header .local-library-folder { min-width: 0; margin-left: 0; }
 .research-page--workbench .local-library-folder > button:first-child { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.research-page--workbench .research-workbench { display: grid; grid-template-columns: var(--shell-rail) minmax(0,1fr); }
+/* The desktop shell has its own sidebar, so an opened document fills the pane. */
+.research-page--workbench .research-workbench { display: grid; grid-template-columns: minmax(0,1fr); }
 .research-page--workbench .research-rail { position: static; width: auto; padding: 8px 8px 16px; background: var(--theme-subtle); }
 .research-page--workbench .research-tabs { gap: 1px; margin: 0; padding-top: 0; border: 0; }
 .research-page--workbench .research-tabs button { min-height: 28px; padding: 4px 10px; font-size: 13px; border-radius: 3px; }
@@ -209,7 +210,7 @@
 .research-page--workbench .research-recents-list > button > span { font-size: 13px; line-height: 1.45; }
 .research-page--workbench .research-recents small { font-size: 11px; }
 .research-page--workbench .research-recents p { padding-inline: 10px; font-size: 12px; }
-.research-page--workbench .research-main { padding: 12px 16px 24px; }
+.research-page--workbench .research-main { grid-column: 1; padding: 12px 16px 24px; }
 .research-page--workbench .research-main--reader { padding: 0; }
 .research-page--workbench .research-overview-heading { min-height: 32px; margin-bottom: 10px; }
 .research-page--workbench .research-overview-heading > div > span { display: none; }
@@ -366,7 +367,16 @@
 .research-compact-detail .research-collection-picks .research-check { width:100%;min-width:0; }
 .research-compact-detail .research-note-body { font:400 13px/1.65 var(--font-ui); }
 .research-compact-nav .workbench-collections { display:block;margin-top:12px;padding-top:4px; }
-.research-compact-nav .workbench-collections .collection-tree-row > button[role="treeitem"] { font-size:12px; }
+/* The collection list on the reading-records page keeps the look it has in the sidebar. */
+.research-compact-nav .workbench-collections ul { display:grid;grid-template-columns:minmax(0,1fr);gap:1px;margin:2px 0 4px;padding:0;list-style:none }
+.research-compact-nav .collection-tree-row { position:relative }
+.research-compact-nav .workbench-collections :is(.workbench-collections-heading, [role="treeitem"], .workbench-collections-manage, .collection-empty-action) { display:flex;align-items:center;gap:8px;width:100%;min-height:30px;padding:4px 8px;border:0;border-radius:6px;background:transparent;color:var(--theme-text);font:inherit;font-size:13px;text-align:start;cursor:pointer }
+.research-compact-nav .workbench-collections :is(.workbench-collections-heading, .workbench-collections-manage, .collection-empty-action) { color:var(--theme-text-muted) }
+.research-compact-nav .workbench-collections :is(.workbench-collections-heading, [role="treeitem"], .workbench-collections-manage, .collection-empty-action):hover { background:var(--frame-hover) }
+.research-compact-nav .workbench-collections [role="treeitem"][aria-selected="true"] { background:var(--frame-active);font-weight:500 }
+.research-compact-nav .workbench-collections bdi { flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap }
+.research-compact-nav .collection-tree-row svg { flex:none;width:15px;height:15px;color:var(--theme-text-muted) }
+.research-compact-nav .collection-tree-toggle { position:absolute;z-index:1;top:4px;display:grid;place-items:center;width:22px;height:22px;padding:0;border:0;border-radius:5px;background:transparent;color:var(--theme-text-muted) }
 .research-detail-back { display:none }
 @container research-content (max-width:1100px) { .research-compact-overview { --research-nav-width:160px } }
 @container research-content (max-width:700px) {
