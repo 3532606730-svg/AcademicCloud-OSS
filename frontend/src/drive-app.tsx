@@ -168,7 +168,7 @@ function FolderDestination({ api, selected, onSelect, excluded }: { api: Academi
 }
 
 export function DriveApp({ api }: { api?: AcademicCloudApi }) {
-  return <LanguageProvider><ThemeProvider><AuthShell api={api} productName="AcademicCloud Drive" loginFooter={<WorkstationDownload />}>
+  return <LanguageProvider><ThemeProvider><AuthShell api={api} productName="AcademicCloud Drive" loginFooter={<WorkstationDownload signedOut />}>
     {({ account, api, onSignedOut }) => <Drive key={account.id} account={account} api={api} onSignedOut={onSignedOut} />}
   </AuthShell></ThemeProvider></LanguageProvider>;
 }
@@ -896,7 +896,7 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
   </div>;
 }
 
-function WorkstationDownload() {
+function WorkstationDownload({ signedOut = false }: { signedOut?: boolean }) {
   const zh = useLanguage().language === "zh-CN";
   const [version, setVersion] = useState<string | null>();
   useEffect(() => {
@@ -905,7 +905,11 @@ function WorkstationDownload() {
     return () => { active = false; };
   }, []);
   const text = workstationDownloadText(zh, version);
-  return version === null ? <p>{text}</p> : <>
+  if (version === null) return <p>{text}</p>;
+  if (signedOut) return <p className="drive-download-note">{zh
+    ? "登录网盘后，选择「下载工作站」获取 Windows 安装包。"
+    : "Sign in to Drive and choose Get Workstation to download the Windows installer."}</p>;
+  return <>
     <a className="drive-primary drive-download" href={workstationDownloadHref(version)} download>{text}</a>
     <p className="drive-download-note">{zh ? "安装包还没有数字签名。Windows 提示「已保护你的电脑」时，点「更多信息」，再点「仍要运行」。升级前先退出 AcademicCloud，再运行新安装包，资料和设置都会保留。"
       : "The installer is not signed yet. If Windows says it protected your PC, choose More info, then Run anyway. To upgrade, quit AcademicCloud first and run the new installer. Your material and settings are kept."}</p>

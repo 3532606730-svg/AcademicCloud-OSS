@@ -17,3 +17,9 @@ This update changes Drive and the workstation. Upgrading from 0.5.4 requires no 
 - The upload queue has no file count limit. You can browse transfers by page and add more files during an upload. Site quotas, file size limits and permissions still apply.
 - When you add literature, the workstation compares equal-sized PDFs by content in chunks. Review individual files by page and submit selected originals from all pages together.
 - When saving a batch to a local folder, Drive downloads several files at a time and requests permission for each file separately.
+
+### 自部署 / Self-hosting
+
+随附的 Nginx 配置通过现有登录会话保护 Windows 安装包。部署时请启用 nginx 的 auth_request 模块。此仓库仅发布源码。自行构建并提供安装包的站点，成员登录网盘后可选择「下载工作站」。
+
+The supplied Nginx configuration requires the auth_request module and a valid site session to download the Windows installer. This repository distributes source only. If your site hosts its own build, sign in to Drive and choose Get Workstation.
