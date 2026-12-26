@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { type AcademicCloudApi, type DriveSearchResponse } from "./api.ts";
 import { DriveApp } from "./drive-app.tsx";
@@ -89,4 +89,57 @@ it("blocks accidental file navigation in trash and leaves text drags alone", asy
   expect(fireEvent.drop(main, { dataTransfer: { types:["Files"], files:[new File(["x"], "x.pdf")] } })).toBe(false);
   expect(fireEvent.drop(main, { dataTransfer: { types:["text/plain"] } })).toBe(true);
   expect(screen.queryByRole("region", { name: "File transfers" })).toBeNull();
+});
+
+it("accepts 2462 simulated file entries without waiting for optional handles", async () => {
+  const { api, show } = fixture();
+  Object.assign(api, { listPending: vi.fn().mockResolvedValue([]) });
+  show();
+  await screen.findByRole("navigation", {name: "Drive navigation"});
+  const main = screen.getByRole("main");
+  const files = Array.from({length:2462}, (_, i) => new File(["a"], i + ".pdf"));
+  const getAsFileSystemHandle = vi.fn(() => new Promise(() => {}));
+  fireEvent.drop(main, {dataTransfer: { types:["Files"], files,
+    items:files.map(file => ({kind:"file", getAsFile:()=>file, getAsFileSystemHandle})) }});
+  expect(await screen.findByText("Queued 2462, skipped 0 existing files")).toBeVisible();
+  expect(getAsFileSystemHandle).not.toHaveBeenCalled();
+  expect(screen.getAllByRole("progressbar")).toHaveLength(40);
+});
+
+it("confirms folder flattening, compares bytes and skips only matching files in the destination", async () => {
+  const { api, show } = fixture();
+  Object.assign(api, { listPending: vi.fn().mockResolvedValue([]) });
+  api.listEntries.mockResolvedValue({folder:null,folders:[],files:[{...file("old","existing.pdf"),
+    sizeBytes:1, checksum:"DMF1ucDxtqgxw5niaXcmYQ=="}]} as never);
+  const confirm = vi.spyOn(window,"confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+  try {
+    show();
+    await screen.findByText("existing.pdf");
+    const input = document.querySelector("input[webkitdirectory]")!;
+    const files = ["a","b"].map((body,i) => Object.defineProperty(new File([body], i+".pdf"), "webkitRelativePath", {value:"folder/"+i+".pdf"}));
+    await act(async () => { fireEvent.change(input, {target:{files}}); });
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(screen.queryAllByRole("progressbar")).toHaveLength(0);
+    fireEvent.change(input, {target:{files}});
+    expect(await screen.findByText("Queued 1, skipped 1 existing files")).toBeVisible();
+  } finally { confirm.mockRestore(); }
+});
+
+it("checks the default library beyond page one for Owner uploads and only looks up equal sizes", async () => {
+  const { api, show } = fixture();
+  const hasLibraryUpload = vi.fn().mockResolvedValue(true);
+  Object.assign(api, {
+    listPending: vi.fn().mockResolvedValue([]),
+    listLibraries: vi.fn().mockResolvedValue([{id:"canonical", name:"Archive", isDefault:true}]),
+    listLibraryHoldingsSorted: vi.fn(async (_id, _sort, cursor) => cursor
+      ? {holdings:[{file:file("old","other.pdf"),version:"v"}], nextCursor:null}
+      : {holdings:[], nextCursor:"page2"}),
+    hasLibraryUpload,
+  });
+  show();
+  await screen.findByRole("navigation", {name:"Drive navigation"});
+  fireEvent.drop(screen.getByRole("main"), {dataTransfer: {types:["Files"],files:[
+    new File(["123456789012"],"new.pdf"),new File(["x"],"different.pdf")]}});
+  expect(await screen.findByText("Queued 1, skipped 1 existing files")).toBeVisible();
+  expect(hasLibraryUpload).toHaveBeenCalledExactlyOnceWith("canonical", expect.any(String), 12);
 });

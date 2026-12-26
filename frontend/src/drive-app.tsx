@@ -12,7 +12,7 @@ import { calculateFileMd5 } from "./md5.ts";
 import { ThemeProvider, useTheme } from "./theme.tsx";
 import { useModalDialog } from "./use-modal-dialog.ts";
 import { PendingUploadSource, RetryUpload } from "./pending-upload-source.tsx";
-import { intakeNames, readLiteratureDrop } from "./literature-files.ts";
+import { intakeNames, readLiteratureDrop, selectedLiteratureFiles, type LiteratureSelection } from "./literature-files.ts";
 import { useUploadPage } from "./upload-page.tsx";
 import { uploadName } from "./upload-job.ts";
 import { useUploadManager } from "./upload-manager.ts";
@@ -606,6 +606,9 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
   const tracking = new Set(upload.jobs.map(job => job.fileId));
   const pendingTransfers = pending.filter(file => file.folderId === folderId && !tracking.has(file.id));
   const transferPage = useUploadPage(upload.jobs.length + pendingTransfers.length);
+  const directoryInput = useRef<HTMLInputElement>(null);
+  const [preparing, setPreparing] = useState(0);
+  const [batchSummary, setBatchSummary] = useState("");
   const [dragging, setDragging] = useState(false);
   const depth = useRef(0);
   const mounted = useRef(false);
@@ -626,28 +629,96 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
   }, []);
   const canDrop = view === "files" && !preview && !action && !batch && !panel && !admin;
   const destinationName = path.at(-1)?.name ?? labels.files;
-  async function acceptDrop(transfer: DataTransfer) {
-    // Capture the drop and the destination before Chromium revokes access.
+  const uploadScope = account.role === "owner"
+    ? (zh ? "上传后进入公共馆藏，获授权成员可见。" : "Uploads enter the shared library and are visible to authorized members.")
+    : (zh ? "上传后提交馆藏审核。" : "Uploads are submitted for library review.");
+  function acceptDrop(transfer: DataTransfer) {
+    // Chromium grants a FileList immediately. Do not wait on thousands of optional
+    // filesystem handles before showing or starting a flat batch.
+    const files = Array.from(transfer.files ?? []);
+    const items = Array.from(transfer.items ?? []).filter(item => item.kind === "file");
+    if (files.length > 1 && (!items.length || items.length === files.length) &&
+        files.every(file => file.size > 0)) {
+      void acceptSelection(selectedLiteratureFiles(files));
+    } else {
+      void acceptSelection(readLiteratureDrop(transfer));
+    }
+  }
+
+  async function acceptSelection(selection: LiteratureSelection | Promise<LiteratureSelection>) {
+    setTransfers(true);
+    setPreparing(n => n + 1);
+    setBatchSummary("");
     try {
-      const { sources, unreadable } = await readLiteratureDrop(transfer);
+      const { sources, unreadable } = await selection;
       if (!mounted.current) return;
       const files = sources.filter(item => item.file.size > 0);
       const skipped = unreadable.length + sources.length - files.length;
       if (files.some(item => item.path.includes("/")) && !window.confirm(zh
-        ? `将 ${files.length} 份文件直接上传至「${destinationName}」，不保留子目录。继续吗？`
-        : `Upload ${files.length} files into ${destinationName} without subfolders?`)) return;
+        ? `将 ${files.length} 份文件直接上传至「${destinationName}」，不保留子目录。${uploadScope}继续吗？`
+        : `Upload ${files.length} files into ${destinationName} without subfolders? ${uploadScope}`)) return;
+      let duplicates = 0;
       if (files.length) {
         const names = intakeNames(files, []);
-        setTransfers(true);
-        upload.enqueueFiles(files.map(item => {
+        const sizes = new Map<number, Set<string>>();
+        const sharedSizes = new Set<number>();
+        let target: LibrarySummary | undefined;
+        if (sources.length > 1 || files[0]?.path.includes("/")) {
+          if (account.role === "owner" && api.hasLibraryUpload) {
+            target = page.library?.isDefault ? page.library : (await api.listLibraries()).find(entry => entry.isDefault);
+          }
+          if (target) {
+            // A Drive folder lists only personal files. Owner uploads are admitted
+            // to the default library, including holdings beyond the visible page.
+            let cursor: string | null = null;
+            const visited = new Set<string>();
+            do {
+              if (!mounted.current) return;
+              const result = await readShared(target, "", cursor, new AbortController().signal);
+              for (const row of result.rows) if (row.kind === "file") sharedSizes.add(row.item.sizeBytes);
+              cursor = result.nextCursor;
+              if (cursor && visited.has(cursor)) throw new Error("Repeated library cursor");
+              if (cursor) visited.add(cursor);
+            } while (cursor);
+          } else {
+            const entries = page.entries ?? await api.listEntries(folderId);
+            for (const entry of entries.files) {
+              if (entry.folderId !== folderId || entry.state !== "active" || entry.checksumAlgorithm !== "md5") continue;
+              const hashes = sizes.get(entry.sizeBytes) ?? new Set<string>();
+              hashes.add(entry.checksum);
+              sizes.set(entry.sizeBytes, hashes);
+            }
+          }
+        }
+        const fresh = [];
+        for (const item of files) {
+          if (!mounted.current) return;
+          const candidates = sizes.get(item.file.size);
+          if (candidates || sharedSizes.has(item.file.size)) {
+            let checksum: string | undefined;
+            try { checksum = await calculateFileMd5(item.file); }
+            catch { /* Retain unreadable items for the existing retry flow. */ }
+            if (!mounted.current) return;
+            if (checksum && (candidates?.has(checksum) ||
+              (target && await api.hasLibraryUpload!(target.id, checksum, item.file.size)))) {
+              duplicates++;
+              continue;
+            }
+          }
           const displayName = names.get(item);
-          return { file: item.file, handle: item.handle, ...(displayName && { displayName }) };
-        }), folderId);
+          fresh.push({ file: item.file, handle: item.handle, ...(displayName && { displayName }) });
+        }
+        if (!mounted.current) return;
+        if (fresh.length) upload.enqueueFiles(fresh, folderId);
+        if (files.length > 1 || duplicates) setBatchSummary(zh
+          ? `已加入 ${fresh.length} 份，跳过 ${duplicates} 份已有文件`
+          : `Queued ${fresh.length}, skipped ${duplicates} existing files`);
       }
       if (skipped || !files.length) setNotice(skipped
         ? (zh ? `已跳过 ${skipped} 个空文件或无法读取的项目。` : `Skipped ${skipped} empty or unreadable items.`)
         : t("drop.notUploaded"));
     } catch (cause) { if (mounted.current) setError(cause); }
+    finally { if (mounted.current) setPreparing(n => n - 1); }
   }
   const blockedFolder = action?.type === "recycle" && action.pendingUploads && action.row.kind === "folder" ? action.row : null;
   const title = query ? (zh ? `搜索结果 · ${query}` : `Search results · ${query}`) : path.at(-1)?.name ?? labels[view];
@@ -692,18 +763,18 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
         }}
         onDragOver={event => {
           if (!canDrop || !event.dataTransfer.types.includes("Files")) return;
-          event.preventDefault(); event.dataTransfer.dropEffect = "copy";
+          event.preventDefault(); setDragging(true); event.dataTransfer.dropEffect = "copy";
         }}
         onDragLeave={() => {
           depth.current = Math.max(0, depth.current - 1);
           if (!depth.current) setDragging(false);
         }}
         onDrop={event => {
-          if (!canDrop || !event.dataTransfer.types.includes("Files")) return;
-          event.preventDefault(); void acceptDrop(event.dataTransfer);
+          if (!canDrop || (!event.dataTransfer.types.includes("Files") && !event.dataTransfer.files?.length)) return;
+          event.preventDefault(); depth.current = 0; setDragging(false); acceptDrop(event.dataTransfer);
         }}>
         {dragging && canDrop && <div className="drive-drop" role="status">
-          <UploadIcon />{zh ? `松开以上传至「${destinationName}」` : `Drop to upload to ${destinationName}`}
+          <UploadIcon />{zh ? `松开以上传至「${destinationName}」` : `Drop to upload to ${destinationName}`}<small>{uploadScope}</small>
         </div>}
         {path.length > 0 && <nav className="drive-breadcrumb" aria-label={zh ? "文件夹路径" : "Folder path"}>
           <button type="button" onClick={() => navigate("files")}>{labels.files}</button>
@@ -711,12 +782,18 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
         </nav>}
         <div className="drive-toolbar"><h1 className={query || path.length ? undefined : "drive-view-heading"}>{title}</h1><div>
           {view === "files" && <><button type="button" onClick={() => prepareAction({ type: "folder" })}><PlusIcon />{zh ? "新建文件夹" : "New folder"}</button>
+            <button type="button" onClick={() => directoryInput.current?.click()}>{zh ? "上传文件夹" : "Upload folder"}</button>
             <button type="button" className="drive-primary" title={zh ? "选择文件，或拖到文件列表上传" : "Choose files or drop them on the list"} onClick={() => { setTransfers(true); void upload.chooseFreshFiles(); }}><UploadIcon />{folderId
               ? (zh ? "上传至资料库" : "Upload to library") : (zh ? "上传" : "Upload")}</button></>}
           <button type="button" onClick={() => setTransfers(current => !current)} aria-expanded={transfers}>{zh ? "传输" : "Transfers"}{upload.jobs.length ? ` (${upload.jobs.length})` : ""}</button>
         </div></div>
+        {view === "files" && <small className="drive-download-note">{uploadScope}</small>}
         <input type="file" multiple hidden ref={upload.uploadInputRef} onChange={event => {
-          upload.enqueueFiles(Array.from(event.currentTarget.files ?? [], file => ({ file })), folderId);
+          void acceptSelection(selectedLiteratureFiles(Array.from(event.currentTarget.files ?? [])));
+          event.currentTarget.value = "";
+        }} />
+        <input type="file" multiple hidden ref={directoryInput} {...{ webkitdirectory: "" }} onChange={event => {
+          void acceptSelection(selectedLiteratureFiles(Array.from(event.currentTarget.files ?? [])));
           event.currentTarget.value = "";
         }} />
         {error != null && <p className="drive-message drive-error" role="alert">{describeError(error, language)}</p>}
@@ -728,7 +805,9 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
         {notice && <p className="drive-message" role="status">{notice}</p>}
         {transfers && <section className="drive-transfers" aria-label={zh ? "文件传输" : "File transfers"}>
           {upload.uploadPickerFallbackAvailable && <button type="button" onClick={() => upload.uploadInputRef.current?.click()}>{zh ? "用文件选择器上传" : "Choose files another way"}</button>}
-          {upload.jobs.length === 0 && pendingTransfers.length === 0 && <p>{zh ? "没有传输任务" : "No transfers"}</p>}
+          {preparing > 0 && <p role="status">{zh ? "正在读取文件并核对已有内容…" : "Reading files and checking existing content…"}</p>}
+          {batchSummary && <p role="status">{batchSummary}</p>}
+          {!preparing && !batchSummary && upload.jobs.length === 0 && pendingTransfers.length === 0 && <p>{zh ? "没有传输任务" : "No transfers"}</p>}
           {transferPage.controls}
           {upload.jobs.slice(transferPage.start, transferPage.end).map(job => <div key={job.id}>
             <span>{uploadName(job)}</span>

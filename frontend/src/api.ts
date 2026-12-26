@@ -925,6 +925,7 @@ export interface AcademicCloudApi {
   createScholarlyRecord(label: string): Promise<ScholarlyRecord>;
   attachFileToScholarlyRecord(recordId: string, fileId: string): Promise<ScholarlyRecord>;
   detachScholarlyArtifact(recordId: string, artifactId: string): Promise<ScholarlyRecord>;
+  hasLibraryUpload?(libraryId: string, checksum: string, sizeBytes: number): Promise<boolean>;
   listLibraries(signal?: AbortSignal): Promise<LibrarySummary[]>;
   listLibraryMembers(libraryId: string): Promise<LibraryMember[]>;
   addLibraryMember(libraryId: string, accountId: string, role: LibraryRole): Promise<LibraryMember>;
@@ -1366,6 +1367,12 @@ export class DriveClient implements AcademicCloudApi {
       { method: "DELETE" },
     );
     return response.record;
+  }
+
+  async hasLibraryUpload(libraryId: string, checksum: string, sizeBytes: number) {
+    const result = await this.#jsonBody<{matches: {libraryId: string | null; sizeBytes: number}[]}>(
+      "/api/research/duplicates/lookup", "POST", { scope: "library", libraryId, algorithm: "md5", checksum });
+    return result.matches.some(match => match.libraryId === libraryId && match.sizeBytes === sizeBytes);
   }
 
   async listLibraries(signal?: AbortSignal): Promise<LibrarySummary[]> {
