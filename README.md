@@ -1,6 +1,6 @@
 # AcademicCloud
 
-[English](README.en.md) · 0.5.4 内测版 · 源码以 AGPL-3.0-only 开放
+[English](README.en.md) · 0.5.5 内测版 · 源码以 AGPL-3.0-only 开放
 
 **让 AI 查你攒了多年的文献库，让你从引文回到原页。**
 
@@ -103,7 +103,7 @@ git clone https://github.com/3532606730-svg/AcademicCloud-OSS.git
 
 ## 内测记录与限制
 
-以下是 Windows 0.5.2 的独立测试，使用的材料和任务各不相同。此后的改动见 [0.5.3](docs/changes-0.5.3.md) 和 [0.5.4](docs/changes-0.5.4.md) 的更新说明。
+以下是 Windows 0.5.2 的独立测试，使用的材料和任务各不相同。此后的改动见 [0.5.3](docs/changes-0.5.3.md)、[0.5.4](docs/changes-0.5.4.md) 和 [0.5.5](docs/changes-0.5.5.md) 的更新说明。
 
 - **分头阅读**　一次本机 Qwen3.5-4B 测试中，两路请求有时间重叠，两篇论文各得到一份带页码证据的报告。0.5.2 的分支最多三个，0.5.3 起一次可拆成八个，本机模型同时进行三路，其余排队。是否并行取决于模型和接口。一次暂停重启后没有收到分支报告，复测时两份均返回。
 - **离线续问**　另一次测试缓存了两篇公开论文，离线重启后继续提问，点引文回到第二页。
@@ -122,7 +122,7 @@ git clone https://github.com/3532606730-svg/AcademicCloud-OSS.git
 
 ## 构建与许可
 
-随附的目录数据只是一条合成示例。[本地书目快照](backend/src/research-sources/data/README.md)需另行获取。根目录使用 Node.js 24 和 npm 11.19.1，运行 npm ci --strict-allow-scripts、npm run build 和 npm test。测试仅覆盖部署与可选目录检查。
+随附的目录数据只是一条合成示例。[本地书目快照](backend/src/research-sources/data/README.md)需另行获取。根目录使用 Node.js 24 和 npm 11.19.1，运行 npm ci --strict-allow-scripts、npm run build 和 npm test。根测试覆盖部署与可选目录检查。运行 `npm exec --workspace frontend -- vitest run` 可单独检查批量传输。
 
 [Windows](docs/windows-build.md) · [Deployment](deployment/README.md) · [Data](backend/src/research-sources/data/README.md) · [AGPL-3.0-only](LICENSE) · [Third-party notices](legal/THIRD-PARTY-NOTICES.md) · [第三方源码附件](docs/source-supplements.md)
 

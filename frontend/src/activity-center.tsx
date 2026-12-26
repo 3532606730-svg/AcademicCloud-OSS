@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode, type Ref } from "react";
 
 import type { DerivedMetadataJob, LibraryHolding, LibrarySummary, MetadataCataloguingState } from "./api.ts";
+import { useUploadPage } from "./upload-page.tsx";
 import { useLanguage } from "./i18n-react.tsx";
 import { libraryHoldingDisplayTitle } from "./library-display-title.ts";
 import { RetryUpload } from "./pending-upload-source.tsx";
@@ -95,6 +96,7 @@ export function ActivityCenter({ inRail, activityRef, activityExpanded, onToggle
     return () => document.removeEventListener("pointerdown", outside);
   }, [floating]);
   const activityJobs = upload.jobs.filter((job) => job.phase !== "abandoned");
+  const page = useUploadPage(activityJobs.length);
   const activityCount = activityJobs.length + metadataActivities.length + downloadActivities.length;
   if (activityCount === 0) return null;
   const activityFailureCount = activityJobs.filter((job) => job.phase === "error").length
@@ -132,7 +134,8 @@ export function ActivityCenter({ inRail, activityRef, activityExpanded, onToggle
       </div>
       {activityExpanded && <div id="activity-center-entries" className="activity-center-entries">
         {catalogueStatus}
-        {activityJobs.map((job) => (
+        {page.controls}
+        {activityJobs.slice(page.start, page.end).map((job) => (
           <div className="activity-item upload-job" key={job.id}>
             <div>
               <strong>{uploadName(job)}</strong>

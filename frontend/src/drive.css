@@ -213,3 +213,13 @@ h2 { font-size: 1.18rem; }
 @media (max-width: 380px) {
   .drive-row-name span { -webkit-line-clamp: 3; }
 }
+
+.drive-drop {
+  position: fixed; inset: 0; z-index: 60; pointer-events: none;
+  display: grid; place-content: center; justify-items: center; gap: .6rem;
+  background: color-mix(in srgb, var(--drive-surface) 87%, transparent);
+  color: var(--drive-accent); font-weight: 600; font-size: 1.12rem;
+  overflow-wrap: anywhere; padding: 2rem;
+}
+.drive-transfers { max-height: 38vh; overflow: auto; }
+.drive-transfers .upload-pages { position: sticky; top: 0; background: var(--drive-surface); }

@@ -31,22 +31,65 @@ export function intakeNames(selected: readonly LiteratureFile[], queued: readonl
   return names;
 }
 
-// Paths and timestamps cannot establish identity. Compare equal-size candidates
-// in bounded chunks so even large scans fit in memory.
-export async function sameLiteratureContent(left: File, right: File, signal: AbortSignal): Promise<boolean> {
-  if (left === right) return true;
-  if (left.size !== right.size) return false;
-  const chunkSize = 4 * 1024 * 1024;
-  for (let start = 0; start < left.size; start += chunkSize) {
-    signal.throwIfAborted();
-    const digest = async (file: File) => new Uint8Array(await crypto.subtle.digest(
-      "SHA-256", await file.slice(start, start + chunkSize).arrayBuffer(),
-    ));
-    const [a, b] = await Promise.all([digest(left), digest(right)]);
-    if (!a.every((byte, index) => byte === b[index])) return false;
-  }
-  return true;
+// Paths and timestamps cannot establish identity. Only read another chunk
+// when at least two candidates share the same prefix.
+interface Candidates {
+  first: File;
+  next?: Map<string, Candidates>;
+  unreadable?: boolean;
 }
+
+const chunkSize = 4 * 1024 * 1024;
+
+export class LiteratureComparison {
+  private readonly groups = new Map<string, Candidates>();
+  private readonly seen = new WeakMap<File, string>();
+
+  constructor(private readonly signal: AbortSignal, private readonly chunks: WeakMap<File, string[]>) {}
+
+  private async digest(file: File, index: number) {
+    this.signal.throwIfAborted();
+    const hashes = this.chunks.get(file) ?? [];
+    if (hashes[index]) return hashes[index];
+    const bytes = await file.slice(index * chunkSize, (index + 1) * chunkSize).arrayBuffer();
+    this.signal.throwIfAborted();
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    this.chunks.set(file, hashes);
+    return hashes[index] = String.fromCharCode(...hash);
+  }
+
+  async add({ file, path }: LiteratureFile): Promise<"same" | "unverified" | undefined> {
+    const key = file.size && /\.pdf$/iu.test(file.name) ? `pdf:${file.size}` : `${file.size}:${path}`;
+    if (this.seen.get(file) === key) return "same";
+    this.seen.set(file, key);
+    let group = this.groups.get(key);
+    if (!group) {
+      this.groups.set(key, { first: file });
+      return;
+    }
+    let uncertain = false;
+    for (let index = 0; index * chunkSize < file.size; index++) {
+      if (!group.next) {
+        group.next = new Map();
+        try {
+          group.next.set(await this.digest(group.first, index), { first: group.first });
+        } catch { group.unreadable = true; }
+      }
+      let hash;
+      try { hash = await this.digest(file, index); }
+      catch { group.unreadable = true; return "unverified"; }
+      uncertain ||= !!group.unreadable;
+      const child: Candidates | undefined = group.next.get(hash);
+      if (!child) {
+        group.next.set(hash, { first: file });
+        return uncertain ? "unverified" : undefined;
+      }
+      group = child;
+    }
+    return "same";
+  }
+}
+
 interface DirectoryHandle { kind: "directory"; name: string; values(): AsyncIterable<FileHandle> }
 type FileHandle = RecoverableFileHandle | DirectoryHandle;
 
@@ -98,12 +141,30 @@ export async function readLiteratureDrop(transfer: DataTransfer): Promise<Litera
     entry: item.webkitGetAsEntry?.(), file: item.getAsFile?.(),
   }));
   const found: LiteratureSelection = { sources: [], unreadable: [] };
-  for (const item of captured) {
+  async function collectItem(item: typeof captured[number]): Promise<LiteratureSelection> {
+    const result: LiteratureSelection = { sources: [], unreadable: [] };
     const handle = await item.handle;
-    if (handle) await collectHandle(handle, "", found, item.file);
-    else if (item.entry) await collectEntry(item.entry, found);
-    else if (item.file) found.sources.push({ file: item.file, handle: null, path: item.file.name });
-    else found.unreadable.push("—");
+    if (item.file && !item.entry?.isDirectory && (!handle || (handle.kind === "file" && handle.name === item.file.name))) {
+      const file = item.file;
+      const path = item.entry?.fullPath?.replace(/^\//u, "") || file.webkitRelativePath || file.name;
+      // Reuse the File granted by this drop. Electron can expose an unusable
+      // handle, so check the one-shot file before relying on that fallback.
+      try {
+        if (handle && !handle.queryPermission) await file.slice(0, 1).arrayBuffer();
+        result.sources.push({ file, path, handle: handle?.queryPermission ? handle : null });
+      } catch { result.unreadable.push(path); }
+    } else if (handle) await collectHandle(handle, "", result, item.file);
+    else if (item.entry) await collectEntry(item.entry, result);
+    else result.unreadable.push("—");
+    return result;
+  }
+  // Bound simultaneous directory walks and one-shot reads, preserving order.
+  const parallel = 16;
+  for (let i = 0; i < captured.length; i += parallel) {
+    for (const result of await Promise.all(captured.slice(i, i + parallel).map(collectItem))) {
+      for (const source of result.sources) found.sources.push(source);
+      for (const path of result.unreadable) found.unreadable.push(path);
+    }
   }
   return found;
 }

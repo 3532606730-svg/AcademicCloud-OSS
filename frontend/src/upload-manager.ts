@@ -1,18 +1,25 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { ApiError, type AcademicCloudApi, type FileEntry, type MultipartTransfer } from "./api.ts";
-import type { uploadDirectly, uploadPartDirectly, UploadProgressMetrics } from "./direct-upload.ts";
+import { DirectUploadError, type uploadDirectly, type uploadPartDirectly, type UploadProgressMetrics } from "./direct-upload.ts";
 import { forgetSourceHandle, forgetStaleHandle, originalUploadName, recoverRememberedSource, rememberSourceHandle, prefersNativeFileInput, type RecoverableFileHandle } from "./file-source-recovery.ts";
 import { describeError } from "./i18n.ts";
 import { useLanguage } from "./i18n-react.tsx";
 import type { calculateFileMd5 } from "./md5.ts";
 import { isSameRecoveredFile } from "./recovery-identity.ts";
-import { uploadName, type UploadJob, type UploadPhase } from "./upload-job.ts";
+import { uploadName, type UploadJob } from "./upload-job.ts";
 import { displayFileBytes, UploadProgressTracker } from "./upload-metrics.ts";
 import { UserFacingError } from "./user-facing-error.ts";
 
-const ACTIVE_UPLOAD_PHASES: ReadonlySet<UploadPhase> = new Set(["checksum", "reserving", "uploading", "completing", "verifying"]);
+interface UploadSelection {
+  file: File;
+  handle?: RecoverableFileHandle | null;
+  displayName?: string;
+}
+
 const MAX_CONCURRENT_UPLOADS = 2;
+const SMALL_FILE_BYTES = 2 * 1024 * 1024;
+const SMALL_BATCH_SLOTS = 12;
 const MAX_CONCURRENT_PARTS = 3;
 const MAX_PART_RETRIES = 3;
 const UPLOAD_METRICS_UPDATE_INTERVAL_MS = 500;
@@ -42,18 +49,75 @@ export function useUploadManager({ api, checksumFile, directUpload, directPartUp
   const [recoveringSourceId, setRecoveringSourceId] = useState<string | null>(null);
   const uploadInputRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => {
-    const completedIds = jobs.filter((job) => job.phase === "complete").map((job) => job.id);
-    if (completedIds.length === 0) return;
-    const timer = window.setTimeout(() => {
-      setJobs((current) => current.filter((job) => !completedIds.includes(job.id)));
-    }, successDismissMs);
-    return () => window.clearTimeout(timer);
-  }, [jobs, successDismissMs]);
+  // The scheduler owns the live queue. React receives immutable snapshots,
+  // so XHR progress and slot turnover never wait for a large list to render.
+  const [queue] = useState(() => ({
+    items: new Map<string, UploadJob>(),
+    waiting: [] as string[], head: 0,
+    running: new Map<string, Promise<void>>(),
+    abandoning: new Set<string>(),
+    stopping: new Map<string, Promise<void>>(),
+    completed: new Map<string, number>(),
+    publishTimer: 0, dismissTimer: 0, refreshTimer: 0, cooldownUntil: 0, reducedUntil: 0,
+    notice: "", dirty: false, closed: false, scheduled: false,
+  }));
+
+  function publish(immediate = false) {
+    if (queue.closed) return;
+    if (!immediate && queue.items.size > 16) {
+      if (!queue.publishTimer) queue.publishTimer = window.setTimeout(() => publish(true), 100);
+      return;
+    }
+    window.clearTimeout(queue.publishTimer);
+    queue.publishTimer = 0;
+    setJobs(Array.from(queue.items.values()).reverse());
+  }
+
+  function scheduleDismiss() {
+    if (queue.dismissTimer || queue.closed) return;
+    const first = queue.completed.values().next();
+    if (first.done) return;
+    queue.dismissTimer = window.setTimeout(() => {
+      queue.dismissTimer = 0;
+      const now = Date.now();
+      for (const [id, deadline] of queue.completed) {
+        if (deadline > now) break;
+        queue.completed.delete(id);
+        if (queue.items.get(id)?.phase === "complete") queue.items.delete(id);
+      }
+      publish();
+      scheduleDismiss();
+    }, Math.max(0, first.value - Date.now()));
+  }
+
+  function flushRefresh() {
+    window.clearTimeout(queue.refreshTimer);
+    queue.refreshTimer = 0;
+    if (queue.closed || !queue.dirty) return;
+    queue.dirty = false;
+    if (queue.notice) setNotice(queue.notice);
+    queue.notice = "";
+    refresh();
+  }
 
   function patchJob(jobId: string, patch: Partial<UploadJob>) {
-    setJobs((current) => current.map((job) => job.id === jobId ? { ...job, ...patch } : job));
+    const job = queue.items.get(jobId);
+    if (!job || queue.closed) return;
+    queue.items.set(jobId, { ...job, ...patch });
+    if (patch.phase === "complete") {
+      queue.completed.set(jobId, Date.now() + successDismissMs);
+      scheduleDismiss();
+      queue.dirty = true;
+      queue.notice = t("upload.uploaded", { name: uploadName(job) });
+      if (!queue.refreshTimer) queue.refreshTimer = window.setTimeout(flushRefresh, 1500);
+    }
+    publish();
   }
+
+  useEffect(() => {
+    queue.closed = false;
+    return abortUploads;
+  }, [queue]);
 
   // Shared XHR-metrics wiring for both fresh uploads and retry re-uploads:
   // raw fraction/speed/ETA come from the actual multipart XHR transfer, and
@@ -80,15 +144,38 @@ export function useUploadManager({ api, checksumFile, directUpload, directPartUp
     };
   }
 
-  async function delayForPartRetry(milliseconds: number, signal: AbortSignal): Promise<void> {
+  async function delayForRetry(milliseconds: number, signal: AbortSignal): Promise<void> {
     if (signal.aborted) throw new DOMException("The upload was paused.", "AbortError");
     await new Promise<void>((resolve, reject) => {
-      const timer = window.setTimeout(resolve, milliseconds);
-      signal.addEventListener("abort", () => {
+      const timer = window.setTimeout(() => {
+        signal.removeEventListener("abort", cancel);
+        resolve();
+      }, milliseconds);
+      const cancel = () => {
         window.clearTimeout(timer);
         reject(new DOMException("The upload was paused.", "AbortError"));
-      }, { once: true });
+      };
+      signal.addEventListener("abort", cancel, { once: true });
     });
+  }
+
+  // A 429 rejects a request before it runs. Share its cooldown across slots.
+  // Never automatically replay a reservation after an ambiguous network error.
+  async function request<T>(signal: AbortSignal, send: () => Promise<T>): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      signal.throwIfAborted();
+      while (queue.cooldownUntil > Date.now()) {
+        await delayForRetry(queue.cooldownUntil - Date.now(), signal);
+      }
+      try {
+        return await send();
+      } catch (error) {
+        if (!((error instanceof ApiError || error instanceof DirectUploadError) && error.status === 429)) throw error;
+        queue.reducedUntil = Date.now() + 60_000;
+        queue.cooldownUntil = Math.max(queue.cooldownUntil, Date.now() + Math.min(30_000, 1000 * 2 ** attempt));
+        if (attempt >= 6) throw error;
+      }
+    }
   }
 
   async function runMultipartWorkflow(
@@ -96,13 +183,14 @@ export function useUploadManager({ api, checksumFile, directUpload, directPartUp
     file: File,
     initialTransfer: MultipartTransfer,
     controller: AbortController,
+    fullChecksum?: string,
   ): Promise<void> {
     if (!api.getUploadStatus || !api.authorizeUploadPart || !api.resumeUpload || !api.completeMultipartUpload) {
       throw new UserFacingError(t("upload.unavailable"));
     }
     let transfer: MultipartTransfer;
     if (initialTransfer.state === "paused") {
-      const resumed = await api.resumeUpload(initialTransfer.file.id, initialTransfer.version);
+      const resumed = await request(controller.signal, () => api.resumeUpload!(initialTransfer.file.id, initialTransfer.version));
       // Pause/resume advances the server CAS token; the provider-authoritative
       // completed-part snapshot was reconciled immediately before this call.
       // Preserve it so a version transition never turns valid remote parts
@@ -143,22 +231,23 @@ export function useUploadManager({ api, checksumFile, directUpload, directPartUp
         const start = (partNumber - 1) * transfer.partSizeBytes;
         const end = Math.min(file.size, start + transfer.partSizeBytes);
         const blob = file.slice(start, end);
-        const contentMd5 = await checksumFile(blob, { signal: controller.signal });
+        const contentMd5 = fullChecksum && transfer.totalParts === 1 && blob.size === file.size
+          ? fullChecksum : await checksumFile(blob, { signal: controller.signal });
         let lastError: unknown;
         for (let attempt = 0; attempt < MAX_PART_RETRIES; attempt += 1) {
           try {
-            const authorization = await api.authorizeUploadPart!(transfer.file.id, partNumber, {
+            const authorization = await request(controller.signal, () => api.authorizeUploadPart!(transfer.file.id, partNumber, {
               version: transfer.version,
               sizeBytes: blob.size,
               contentMd5,
-            });
-            await directPartUpload(authorization, blob, {
+            }));
+            await request(controller.signal, () => directPartUpload(authorization, blob, {
               signal: controller.signal,
               onMetrics: ({ loaded }) => {
                 inFlight.set(partNumber, loaded);
                 reportProgress();
               },
-            });
+            }));
             inFlight.delete(partNumber);
             completedBytes += blob.size;
             reportProgress();
@@ -167,8 +256,9 @@ export function useUploadManager({ api, checksumFile, directUpload, directPartUp
             inFlight.delete(partNumber);
             lastError = caught;
             if (caught instanceof DOMException && caught.name === "AbortError") throw caught;
+            if ((caught instanceof ApiError || caught instanceof DirectUploadError) && caught.status === 429) throw caught;
             if (attempt + 1 < MAX_PART_RETRIES) {
-              await delayForPartRetry(250 * (2 ** attempt), controller.signal);
+              await delayForRetry(250 * (2 ** attempt), controller.signal);
             }
           }
         }
@@ -180,41 +270,49 @@ export function useUploadManager({ api, checksumFile, directUpload, directPartUp
           await uploadOne(partNumber);
         }
       };
-      await Promise.all(Array.from(
+      const workers = Array.from(
         { length: Math.min(MAX_CONCURRENT_PARTS, Math.max(1, missing.length)) },
         () => worker(),
-      ));
-      const reconciled = await api.getUploadStatus(transfer.file.id);
-      if (reconciled.kind === "complete") {
-        patchJob(job.id, { phase: "complete", progress: 1, uploaded: true, bytesUploaded: file.size });
-        await forgetSourceHandle(transfer.file.id);
-        setNotice(t("upload.uploaded", { name: uploadName(job) }));
-        refresh();
-        return;
+      );
+      try {
+        await Promise.all(workers);
+      } catch (error) {
+        controller.abort();
+        await Promise.allSettled(workers);
+        throw error;
       }
-      if (reconciled.kind !== "multipart") throw new UserFacingError(t("upload.sameFileMismatch"));
-      transfer = reconciled;
+      controller.signal.throwIfAborted();
+      // Completion already checks the provider's exact parts and byte count. For
+      // a fresh single PUT, reconcile only on an ambiguous completion response.
+      if (transfer.totalParts !== 1 || !fullChecksum || job.fileId || job.existing || initialTransfer.completedParts.length) {
+        const reconciled = await request(controller.signal, () => api.getUploadStatus!(transfer.file.id));
+        if (reconciled.kind === "complete") {
+          patchJob(job.id, { phase: "complete", progress: 1, uploaded: true, bytesUploaded: file.size });
+          await forgetSourceHandle(transfer.file.id);
+          return;
+        }
+        if (reconciled.kind !== "multipart") throw new UserFacingError(t("upload.sameFileMismatch"));
+        transfer = reconciled;
+      }
       patchJob(job.id, { transfer, phase: "completing", progress: 0.98, bytesUploaded: file.size });
     }
 
+    controller.signal.throwIfAborted();
     try {
-      await api.completeMultipartUpload(transfer.file.id, transfer.version);
+      await request(controller.signal, () => api.completeMultipartUpload!(transfer.file.id, transfer.version));
     } catch (caught: unknown) {
       // The provider may have committed every byte while the final HTTP
       // response was lost. Reconcile once before surfacing a recoverable
       // error so the normal path never asks the user to "verify again".
-      const recovered = await api.getUploadStatus(transfer.file.id);
+      const recovered = await request(controller.signal, () => api.getUploadStatus!(transfer.file.id));
       if (recovered.kind !== "complete") throw caught;
     }
     patchJob(job.id, { phase: "complete", progress: 1, uploaded: true, bytesUploaded: file.size });
     await forgetSourceHandle(transfer.file.id);
-    setNotice(t("upload.uploaded", { name: uploadName(job) }));
-    refresh();
   }
 
   async function runUploadWorkflow(job: UploadJob) {
-    const controller = new AbortController();
-    patchJob(job.id, { controller });
+    const controller = job.controller;
 
     try {
       if (job.mode === "retry" && job.fileId) {
@@ -229,6 +327,7 @@ export function useUploadManager({ api, checksumFile, directUpload, directPartUp
         signal: controller.signal,
         onProgress: (fraction) => patchJob(job.id, { progress: fraction * 0.15 }),
       });
+      controller.signal.throwIfAborted();
       const mediaType = job.destination === "research_inbox" ? "application/pdf" : file.type || "application/octet-stream";
 
       const names = { sourceName: file.name, displayName: uploadName(job) };
@@ -245,22 +344,21 @@ export function useUploadManager({ api, checksumFile, directUpload, directPartUp
 
       if (existing?.uploadKind === "multipart") {
         if (!api.getUploadStatus) throw new UserFacingError(t("upload.unavailable"));
-        const status = await api.getUploadStatus(existing.id);
+        const status = await request(controller.signal, () => api.getUploadStatus!(existing.id));
         if (status.kind === "complete") {
           patchJob(job.id, { phase: "complete", uploaded: true, progress: 1 });
           await forgetSourceHandle(existing.id);
-          refresh();
           return;
         }
         if (status.kind !== "multipart") throw new UserFacingError(t("upload.sameFileMismatch"));
-        await runMultipartWorkflow(job, file, status, controller);
+        await runMultipartWorkflow(job, file, status, controller, checksum);
         return;
       }
 
       patchJob(job.id, { phase: "reserving", progress: 0.15 });
       const reserved = existing
-        ? { file: existing, upload: await api.renewUpload(existing.id) }
-        : await api.createUpload({
+        ? { file: existing, upload: await request(controller.signal, () => api.renewUpload(existing.id)) }
+        : await request(controller.signal, () => api.createUpload({
             // The destination is the folder pinned at enqueue time: later
             // navigation must never move queued uploads.
             folderId: job.targetFolderId,
@@ -269,23 +367,25 @@ export function useUploadManager({ api, checksumFile, directUpload, directPartUp
             sizeBytes: file.size,
             checksum: { algorithm: "md5", value: checksum },
             ...(job.destination ? { destination: job.destination } : {}),
-          });
-      if (!existing) await rememberSourceHandle(reserved.file.id, job.sourceHandle, names);
+          }));
+      patchJob(job.id, { fileId: reserved.file.id, transfer: "transfer" in reserved ? reserved.transfer : null });
+      if (!existing && !queue.closed) await rememberSourceHandle(reserved.file.id, job.sourceHandle, names);
+      controller.signal.throwIfAborted();
       if ("transfer" in reserved) {
-        await runMultipartWorkflow(job, file, reserved.transfer, controller);
+        await runMultipartWorkflow(job, file, reserved.transfer, controller, checksum);
         return;
       }
       patchJob(job.id, { fileId: reserved.file.id, phase: "uploading", totalBytes: file.size });
-      await directUpload(reserved.upload, file, {
+      await request(controller.signal, () => directUpload(reserved.upload, file, {
         signal: controller.signal,
         ...attachUploadMetrics(job.id, file.size),
-      });
+      }));
       patchJob(job.id, { phase: "verifying", uploaded: true, progress: 0.92, speedBytesPerSecond: null, etaSeconds: null });
-      await api.completeUpload(reserved.file.id);
+      await request(controller.signal, () => api.completeUpload(reserved.file.id));
       patchJob(job.id, { phase: "complete", progress: 1 });
-      await forgetSourceHandle(reserved.file.id);
-      setNotice(t("upload.uploaded", { name: uploadName(job) }));
-      refresh();
+      if (existing || job.sourceHandle || names.sourceName !== names.displayName) {
+        await forgetSourceHandle(reserved.file.id);
+      }
     } catch (caught: unknown) {
       if (caught instanceof DOMException && caught.name === "AbortError") {
         patchJob(job.id, { phase: "paused" });
@@ -301,55 +401,41 @@ export function useUploadManager({ api, checksumFile, directUpload, directPartUp
   async function runRetryWorkflow(job: UploadJob, controller: AbortController) {
     const fileId = job.fileId!;
     try {
-      if (job.transfer !== null) {
-        // Scheduler invariant: multipart retries must claim an ACTIVE phase
-        // before the first authoritative status request. Leaving the job in
-        // `queued` while that request is pending lets the React pump start the
-        // same retry again on every intervening render, multiplying signed
-        // part authorizations and direct PUTs for one user action.
+      if (job.transfer !== null || job.existing?.uploadKind === "multipart") {
         patchJob(job.id, { phase: "reserving" });
         if (!api.getUploadStatus) throw new UserFacingError(t("upload.unavailable"));
-        const status = await api.getUploadStatus(fileId);
+        const status = await request(controller.signal, () => api.getUploadStatus!(fileId));
         if (status.kind === "complete") {
           patchJob(job.id, { phase: "complete", uploaded: true, progress: 1 });
           await forgetSourceHandle(fileId);
-          refresh();
           return;
         }
         if (status.kind !== "multipart") throw new UserFacingError(t("upload.sameFileMismatch"));
         await runMultipartWorkflow(job, job.file, status, controller);
         return;
       }
-      // Scheduler invariant: a selected job claims an ACTIVE phase BEFORE any
-      // async workflow I/O can remain pending. Without this, an uploaded=true
-      // retry would still read as "queued" while completeUpload is in flight
-      // and the pump could select the same job again.
       patchJob(job.id, { phase: "verifying", progress: Math.max(job.progress, 0.92) });
       if (!job.uploaded) {
         // Verify-first: the stored copy may already be complete.
         try {
-          await api.completeUpload(fileId);
+          await request(controller.signal, () => api.completeUpload(fileId));
           patchJob(job.id, { phase: "complete", uploaded: true, progress: 1 });
           await forgetSourceHandle(fileId);
-          setNotice(t("upload.uploaded", { name: uploadName(job) }));
-          refresh();
           return;
         } catch (caught: unknown) {
           if (!(caught instanceof ApiError && caught.code === "upload_incomplete")) throw caught;
         }
-        const authorization = await api.renewUpload(fileId);
+        const authorization = await request(controller.signal, () => api.renewUpload(fileId));
         patchJob(job.id, { phase: "uploading", progress: 0.15, totalBytes: job.file.size });
-        await directUpload(authorization, job.file, {
+        await request(controller.signal, () => directUpload(authorization, job.file, {
           signal: controller.signal,
           ...attachUploadMetrics(job.id, job.file.size),
-        });
+        }));
         patchJob(job.id, { uploaded: true, phase: "verifying", progress: 0.92, speedBytesPerSecond: null, etaSeconds: null });
       }
-      await api.completeUpload(fileId);
+      await request(controller.signal, () => api.completeUpload(fileId));
       patchJob(job.id, { phase: "complete", progress: 1 });
       await forgetSourceHandle(fileId);
-      setNotice(t("upload.uploaded", { name: uploadName(job) }));
-      refresh();
     } catch (caught: unknown) {
       if (caught instanceof DOMException && caught.name === "AbortError") {
         patchJob(job.id, { phase: "paused" });
@@ -359,26 +445,66 @@ export function useUploadManager({ api, checksumFile, directUpload, directPartUp
     }
   }
 
-  const startJob = useCallback(
-    (job: UploadJob) => {
-      if (job.phase !== "queued") return;
-      void runUploadWorkflow(job);
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [api, checksumFile, directUpload, language, refresh, t],
-  );
+  function pump() {
+    // Extra slots overlap small requests only. Keep multipart scans bounded
+    // and revert to the baseline while a server is signalling backpressure.
+    const batch = queue.waiting.length - queue.head + queue.running.size > 4 && Date.now() >= queue.reducedUntil;
+    const limit = batch ? SMALL_BATCH_SLOTS : MAX_CONCURRENT_UPLOADS;
+    while (!queue.closed && queue.running.size < limit && queue.head < queue.waiting.length) {
+      const next = queue.items.get(queue.waiting[queue.head]!);
+      if (queue.running.size >= MAX_CONCURRENT_UPLOADS && next && next.file.size > SMALL_FILE_BYTES) break;
+      const id = queue.waiting[queue.head++]!;
+      if (queue.head === queue.waiting.length || (queue.head >= 1024 && queue.head * 2 >= queue.waiting.length)) {
+        queue.waiting = queue.waiting.slice(queue.head);
+        queue.head = 0;
+      }
+      const job = queue.items.get(id);
+      if (job?.phase !== "queued") continue;
+      const running = runUploadWorkflow(job).finally(() => {
+        queue.running.delete(id);
+        pump();
+        if (!queue.running.size) {
+          publish(true);
+          flushRefresh();
+        }
+      });
+      queue.running.set(id, running);
+    }
+  }
 
-  // Bounded concurrency pump: at most MAX_CONCURRENT_UPLOADS workflows run at
-  // once — fresh uploads AND retries alike; queued items wait (checksum
-  // computation included) until a slot opens.
-  useEffect(() => {
-    const active = jobs.filter((job) => ACTIVE_UPLOAD_PHASES.has(job.phase)).length;
-    if (active >= MAX_CONCURRENT_UPLOADS) return;
-    const next = jobs.find((job) => job.phase === "queued");
-    if (next) startJob(next);
-  }, [jobs, startJob]);
+  function enqueueFiles(entries: readonly UploadSelection[], targetFolderId?: string | null,
+    destination?: "research_inbox") {
+    if (queue.closed || !entries.length) return entries.map(() => undefined);
+    const ids: (string | undefined)[] = [];
+    let empty = false;
+    for (const { file, handle, displayName } of entries) {
+      if (!file.size) { empty = true; ids.push(undefined); continue; }
+      ids.push(addJob(file, undefined, targetFolderId, handle, destination, displayName));
+    }
+    setError(empty ? new UserFacingError(t("upload.emptyFile")) : null);
+    pump();
+    publish(true);
+    return ids;
+  }
 
-  function enqueueFile(
+  function enqueueFile(...args: Parameters<typeof addJob>) {
+    if (queue.closed) return;
+    const id = addJob(...args);
+    if (id) {
+      setError(null);
+      if (!queue.scheduled) {
+        queue.scheduled = true;
+        queueMicrotask(() => {
+          queue.scheduled = false;
+          pump();
+          publish(true);
+        });
+      }
+    }
+    return id;
+  }
+
+  function addJob(
     file: File,
     existing?: FileEntry,
     pinnedTargetFolderId?: string | null,
@@ -417,8 +543,15 @@ export function useUploadManager({ api, checksumFile, directUpload, directPartUp
       ...(displayName ? { displayName } : {}),
       ...(destination ? { destination } : {}),
     };
-    setJobs((current) => [job, ...current.filter((item) => item.fileId !== existing?.id)]);
-    setError(null);
+    if (existing) {
+      for (const item of queue.items.values()) {
+        if (item.fileId !== existing.id) continue;
+        if (queue.running.has(item.id) || queue.stopping.has(item.id) || queue.abandoning.has(item.id)) return;
+        queue.items.delete(item.id);
+      }
+    }
+    queue.items.set(job.id, job);
+    queue.waiting.push(job.id);
     return job.id;
   }
 
@@ -433,10 +566,18 @@ export function useUploadManager({ api, checksumFile, directUpload, directPartUp
     try {
       const handles = await picker({ multiple: true });
       setUploadPickerFallbackAvailable(false);
-      for (const handle of handles) {
-        const file = await handle.getFile();
-        enqueueFile(file, undefined, undefined, handle);
+      let failed: unknown;
+      for (let i = 0; i < handles.length && !queue.closed; i += 16) {
+        const results = await Promise.allSettled(handles.slice(i, i + 16)
+          .map(async handle => ({ file: await handle.getFile(), handle })));
+        const entries: UploadSelection[] = [];
+        for (const result of results) {
+          if (result.status === "fulfilled") entries.push(result.value);
+          else failed = result.reason;
+        }
+        enqueueFiles(entries);
       }
+      if (failed && !queue.closed) setError(failed);
     } catch (caught) {
       if (!(caught instanceof DOMException && caught.name === "AbortError")) setError(caught);
     }
@@ -469,7 +610,7 @@ export function useUploadManager({ api, checksumFile, directUpload, directPartUp
   }
 
   async function resumePendingSource(file: FileEntry) {
-    const sameSessionJob = jobs.find((job) => job.fileId === file.id);
+    const sameSessionJob = Array.from(queue.items.values()).find((job) => job.fileId === file.id);
     if (sameSessionJob) {
       if (sameSessionJob.phase === "paused" || sameSessionJob.phase === "resumable" || sameSessionJob.phase === "error") {
         retryJob(sameSessionJob);
@@ -496,20 +637,31 @@ export function useUploadManager({ api, checksumFile, directUpload, directPartUp
   }
 
   function pauseJob(jobId: string) {
-    const job = jobs.find((candidate) => candidate.id === jobId);
-    if (!job) return;
+    const job = queue.items.get(jobId);
+    if (!job || queue.abandoning.has(jobId) || queue.stopping.has(jobId) || job.phase === "complete") return;
     if (job.phase === "queued") {
       patchJob(jobId, { phase: "paused" });
-    } else {
-      patchJob(jobId, { phase: "paused" });
-      job.controller.abort();
-      if (job.fileId && job.transfer && api.pauseUpload) {
-        void api.pauseUpload(job.fileId, job.transfer.version).then(
-          (transfer) => patchJob(jobId, { transfer, phase: "paused" }),
-          (caught: unknown) => patchJob(jobId, { phase: "error", error: describeError(caught, language) }),
-        );
-      }
+      publish(true);
+      return;
     }
+    job.controller.abort();
+    const stop = async () => {
+      await queue.running.get(jobId);
+      const latest = queue.items.get(jobId);
+      if (!latest || queue.closed || latest.phase === "complete") return;
+      if (latest.fileId && latest.transfer && api.pauseUpload) {
+        const transfer = await api.pauseUpload(latest.fileId, latest.transfer.version);
+        patchJob(jobId, { transfer, phase: "paused" });
+      } else {
+        patchJob(jobId, { phase: "paused" });
+      }
+    };
+    queue.stopping.set(jobId, stop().catch(caught => {
+      patchJob(jobId, { phase: "error", error: describeError(caught, language) });
+    }).finally(() => {
+      queue.stopping.delete(jobId);
+      publish(true);
+    }));
   }
 
   async function abandonPending(file: Pick<FileEntry, "id" | "uploadKind" | "uploadVersion">) {
@@ -524,14 +676,35 @@ export function useUploadManager({ api, checksumFile, directUpload, directPartUp
     }
     await forgetSourceHandle(file.id);
     clearSourceRecoveryFallback(file.id);
-    setJobs(current => current.filter(job => job.fileId !== file.id));
+    for (const job of queue.items.values()) {
+      if (job.fileId !== file.id) continue;
+      job.controller.abort();
+      queue.items.delete(job.id);
+    }
+    publish(true);
+  }
+
+  function cancelSelection(job: UploadJob) {
+    const current = queue.items.get(job.id);
+    if (!current || current.phase === "complete") return;
+    if (current.fileId || queue.running.has(job.id)) return abandonJob(current);
+    dismissJob(job.id);
   }
 
   async function abandonJob(job: UploadJob) {
     if (!window.confirm(t("upload.abandonConfirm", { name: uploadName(job) }))) return;
-    job.controller.abort();
+    const current = queue.items.get(job.id);
+    if (!current || queue.abandoning.has(job.id) || current.phase === "complete") return;
+    queue.abandoning.add(job.id);
+    current.controller.abort();
+    if (current.phase === "queued") patchJob(job.id, { phase: "abandoned" });
     try {
-      if (!job.fileId) throw new UserFacingError(t("upload.abandonUnavailable"));
+      await queue.running.get(job.id);
+      await queue.stopping.get(job.id);
+      const latest = queue.items.get(job.id);
+      if (!latest || queue.closed || latest.phase === "complete") return;
+      job = latest;
+      if (!job.fileId) return dismissJob(job.id);
       const version = job.transfer?.version ?? job.existing?.uploadVersion;
       await abandonPending({
         id: job.fileId,
@@ -541,10 +714,21 @@ export function useUploadManager({ api, checksumFile, directUpload, directPartUp
       refresh();
     } catch (caught: unknown) {
       patchJob(job.id, { phase: "error", error: describeError(caught, language) });
+    } finally {
+      queue.abandoning.delete(job.id);
     }
   }
 
   function retryJob(job: UploadJob) {
+    if (queue.abandoning.has(job.id)) return;
+    const stopping = queue.stopping.get(job.id) ?? queue.running.get(job.id);
+    if (stopping) {
+      void stopping.then(() => retryJob(job));
+      return;
+    }
+    const current = queue.items.get(job.id);
+    if (!current || !["paused", "error", "resumable"].includes(current.phase)) return;
+    job = current;
     // A retry enters the SAME bounded scheduler as fresh uploads: it waits
     // for a free slot instead of bypassing MAX_CONCURRENT_UPLOADS. The job's
     // pinned target folder and reserved file identity are preserved.
@@ -558,17 +742,31 @@ export function useUploadManager({ api, checksumFile, directUpload, directPartUp
       etaSeconds: null,
       controller: new AbortController(),
     });
+    queue.waiting.push(job.id);
+    pump();
+    publish(true);
   }
 
   function dismissJob(id: string) {
-    setJobs((current) => current.filter((job) => job.id !== id));
+    if (queue.running.has(id) && !queue.abandoning.has(id)) return;
+    queue.items.delete(id);
+    queue.completed.delete(id);
+    publish(true);
   }
 
   function abortUploads() {
-    for (const job of jobs) job.controller.abort();
+    queue.closed = true;
+    window.clearTimeout(queue.publishTimer);
+    window.clearTimeout(queue.dismissTimer);
+    window.clearTimeout(queue.refreshTimer);
+    queue.head = 0;
+    queue.waiting.length = 0;
+    for (const id of queue.running.keys()) queue.items.get(id)?.controller.abort();
+    queue.items.clear();
+    queue.completed.clear();
   }
 
   return { jobs, uploadPickerFallbackAvailable, setUploadPickerFallbackAvailable, sourceRecoveryFallbacks, recoveringSourceId,
-    uploadInputRef, enqueueFile, chooseFreshFiles, chooseOriginalForPending, resumePendingSource,
-    pauseJob, abandonJob, abandonPending, retryJob, dismissJob, abortUploads };
+    uploadInputRef, enqueueFile, enqueueFiles, chooseFreshFiles, chooseOriginalForPending, resumePendingSource,
+    pauseJob, cancelSelection, abandonJob, abandonPending, retryJob, dismissJob, abortUploads };
 }

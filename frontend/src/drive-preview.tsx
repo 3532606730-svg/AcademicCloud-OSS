@@ -4,7 +4,7 @@ import { describeError } from "./i18n.ts";
 import { useLanguage } from "./i18n-react.tsx";
 import { useModalDialog } from "./use-modal-dialog.ts";
 import { drivePreviewKind, type DrivePreviewFile } from "./drive-preview-capabilities.ts";
-import type { WordPreviewBlock, WordPreviewParagraph } from "./drive-docx-preview.ts";
+import { MAX_DOCX_PREVIEW_BYTES, readBoundedPreviewBody, parseDocxPreview, type WordPreviewBlock, type WordPreviewParagraph } from "./drive-docx-preview.ts";
 import "./drive-preview.css";
 
 export interface DrivePreviewDialogProps {
@@ -54,7 +54,6 @@ export function DrivePreviewDialog({ file, authorize, onClose, onDownload, retur
     void (async () => {
       try {
         if (kind === "docx") {
-          const { MAX_DOCX_PREVIEW_BYTES, readBoundedPreviewBody, parseDocxPreview } = await import("./drive-docx-preview.ts");
           if (file.sizeBytes > MAX_DOCX_PREVIEW_BYTES) {
             if (current) setState({ phase: "unavailable", reason: "large" });
             return;

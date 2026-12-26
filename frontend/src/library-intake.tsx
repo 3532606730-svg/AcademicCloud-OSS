@@ -1,11 +1,11 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, useMemo, Suspense, useEffect, useRef, useState } from "react";
 import { ApiError, type AcademicCloudApi } from "./api.ts";
 import { uploadName } from "./upload-job.ts";
 import type { useUploadManager } from "./upload-manager.ts";
 import { BibliographyImportForm } from "./bibliography-import-form.tsx";
 import type { RecoverableFileHandle } from "./file-source-recovery.ts";
 import { useLanguage } from "./i18n-react.tsx";
-import { intakeNames, pickLiteratureFiles, readLiteratureDrop, sameLiteratureContent, selectedLiteratureFiles, type LiteratureFile, type LiteratureSelection } from "./literature-files.ts";
+import { intakeNames, pickLiteratureFiles, readLiteratureDrop, LiteratureComparison, selectedLiteratureFiles, type LiteratureFile, type LiteratureSelection } from "./literature-files.ts";
 import { ProjectTarget } from "./bibliography-project-target.tsx";
 import type { ResearchProjectSummary } from "./manuscript-api.ts";
 import { useModalDialog } from "./use-modal-dialog.ts";
@@ -25,11 +25,12 @@ function projectFileKind(file: File, bibliography: boolean): Kind {
   return "skip";
 }
 
-export function LibraryIntake({ api, initialSelection, onUpload, onPrivateUpload, uploadQueue, onClose, requiresReview = false }: {
+export function LibraryIntake({ api, initialSelection, onUpload, onPrivateUpload, onUploadBatch, uploadQueue, onClose, requiresReview = false }: {
   api: AcademicCloudApi;
   requiresReview?: boolean;
   initialSelection?: Promise<LiteratureSelection> | undefined;
   onUpload: Upload;
+  onUploadBatch?: (entries: { file: File; handle: RecoverableFileHandle | null; displayName?: string }[], privateInbox: boolean) => (string | undefined)[];
   onPrivateUpload?: Upload;
   uploadQueue?: Pick<ReturnType<typeof useUploadManager>, "jobs" | "retryJob">;
   onClose: () => void;
@@ -45,6 +46,7 @@ export function LibraryIntake({ api, initialSelection, onUpload, onPrivateUpload
   const fileInput = useRef<HTMLInputElement>(null), directoryInput = useRef<HTMLInputElement>(null);
   const active = useRef<AbortController | null>(null);
   const queued = useRef(new Map<Entry, string>());
+  const chunks = useRef(new WeakMap<File, string[]>());
   const queuedIds = useRef(new Set<string>());
   const [attempt, setAttempt] = useState(0);
   const [offline, setOffline] = useState(false);
@@ -77,22 +79,35 @@ export function LibraryIntake({ api, initialSelection, onUpload, onPrivateUpload
   }, [preview]);
   const dialog = useModalDialog(preview ? closePreview : onClose, busy);
   const references = !!api.v1Workstation && !!api.manuscripts;
-  const selectedReferences = entries.filter(entry => entry.kind === "reference").map(entry => entry.file);
-  const originals = entries.filter(entry => entry.kind === "original");
-  const privatePdfs = entries.filter(entry => entry.kind === "private" && localPdf(entry.file));
-  const localCount = entries.filter(entry => entry.kind === "local").length;
-  const skipped = entries.filter(entry => entry.kind === "skip").length;
-  const priorNames = (kind: Kind) => [...queued.current].filter(([entry]) => entry.kind === kind).map(([,name]) => name);
-  const names = new Map([...intakeNames(originals, priorNames("original")), ...intakeNames(privatePdfs, priorNames("private"))]);
+  const [selectionPage, setSelectionPage] = useState(0);
+  const pageSize = 50;
+  const lastPage = Math.max(0, Math.ceil(entries.length / pageSize) - 1);
+  const currentPage = Math.min(selectionPage, lastPage);
+  const offset = currentPage * pageSize;
+  const { selectedReferences, originals, privatePdfs, localCount, skipped, names } = useMemo(() => {
+    const selectedReferences = entries.filter(entry => entry.kind === "reference").map(entry => entry.file);
+    const originals = entries.filter(entry => entry.kind === "original");
+    const privatePdfs = entries.filter(entry => entry.kind === "private" && localPdf(entry.file));
+    const localCount = entries.filter(entry => entry.kind === "local").length;
+    const skipped = entries.filter(entry => entry.kind === "skip").length;
+    const priorNames = (kind: Kind) => [...queued.current].filter(([entry]) => entry.kind === kind).map(([,name]) => name);
+    const names = new Map([...intakeNames(originals, priorNames("original")), ...intakeNames(privatePdfs, priorNames("private"))]);
+    return { selectedReferences, originals, privatePdfs, localCount, skipped, names };
+  }, [entries]);
 
   function enqueue(batch: Entry[], upload: Upload) {
-    for (const entry of batch) {
+    const ids = onUploadBatch?.(batch.map(entry => {
+      const displayName = names.get(entry);
+      return { file: entry.file, handle: entry.handle, ...(displayName ? { displayName } : {}) };
+    }), batch[0]?.kind === "private");
+    for (const [index, entry] of batch.entries()) {
       const name = names.get(entry);
-      const id = name ? upload(entry.file, entry.handle, name) : upload(entry.file, entry.handle);
+      const id = ids ? ids[index] : name ? upload(entry.file, entry.handle, name) : upload(entry.file, entry.handle);
       if (typeof id === "string") queuedIds.current.add(id);
-      else if (uploadQueue) continue;
+      else if (ids || uploadQueue) continue;
       queued.current.set(entry, name ?? entry.file.name);
     }
+    setSelectionPage(0);
     setEntries(list => list.filter(item => !queued.current.has(item)));
     if (batch.some(item => !queued.current.has(item))) {
       setNotice(zh ? "有文件未加入队列，请检查文件是否为空。" : "Some files were not queued. Check for empty files.");
@@ -109,36 +124,24 @@ export function LibraryIntake({ api, initialSelection, onUpload, onPrivateUpload
     setPicking(true);
     setUnreadable(current => [...current, ...selection.unreadable]);
     setNotice(!selection.sources.length && !selection.unreadable.length ? (zh ? "没有选中文件。" : "No files selected.") : "");
-    const candidates = new Map<string, File[]>();
-    const keyOf = ({ file, path }: LiteratureFile) =>
-      localPdf(file) ? `pdf:${file.size}` : `${file.size}:${path}`;
-    function remember(source: LiteratureFile) {
-      const key = keyOf(source);
-      const files = candidates.get(key) ?? [];
-      files.push(source.file);
-      candidates.set(key, files);
+    const candidates = new LiteratureComparison(signal, chunks.current);
+    for (const prior of entries) {
+      if (signal.aborted) return;
+      await candidates.add(prior);
     }
-    entries.forEach(remember);
-    for (const source of queued.current.keys()) remember(source);
+    for (const prior of queued.current.keys()) {
+      if (signal.aborted) return;
+      await candidates.add(prior);
+    }
     const additions: Entry[] = [];
     for (const source of selection.sources) {
       const entry: Entry = { ...source, kind: projectFileKind(source.file, references) };
       if (requiresReview && entry.kind === "original") entry.kind = localPdf(entry.file) ? "local" : "skip";
-      for (const prior of candidates.get(keyOf(source)) ?? []) {
-        try {
-          if (await sameLiteratureContent(prior, source.file, signal)) {
-            entry.comparison = "same";
-            entry.kind = "skip";
-            break;
-          }
-        } catch {
-          if (signal.aborted) return;
-          entry.comparison = "unverified";
-        }
-      }
+      const comparison = await candidates.add(source);
       if (signal.aborted) return;
+      if (comparison) entry.comparison = comparison;
+      if (comparison === "same") entry.kind = "skip";
       additions.push(entry);
-      if (entry.comparison !== "same") remember(entry);
     }
     setEntries(current => [...current, ...additions]);
     setPicking(false);
@@ -219,14 +222,21 @@ export function LibraryIntake({ api, initialSelection, onUpload, onPrivateUpload
     </div>
     {picking && <p role="status">{zh ? "正在读取所选文件…" : "Reading selected files…"}</p>}
     {unreadable.length > 0 && <p role="alert">{zh ? "无法读取 " : "Could not read "}{unreadable.join("、")}</p>}
-    {entries.length > 0 && <ul className="intake-selection">{entries.map((entry, i) => <li key={i}>
+    {lastPage > 0 && <div>
+      <button type="button" className="button button--quiet" disabled={!currentPage}
+        onClick={() => setSelectionPage(currentPage - 1)}>{zh ? "上一页" : "Previous"}</button>
+      <span aria-live="polite">{offset + 1}–{Math.min(entries.length, offset + pageSize)} / {entries.length}</span>
+      <button type="button" className="button button--quiet" disabled={currentPage === lastPage}
+        onClick={() => setSelectionPage(currentPage + 1)}>{zh ? "下一页" : "Next"}</button>
+    </div>}
+    {entries.length > 0 && <ul key={currentPage} className="intake-selection">{entries.slice(offset, offset + pageSize).map((entry, i) => <li key={i}>
       <span title={entry.path}>{entry.path}
         {entry.comparison === "same" && <small>{zh ? " · 内容相同" : " · Identical contents"}</small>}
         {entry.comparison === "unverified" && <small>{zh ? " · 未能核对内容，请确认" : " · Could not compare contents. Please check."}</small>}
         {names.has(entry) && <small>{entry.kind === "private" ? (zh ? " · 保存名 " : " · Saved as ") : (zh ? " · 入库名 " : " · Library name ")}{names.get(entry)}</small>}
       </span>
       <select aria-label={(zh ? "处理方式 " : "Use for ") + entry.path} value={entry.kind} disabled={busy || picking || !entry.file.size}
-        onChange={e => { const kind = e.target.value as Kind; setEntries(list => list.map((item, index) => index === i ? { ...item, kind } : item)); }}>
+        onChange={e => { const kind = e.target.value as Kind; setEntries(list => list.map((item, index) => index === offset + i ? { ...item, kind } : item)); }}>
         {localPdf(entry.file) && <option value="local">{zh ? "本机临时阅读" : "Read locally"}</option>}
         {onPrivateUpload && localPdf(entry.file) && <option value="private">{zh ? "待整理（私人云端）" : "Private research inbox (cloud)"}</option>}
         <option value="original">{requiresReview ? (zh ? "投稿至共享馆藏" : "Submit to shared Library") : (zh ? "资料库原件" : "Library original")}</option>

@@ -1,6 +1,6 @@
 # AcademicCloud
 
-[中文](README.md) · 0.5.4 beta · Source code under AGPL-3.0-only
+[中文](README.md) · 0.5.5 beta · Source code under AGPL-3.0-only
 
 **Let AI search the library you’ve built over the years. Follow a citation back to the page.**
 
@@ -103,7 +103,7 @@ The catalog has **131 source configurations** by unique key. It lists 109 as fre
 
 ## Beta observations and limits
 
-These were separate Windows 0.5.2 tests with different materials and tasks. See the change notes for [0.5.3](docs/changes-0.5.3.md) and [0.5.4](docs/changes-0.5.4.md) for what has changed since.
+These were separate Windows 0.5.2 tests with different materials and tasks. See the change notes for [0.5.3](docs/changes-0.5.3.md), [0.5.4](docs/changes-0.5.4.md) and [0.5.5](docs/changes-0.5.5.md) for what has changed since.
 
 - **Parallel reading.** In a local Qwen3.5-4B test, two branches made overlapping requests and each returned a report with page references for its paper. A group in 0.5.2 had up to three branches. Since 0.5.3 one question can be split into eight, with three running at a time on a local model. Concurrency depends on the model and interface. One pause-and-restart test produced no branch reports. Both came back on a repeat run.
 - **Offline follow-up.** In a separate test, two public papers were cached. After a restart offline, the researcher asked a follow-up question and opened page two from a citation.
@@ -122,7 +122,7 @@ I want research groups to decide where their materials live and researchers acro
 
 ## Build and licensing
 
-The bundled directory contains a single synthetic entry. [Local catalogs](backend/src/research-sources/data/README.md) require separate installation. From the root with Node.js 24 and npm 11.19.1, run npm ci --strict-allow-scripts, npm run build and npm test. The included tests cover deployment contracts and optional catalogs only.
+The bundled directory contains a single synthetic entry. [Local catalogs](backend/src/research-sources/data/README.md) require separate installation. From the root with Node.js 24 and npm 11.19.1, run npm ci --strict-allow-scripts, npm run build and npm test. Root tests cover deployment contracts and optional catalogs. Run `npm exec --workspace frontend -- vitest run` separately to check batch transfers.
 
 [Windows](docs/windows-build.md) · [Deployment](deployment/README.md) · [Data](backend/src/research-sources/data/README.md) · [AGPL-3.0-only](LICENSE) · [Third-party notices](legal/THIRD-PARTY-NOTICES.md) · [Source supplements](docs/source-supplements.md)
 

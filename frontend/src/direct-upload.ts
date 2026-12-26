@@ -27,7 +27,7 @@ export const DEFAULT_INACTIVITY_TIMEOUT_MS = 120_000;
 export class DirectUploadError extends Error {
   readonly code: string;
 
-  constructor(code: string, message: string) {
+  constructor(code: string, message: string, readonly status?: number) {
     super(message);
     this.name = "DirectUploadError";
     this.code = code;
@@ -102,7 +102,7 @@ export function uploadDirectly(
     };
 
     xhr.upload.addEventListener("progress", (event) => {
-      if (!event.lengthComputable || event.total <= 0) return;
+      if (settled || !event.lengthComputable || event.total <= 0) return;
       if (event.loaded > lastLoaded) {
         lastLoaded = event.loaded;
         scheduleStallTimeout();
@@ -116,7 +116,7 @@ export function uploadDirectly(
           options.onProgress?.(1);
           resolve();
         } else {
-          reject(new DirectUploadError("upload_rejected", `Object storage rejected the upload (${xhr.status || "no status"}).`));
+          reject(new DirectUploadError("upload_rejected", `Object storage rejected the upload (${xhr.status || "no status"}).`, xhr.status));
         }
       });
     });
@@ -129,10 +129,14 @@ export function uploadDirectly(
       return;
     }
     options.signal?.addEventListener("abort", abort, { once: true });
-    xhr.open("POST", authorization.url, true);
-    xhr.timeout = options.timeoutMs ?? 0;
-    scheduleStallTimeout();
-    xhr.send(createUploadForm(authorization, file));
+    try {
+      xhr.open("POST", authorization.url, true);
+      xhr.timeout = options.timeoutMs ?? 0;
+      scheduleStallTimeout();
+      xhr.send(createUploadForm(authorization, file));
+    } catch (error) {
+      finish(() => reject(error));
+    }
   });
 }
 
@@ -177,7 +181,7 @@ export function uploadPartDirectly(
       }
     };
     xhr.upload.addEventListener("progress", (event) => {
-      if (!event.lengthComputable || event.total <= 0) return;
+      if (settled || !event.lengthComputable || event.total <= 0) return;
       if (event.loaded > lastLoaded) {
         lastLoaded = event.loaded;
         scheduleStallTimeout();
@@ -190,7 +194,7 @@ export function uploadPartDirectly(
         options.onProgress?.(1);
         resolve();
       } else {
-        reject(new DirectUploadError("upload_rejected", `Object storage rejected the part (${xhr.status || "no status"}).`));
+        reject(new DirectUploadError("upload_rejected", `Object storage rejected the part (${xhr.status || "no status"}).`, xhr.status));
       }
     }));
     xhr.addEventListener("error", () => finish(() => reject(new DirectUploadError("upload_unreachable", "Could not reach object storage."))));
@@ -201,16 +205,20 @@ export function uploadPartDirectly(
       return;
     }
     options.signal?.addEventListener("abort", abort, { once: true });
-    xhr.open("PUT", authorization.url, true);
-    for (const [name, value] of Object.entries(authorization.headers)) {
-      // Content-Length is a forbidden browser request header. The user agent
-      // derives the exact value from the Blob while the OSS V4 signature still
-      // binds that value. Other signed headers (notably Content-MD5) are set
-      // explicitly.
-      if (name.toLowerCase() !== "content-length") xhr.setRequestHeader(name, value);
+    try {
+      xhr.open("PUT", authorization.url, true);
+      for (const [name, value] of Object.entries(authorization.headers)) {
+        // Content-Length is a forbidden browser request header. The user agent
+        // derives the exact value from the Blob while the OSS V4 signature still
+        // binds that value. Other signed headers (notably Content-MD5) are set
+        // explicitly.
+        if (name.toLowerCase() !== "content-length") xhr.setRequestHeader(name, value);
+      }
+      xhr.timeout = options.timeoutMs ?? 0;
+      scheduleStallTimeout();
+      xhr.send(bytes);
+    } catch (error) {
+      finish(() => reject(error));
     }
-    xhr.timeout = options.timeoutMs ?? 0;
-    scheduleStallTimeout();
-    xhr.send(bytes);
   });
 }

@@ -338,13 +338,13 @@ async function regularFileSourcesFrom(dataTransfer: DataTransfer): Promise<Array
   if (!items || items.length === 0) {
     return Array.from(dataTransfer.files ?? []).map((file) => ({ file, handle: null }));
   }
-  const sources: Array<{ file: File; handle: RecoverableFileHandle | null }> = [];
-  for (const item of Array.from(items)) {
-    if (item.kind !== "file") continue;
+  // Snapshot every item before the first await, while the drop is readable.
+  const sources = await Promise.all(Array.from(items, async item => {
+    if (item.kind !== "file") return null;
     const entry = typeof item.webkitGetAsEntry === "function" ? item.webkitGetAsEntry() : null;
-    if (entry && !entry.isFile) continue;
+    if (entry && !entry.isFile) return null;
     const file = item.getAsFile?.();
-    if (!file) continue;
+    if (!file) return null;
     let handle: RecoverableFileHandle | null = null;
     const itemWithHandle = item as DataTransferItem & {
       getAsFileSystemHandle?: () => Promise<{ kind: string } & Partial<RecoverableFileHandle>>;
@@ -357,9 +357,9 @@ async function regularFileSourcesFrom(dataTransfer: DataTransfer): Promise<Array
     } catch {
       // Drag handle retention is optional; the in-memory File remains usable.
     }
-    sources.push({ file, handle });
-  }
-  return sources;
+    return { file, handle };
+  }));
+  return sources.filter(source => source !== null);
 }
 
 // During dragenter/dragover the browser's protected mode keeps
@@ -1833,14 +1833,12 @@ function WorkstationShell({
       setIntake({ folderId: pinnedFolderId, selection: readLiteratureDrop(dataTransfer) });
       return;
     }
+    const directoryCount = countDirectoryItems(dataTransfer);
     const sources = await regularFileSourcesFrom(dataTransfer);
     const files = sources.map(({ file }) => file);
-    const directoryCount = countDirectoryItems(dataTransfer);
     const validFiles = files.filter((file) => file.size >= 1);
     if (validFiles.length > 0) {
-      for (const { file, handle } of sources) {
-        if (file.size >= 1) enqueueFile(file, undefined, pinnedFolderId, handle);
-      }
+      upload.enqueueFiles(sources.filter(({file}) => file.size >= 1), pinnedFolderId);
       if (validFiles.length > 1) {
         setNotice(t("upload.enqueuedCount", { count: validFiles.length }));
       }
@@ -2402,7 +2400,7 @@ function WorkstationShell({
                 aria-label={t("workspace.uploadFiles")}
                 onChange={(event) => {
                   setUploadPickerFallbackAvailable(false);
-                  for (const file of Array.from(event.target.files ?? [])) enqueueFile(file);
+                  upload.enqueueFiles(Array.from(event.target.files ?? [], file => ({ file })));
                   event.target.value = "";
                 }}
               />
@@ -3027,6 +3025,8 @@ function WorkstationShell({
       {appearanceTrigger && <Suspense fallback={null}><AppearanceDialog returnFocus={appearanceTrigger} onClose={() => setAppearanceTrigger(null)} /></Suspense>}
       {workbench && intake && <Suspense fallback={null}><LibraryIntake key={account.id + ":" + account.role} api={api} requiresReview={account.role !== "owner"}
         uploadQueue={upload}
+        onUploadBatch={(entries, privateInbox) => upload.enqueueFiles(entries, privateInbox ? null : intake.folderId,
+          privateInbox ? "research_inbox" : undefined)}
         {...(api.researchInbox && api.manuscripts && api.workspace && {
           onPrivateUpload: (file, handle, displayName) => enqueueFile(file, undefined, null, handle, "research_inbox", displayName)
         })}
@@ -3036,7 +3036,7 @@ function WorkstationShell({
         language={language} returnFocus={inboxTrigger} onClose={() => setInboxTrigger(null)}
         owner={account.role === "owner"} uploadRevision={revision}
         uploading={jobs.some(job => job.destination === "research_inbox" && !["complete", "error", "paused", "resumable", "abandoned"].includes(job.phase))}
-        onUpload={files => { for (const file of files) enqueueFile(file, undefined, null, null, "research_inbox"); }}
+        onUpload={files => upload.enqueueFiles(files.map(file => ({ file })), null, "research_inbox")}
         onRead={source => {
           if (openResearch({ resourceId: source.fileId, sourceId: source.sourceId, returnFocus: inboxTrigger })) setInboxTrigger(null);
         }} />}

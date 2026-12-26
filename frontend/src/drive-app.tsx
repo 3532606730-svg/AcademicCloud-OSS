@@ -12,12 +12,14 @@ import { calculateFileMd5 } from "./md5.ts";
 import { ThemeProvider, useTheme } from "./theme.tsx";
 import { useModalDialog } from "./use-modal-dialog.ts";
 import { PendingUploadSource, RetryUpload } from "./pending-upload-source.tsx";
+import { intakeNames, readLiteratureDrop } from "./literature-files.ts";
+import { useUploadPage } from "./upload-page.tsx";
 import { uploadName } from "./upload-job.ts";
 import { useUploadManager } from "./upload-manager.ts";
 import { formatBytes } from "./upload-metrics.ts";
 import { publishedWorkstationDownload, workstationDownloadHref, workstationDownloadText } from "./workstation-download.ts";
 
-const Preview = lazy(() => import("./drive-preview.tsx").then(module => ({ default: module.DrivePreviewDialog })));
+import { DrivePreviewDialog as Preview } from "./drive-preview.tsx";
 const OwnerAdministration = lazy(() => import("./owner-administration.tsx").then(module => ({ default: module.OwnerAdministrationDialog })));
 const views = ["files", "recent", "favorites", "recycle"] as const;
 type View = typeof views[number];
@@ -219,6 +221,13 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
   const [purgeError, setPurgeError] = useState<{ cause: unknown; personal: boolean } | null>(null);
   const actionLock = useRef(false);
   const pageRequest = useRef<AbortController | null>(null);
+  const folderId = path.at(-1)?.id ?? null;
+  const batchScope = useRef<AbortController | null>(null);
+  useLayoutEffect(() => {
+    const scope = new AbortController();
+    batchScope.current = scope;
+    return () => scope.abort();
+  }, [api, folderId, query, view]);
   const moreRequest = useRef<AbortSignal | null>(null);
   const actionTrigger = useRef<HTMLButtonElement | null>(null);
   const [details, setDetails] = useState<DriveRow | null>(null);
@@ -241,12 +250,11 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
   const [transfers, setTransfers] = useState(false);
   const [pending, setPending] = useState<FileEntry[]>([]);
   const recentKey = `academiccloud.drive.recent.v1:${account.id}`;
-  const folderId = path.at(-1)?.id ?? null;
   const labels: Record<View, string> = zh ? { files: "文件", recent: "最近使用", favorites: "收藏", recycle: "回收站" }
     : { files: "Files", recent: "Recent", favorites: "Favorites", recycle: "Recycle bin" };
   const refresh = useCallback(() => setRevision(value => value + 1), []);
   useLayoutEffect(() => {
-    setSelected(new Set()); setBatch(null); setFailedFiles([]); setBrowserDownloads([]);
+    setPage(emptyPage); setSelected(new Set()); setBatch(null); setFailedFiles([]); setBrowserDownloads([]);
   }, [folderId, query, view]);
   useEffect(() => {
     if (view !== "recycle") {
@@ -283,12 +291,12 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
     return () => controller.abort();
   }, [api, revision]);
 
-  // Clear prior rows before a view switch can paint them with new actions.
+  // Same-view refreshes keep the list visible. Navigation clears it in the selection effect.
   useLayoutEffect(() => {
     const request = new AbortController();
     pageRequest.current = request;
     const signal = request.signal;
-    setLoading(true); setMore(false); setError(null); setPage(emptyPage);
+    setLoading(true); setMore(false); setError(null);
     async function load(): Promise<Page> {
       if (view === "favorites") {
         const response: FavoritesResponse = await api.listFavorites(signal);
@@ -355,7 +363,7 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
     }
     void load().then(next => { if (!signal.aborted) setPage(next); }, caught => {
       if (!signal.aborted) {
-        setError(caught);
+        setPage(emptyPage); setError(caught);
         if (folderId && caught instanceof ApiError && caught.status === 404) setPath([]);
       }
     }).finally(() => { if (!signal.aborted) setLoading(false); });
@@ -455,7 +463,7 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
   }
 
   function runSelected(operation: "download" | "recycle" | "purge") {
-    const signal = pageRequest.current?.signal;
+    const signal = batchScope.current?.signal;
     if (!signal || signal.aborted || !chosen.length || (operation === "purge") !== (view === "recycle")) return;
     if (operation !== "download" && chosen.some(row => !mayRemove(row.item, account))) return;
     void run(async () => {
@@ -469,29 +477,39 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
           throw cause;
         }
       }
-      for (const [index, row] of chosen.entries()) {
-        if (signal.aborted) return;
-        const file = row.item;
-        try {
-          if (operation === "download") {
-            const { url } = await authorize(file, "attachment");
+      const remaining = chosen.entries();
+      let expired = false;
+      const processNext = async () => {
+        while (!signal.aborted && !expired) {
+          const next = remaining.next();
+          if (next.done) return;
+          const [index, row] = next.value;
+          const file = row.item;
+          try {
+            if (operation === "download") {
+              const { url } = await authorize(file, "attachment");
+              if (signal.aborted || expired) return;
+              if (directory) await saveDownload(directory, `${index + 1}-${file.displayName}`, url, signal);
+              else { downloadFile(url); requested.push(file); }
+              remember(file);
+            } else await removeFile(file, operation === "purge");
+          } catch (cause) {
             if (signal.aborted) return;
-            if (directory) await saveDownload(directory, `${index + 1}-${file.displayName}`, url, signal);
-            else { downloadFile(url); requested.push(file); }
-            remember(file);
-          } else await removeFile(file, operation === "purge");
-        } catch (cause) {
-          if (signal.aborted) return;
-          if (cause instanceof ApiError && cause.status === 401) { onSignedOut(cause); return; }
-          if (operation === "download") retry.push(file);
-          failures.add(selectionKey(row));
-          const reason = operation === "purge" ? describePurgeError(cause, language, !!file.library) : describeError(cause, language);
-          const link = operation === "purge" && !file.library && cause instanceof ApiError
-            && cause.recycledAttachment?.fileId === file.id ? cause.recycledAttachment : undefined;
-          messages.push({ key: selectionKey(row), message: `${file.displayName} · ${reason}`, ...(link && { link }) });
+            if (expired) return;
+            if (cause instanceof ApiError && cause.status === 401) { expired = true; batchScope.current?.abort(); onSignedOut(cause); return; }
+            if (operation === "download") retry.push(file);
+            failures.add(selectionKey(row));
+            const reason = operation === "purge" ? describePurgeError(cause, language, !!file.library) : describeError(cause, language);
+            const link = operation === "purge" && !file.library && cause instanceof ApiError
+              && cause.recycledAttachment?.fileId === file.id ? cause.recycledAttachment : undefined;
+            messages.push({ key: selectionKey(row), message: `${file.displayName} · ${reason}`, ...(link && { link }) });
+          }
         }
-      }
-      if (signal.aborted) return;
+      };
+      // Only directory downloads have independently writable, uniquely numbered targets.
+      const parallel = directory ? (chosen.some(row => row.item.sizeBytes > 16 * 1024 * 1024) ? 3 : 12) : 1;
+      await Promise.all(Array.from({ length: Math.min(chosen.length, parallel) }, processNext));
+      if (signal.aborted || expired) return;
       const done = chosen.length - failures.size;
       setBatch(null); setSelected(failures); setFailedFiles(messages);
       setBrowserDownloads(requested.length > 1 ? [...requested, ...retry] : retry);
@@ -585,7 +603,52 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
     });
   }
 
-  const pendingTransfers = pending.filter(file => file.folderId === folderId && !upload.jobs.some(job => job.fileId === file.id));
+  const tracking = new Set(upload.jobs.map(job => job.fileId));
+  const pendingTransfers = pending.filter(file => file.folderId === folderId && !tracking.has(file.id));
+  const transferPage = useUploadPage(upload.jobs.length + pendingTransfers.length);
+  const [dragging, setDragging] = useState(false);
+  const depth = useRef(0);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    const protect = (event: DragEvent) => {
+      if (!event.dataTransfer?.types.includes("Files")) return;
+      event.preventDefault();
+      if (event.type === "drop") { depth.current = 0; setDragging(false); }
+    };
+    document.addEventListener("dragover", protect);
+    document.addEventListener("drop", protect);
+    return () => {
+      mounted.current = false;
+      document.removeEventListener("dragover", protect);
+      document.removeEventListener("drop", protect);
+    };
+  }, []);
+  const canDrop = view === "files" && !preview && !action && !batch && !panel && !admin;
+  const destinationName = path.at(-1)?.name ?? labels.files;
+  async function acceptDrop(transfer: DataTransfer) {
+    // Capture the drop and the destination before Chromium revokes access.
+    try {
+      const { sources, unreadable } = await readLiteratureDrop(transfer);
+      if (!mounted.current) return;
+      const files = sources.filter(item => item.file.size > 0);
+      const skipped = unreadable.length + sources.length - files.length;
+      if (files.some(item => item.path.includes("/")) && !window.confirm(zh
+        ? `将 ${files.length} 份文件直接上传至「${destinationName}」，不保留子目录。继续吗？`
+        : `Upload ${files.length} files into ${destinationName} without subfolders?`)) return;
+      if (files.length) {
+        const names = intakeNames(files, []);
+        setTransfers(true);
+        upload.enqueueFiles(files.map(item => {
+          const displayName = names.get(item);
+          return { file: item.file, handle: item.handle, ...(displayName && { displayName }) };
+        }), folderId);
+      }
+      if (skipped || !files.length) setNotice(skipped
+        ? (zh ? `已跳过 ${skipped} 个空文件或无法读取的项目。` : `Skipped ${skipped} empty or unreadable items.`)
+        : t("drop.notUploaded"));
+    } catch (cause) { if (mounted.current) setError(cause); }
+  }
   const blockedFolder = action?.type === "recycle" && action.pendingUploads && action.row.kind === "folder" ? action.row : null;
   const title = query ? (zh ? `搜索结果 · ${query}` : `Search results · ${query}`) : path.at(-1)?.name ?? labels[view];
   const confirmTitle = action?.type === "folder" ? (zh ? "新建文件夹" : "New folder") : action?.type === "move" ? (zh ? "移动" : "Move")
@@ -622,19 +685,38 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
           <button type="button" onClick={() => setPanel("workstation")}><DownloadIcon />{zh ? "下载工作站" : "Get Workstation"}</button>
         </div>
       </aside>
-      <main className="drive-content" aria-busy={loading}>
+      <main className="drive-content" aria-busy={loading}
+        onDragEnter={event => {
+          if (!canDrop || !event.dataTransfer.types.includes("Files")) return;
+          event.preventDefault(); depth.current++; setDragging(true);
+        }}
+        onDragOver={event => {
+          if (!canDrop || !event.dataTransfer.types.includes("Files")) return;
+          event.preventDefault(); event.dataTransfer.dropEffect = "copy";
+        }}
+        onDragLeave={() => {
+          depth.current = Math.max(0, depth.current - 1);
+          if (!depth.current) setDragging(false);
+        }}
+        onDrop={event => {
+          if (!canDrop || !event.dataTransfer.types.includes("Files")) return;
+          event.preventDefault(); void acceptDrop(event.dataTransfer);
+        }}>
+        {dragging && canDrop && <div className="drive-drop" role="status">
+          <UploadIcon />{zh ? `松开以上传至「${destinationName}」` : `Drop to upload to ${destinationName}`}
+        </div>}
         {path.length > 0 && <nav className="drive-breadcrumb" aria-label={zh ? "文件夹路径" : "Folder path"}>
           <button type="button" onClick={() => navigate("files")}>{labels.files}</button>
           {path.map((folder, index) => <button key={folder.id} type="button" onClick={() => { setPath(path.slice(0, index + 1)); setQuery(""); setDraftQuery(""); }}>{folder.name}</button>)}
         </nav>}
         <div className="drive-toolbar"><h1 className={query || path.length ? undefined : "drive-view-heading"}>{title}</h1><div>
           {view === "files" && <><button type="button" onClick={() => prepareAction({ type: "folder" })}><PlusIcon />{zh ? "新建文件夹" : "New folder"}</button>
-            <button type="button" className="drive-primary" onClick={() => { setTransfers(true); void upload.chooseFreshFiles(); }}><UploadIcon />{folderId
+            <button type="button" className="drive-primary" title={zh ? "选择文件，或拖到文件列表上传" : "Choose files or drop them on the list"} onClick={() => { setTransfers(true); void upload.chooseFreshFiles(); }}><UploadIcon />{folderId
               ? (zh ? "上传至资料库" : "Upload to library") : (zh ? "上传" : "Upload")}</button></>}
           <button type="button" onClick={() => setTransfers(current => !current)} aria-expanded={transfers}>{zh ? "传输" : "Transfers"}{upload.jobs.length ? ` (${upload.jobs.length})` : ""}</button>
         </div></div>
         <input type="file" multiple hidden ref={upload.uploadInputRef} onChange={event => {
-          for (const file of event.currentTarget.files ?? []) upload.enqueueFile(file);
+          upload.enqueueFiles(Array.from(event.currentTarget.files ?? [], file => ({ file })), folderId);
           event.currentTarget.value = "";
         }} />
         {error != null && <p className="drive-message drive-error" role="alert">{describeError(error, language)}</p>}
@@ -647,7 +729,8 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
         {transfers && <section className="drive-transfers" aria-label={zh ? "文件传输" : "File transfers"}>
           {upload.uploadPickerFallbackAvailable && <button type="button" onClick={() => upload.uploadInputRef.current?.click()}>{zh ? "用文件选择器上传" : "Choose files another way"}</button>}
           {upload.jobs.length === 0 && pendingTransfers.length === 0 && <p>{zh ? "没有传输任务" : "No transfers"}</p>}
-          {upload.jobs.map(job => <div key={job.id}>
+          {transferPage.controls}
+          {upload.jobs.slice(transferPage.start, transferPage.end).map(job => <div key={job.id}>
             <span>{uploadName(job)}</span>
             {!(job.existing && upload.sourceRecoveryFallbacks[job.existing.id]) &&
               <progress max={1} value={job.progress} aria-label={uploadName(job)} />}
@@ -656,9 +739,9 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
             {job.phase === "uploading" && <button type="button" onClick={() => upload.pauseJob(job.id)}>{zh ? "暂停" : "Pause"}</button>}
             {["paused", "error", "resumable", "queued"].includes(job.phase) &&
               <button type="button" aria-label={t("upload.abandonAria", { name: uploadName(job) })}
-                onClick={() => job.fileId ? void upload.abandonJob(job) : upload.dismissJob(job.id)}>{t("upload.abandon")}</button>}
+                onClick={() => void upload.cancelSelection(job)}>{t("upload.abandon")}</button>}
           </div>)}
-          {pendingTransfers.map(file => <div key={file.id}>
+          {pendingTransfers.slice(Math.max(0, transferPage.start - upload.jobs.length), Math.max(0, transferPage.end - upload.jobs.length)).map(file => <div key={file.id}>
             <span>{file.displayName}</span>
             {upload.sourceRecoveryFallbacks[file.id] && <span role="alert">{upload.sourceRecoveryFallbacks[file.id]}</span>}
             <PendingUploadSource upload={upload} file={file} resumeLabel={zh ? "继续上传" : "Resume upload"} />
@@ -807,10 +890,9 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
     </Dialog>}
     {admin && <Suspense fallback={null}><OwnerAdministration api={api} ownerId={account.id} onClose={() => setAdmin(false)} returnFocus={null}
       onAnnouncementChanged={refresh} onLibraryChanged={refresh} /></Suspense>}
-    {preview && <Suspense fallback={<p className="drive-preview-loading" role="status">{zh ? "正在打开预览…" : "Opening preview…"}</p>}>
+    {preview &&
       <Preview file={preview.file} authorize={async disposition => { const result = await authorize(preview.file, disposition); remember(preview.file); return result; }}
-        onClose={() => setPreview(null)} onDownload={() => download(preview.file)} returnFocus={preview.trigger} />
-    </Suspense>}
+        onClose={() => setPreview(null)} onDownload={() => download(preview.file)} returnFocus={preview.trigger} />}
   </div>;
 }
 
