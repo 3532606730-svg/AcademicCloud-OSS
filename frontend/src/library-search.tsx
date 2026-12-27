@@ -15,6 +15,7 @@ import type {
   MaterialClass,
 } from "./api.ts";
 import { composeLibraryDisplayTitle, libraryMaterialKey } from "./library-display-title.ts";
+import { LibraryPageEnd } from "./library-page-end.tsx";
 import { AssistantButton } from "./assistant-button.tsx";
 import { useAssistantBroker, usePublishAssistantContext } from "./assistant-context.tsx";
 import { describeError, type Language, type MessageKey } from "./i18n.ts";
@@ -274,7 +275,7 @@ export function LibrarySearchField({
   onSearchRequestHandled?: () => void;
   onActiveChange?: (active: boolean) => void;
   onStateChange?: (state: LibrarySearchState) => void;
-  renderResults?: (results: LibrarySearchResult[], controls: { sort: LibrarySearchSort; onSortChange: (sort: LibrarySearchSort) => void }) => ReactNode;
+  renderResults?: (results: LibrarySearchResult[], controls: { pageEnd: ReactNode; sort: LibrarySearchSort; onSortChange: (sort: LibrarySearchSort) => void }) => ReactNode;
   revision?: number;
   sort?: LibraryHoldingSort;
   onSortChange?: (sort: LibraryHoldingSort) => void;
@@ -582,7 +583,7 @@ export function LibrarySearchField({
         const seen = new Set(current.map((item) => item.fileId));
         return [...current, ...page.results.filter((item) => !seen.has(item.fileId))];
       });
-      setNextCursor(page.nextCursor);
+      setNextCursor(page.nextCursor === nextCursor ? null : page.nextCursor);
     }, (caught: unknown) => {
       if (requestIdRef.current !== requestId || currentRequestKeyRef.current !== requestKey || controller.signal.aborted) return;
       setLoadMoreError(caught);
@@ -691,6 +692,9 @@ export function LibrarySearchField({
   if (mode === "exact") activeFilters.push({ key: "mode", label: language === "zh-CN" ? "匹配方式" : "Matching", value: language === "zh-CN" ? "精确匹配" : "Exact wording", clear: () => setMode("hybrid") });
   const advancedFilterCount = activeFilters.filter((filter) => filter.key !== "materialClass").length;
 
+  const pageEnd = nextCursor ? (
+    <LibraryPageEnd cursor={nextCursor} loading={loadingMore} error={loadMoreError} onNext={loadMore} language={language} />
+  ) : null;
   return (
     <div className="library-search" ref={fieldRef}>
       <div className="library-search-toolbar">
@@ -775,7 +779,7 @@ export function LibrarySearchField({
           {visibleStatus === "success" && results.length === 0 && <p className="muted">{t("librarySearch.noResults")}</p>}
           {visibleStatus === "success" && results.length > 0 && (
             <>
-              {renderResults ? <section aria-label={t("librarySearch.resultsAria")}>{renderResults(results, { sort: searchSort, onSortChange: setSearchSort })}</section> : <ul className="library-search-list" aria-label={t("librarySearch.resultsAria")}>
+              {renderResults ? <section aria-label={t("librarySearch.resultsAria")}>{renderResults(results, { pageEnd, sort: searchSort, onSortChange: setSearchSort })}</section> : <><ul className="library-search-list" aria-label={t("librarySearch.resultsAria")}>
                 {results.map((result) => {
                   const title = composeLibraryDisplayTitle({
                     canonicalTitle: result.canonicalTitle,
@@ -787,13 +791,7 @@ export function LibrarySearchField({
                   const meta = secondaryLine(result, t);
                   return <li key={result.fileId}><button type="button" className="library-search-result" onClick={() => onOpenResult(result)}><span className="library-search-result-title">{title}</span>{meta && <span className="library-search-result-meta">{meta}</span>}</button></li>;
                 })}
-              </ul>}
-              {nextCursor !== null && (
-                <div className="library-search-more">
-                  <button type="button" className="button button--small" disabled={loadingMore} onClick={loadMore}>{loadingMore ? t("librarySearch.loading") : t("librarySearch.loadMore")}</button>
-                  {loadMoreError !== null && <span className="library-search-more-error" role="alert">{describeError(loadMoreError, language)}</span>}
-                </div>
-              )}
+              </ul>{pageEnd}</>}
             </>
           )}
         </div>

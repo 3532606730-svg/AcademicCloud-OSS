@@ -39,6 +39,7 @@ export function SharedLibraryPanel({
     localOnly: boolean;
     nextCursor: string | null;
     loadingMore: boolean;
+    pageError: unknown;
     sort: LibraryHoldingSort;
     onSortChange: (sort: LibraryHoldingSort) => void;
     onLoadMore: () => void;
@@ -57,6 +58,7 @@ export function SharedLibraryPanel({
   useEffect(() => { writeViewPreference(accountId, "sort", sort); }, [accountId, sort]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [pageError, setPageError] = useState<unknown>(null);
   const [contributions, setContributions] = useState<LibraryContribution[]>([]);
   const [contributionsLoading, setContributionsLoading] = useState(false);
   const [contributionsError, setContributionsError] = useState<unknown>(null);
@@ -125,6 +127,8 @@ export function SharedLibraryPanel({
   useEffect(() => {
     catalogueRequestVersion.current += 1;
     setLoadingMore(false);
+    setPageError(null);
+    setNextCursor(null);
     if (!library) {
       setHoldings([]);
       return;
@@ -185,17 +189,20 @@ export function SharedLibraryPanel({
     if (!library || !nextCursor || loading || loadingMore) return;
     const requestVersion = catalogueRequestVersion.current;
     setLoadingMore(true);
-    setError(null);
+    setPageError(null);
     const load = api.listLibraryHoldingsSorted
       ? api.listLibraryHoldingsSorted(library.id, sort, nextCursor)
       : Promise.resolve({ holdings: [], nextCursor: null });
     load.then((page) => {
       if (requestVersion !== catalogueRequestVersion.current) return;
-      setHoldings((current) => [...current, ...page.holdings]);
-      setNextCursor(page.nextCursor);
+      setHoldings((current) => {
+        const known = new Set(current.map(item => item.file.id));
+        return [...current, ...page.holdings.filter(item => !known.has(item.file.id))];
+      });
+      setNextCursor(page.nextCursor === nextCursor ? null : page.nextCursor);
     }, (caught) => {
       if (requestVersion !== catalogueRequestVersion.current) return;
-      setError(caught);
+      setPageError(caught);
     }).finally(() => {
       if (requestVersion === catalogueRequestVersion.current) setLoadingMore(false);
     });
@@ -231,6 +238,7 @@ export function SharedLibraryPanel({
         loading,
         nextCursor,
         loadingMore,
+        pageError,
         sort,
         onSortChange: (nextSort) => {
           setSort(nextSort);

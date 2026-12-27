@@ -49,7 +49,9 @@ const validId = value => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/u.
 const validLease = grant => grant === null || (typeof grant === "object" && typeof grant.origin === "string"
   && (grant.loginName === undefined || validLoginName(grant.loginName))
   && typeof grant.binding === "string" && validId(grant.accountId) && Number.isSafeInteger(grant.issuedAt)
-  && Number.isSafeInteger(grant.expiresAt) && grant.expiresAt > grant.issuedAt && grant.expiresAt - grant.issuedAt <= day);
+  // Older Electron sessions persisted sub-millisecond cookie deadlines in the final day.
+  && Number.isFinite(grant.expiresAt) && Number.isSafeInteger(Math.floor(grant.expiresAt))
+  && Math.floor(grant.expiresAt) > grant.issuedAt && grant.expiresAt - grant.issuedAt <= day);
 
 const reviewPaths = new Map(["page","check","receipt","apply"].map(name =>
   ["shared_review_"+name, "/api/shared-manuscripts/review/"+name]));
@@ -238,7 +240,7 @@ export class DesktopLocalCoreHost {
       await mkdir(this.rootDir, { recursive: true, mode: 0o700 });
       const prior = (await this.lease.read()).grant;
       if (!prior || prior.accountId !== next.accountId || prior.loginName !== next.loginName || prior.binding !== next.binding || prior.origin !== next.origin
-        || Math.abs(now - prior.issuedAt) > 5 * 60_000 || prior.expiresAt > binding.expiresAt) {
+        || !Number.isSafeInteger(prior.expiresAt) || Math.abs(now - prior.issuedAt) > 5 * 60_000 || prior.expiresAt > binding.expiresAt) {
         if (!await this.lease.update(state => { state.grant = next; return true; })) return null;
       }
       return { state: "online", accountId: next.accountId, loginName: next.loginName, account: observed.account, binding, expiresAt: next.expiresAt };
@@ -249,9 +251,9 @@ export class DesktopLocalCoreHost {
     }
     const grant = (await this.lease.read()).grant;
     const now = this.now();
-    if (grant?.origin !== this.origin || grant.binding !== binding.key || grant.issuedAt > now || grant.expiresAt <= now) return null;
+    if (grant?.origin !== this.origin || grant.binding !== binding.key || grant.issuedAt > now || Math.floor(grant.expiresAt) <= now) return null;
     return { state: "offline", accountId: grant.accountId, loginName: grant.loginName, account: { id: grant.accountId, loginName: grant.loginName ?? "", role: "member" },
-      binding, expiresAt: Math.min(binding.expiresAt, grant.expiresAt) };
+      binding, expiresAt: Math.min(binding.expiresAt, Math.floor(grant.expiresAt)) };
   }
 
   async #execute(event, method, payload, generation, cancelRunId, searchSignal) {

@@ -26,6 +26,7 @@ import {
 } from "./api.ts";
 import { uploadDirectly, uploadPartDirectly } from "./direct-upload.ts";
 import { AnnouncementFeed } from "./announcements.tsx";
+import { LibraryPageEnd } from "./library-page-end.tsx";
 import { SharedLibraryPanel } from "./shared-library.tsx";
 import { describeError, describePurgeError, formatCount, formatDate } from "./i18n.ts";
 import { LanguageProvider, useLanguage, type Translator } from "./i18n-react.tsx";
@@ -2462,7 +2463,7 @@ function WorkstationShell({
               searching={librarySearchActive}
               revision={revision}
               onCatalogueChange={reconcileLibraryCatalogue}
-              renderCatalogue={({ library, holdings, localOnly, loading: holdingsLoading, nextCursor, loadingMore, sort, onSortChange, onLoadMore }) => {
+              renderCatalogue={({ library, holdings, localOnly, loading: holdingsLoading, nextCursor, loadingMore, pageError, sort, onSortChange, onLoadMore }) => {
                 const rootFolders = !workbench && account.role === "owner" ? entries.folders : [];
                 const rootFiles = !workbench && account.role === "owner" ? entries.files : [];
                 // The canonical Library can open while Owner folder entries
@@ -2481,9 +2482,9 @@ function WorkstationShell({
                     && entry.item.file.mediaType?.toLowerCase() === "application/pdf")
                   && api.getLibraryMetadataRecovery !== undefined
                   && api.recoverLibraryMetadata !== undefined;
-                const renderEntries = (folders: FolderEntry[], files: FileEntry[], displayHoldings: LibraryHolding[], tableSort = sort, tableSortChange = onSortChange) => (
+                const renderEntries = (folders: FolderEntry[], files: FileEntry[], displayHoldings: LibraryHolding[], pageEnd: React.ReactNode, tableSort = sort, tableSortChange = onSortChange) => (
                   <>
-                    {workbench && library && <LibraryWorkbenchView accountId={account.id}
+                    {workbench && library && <LibraryWorkbenchView accountId={account.id} pageEnd={pageEnd}
                       library={library} holdings={displayHoldings} language={language}
                       selectedIds={displayHoldings.filter((holding) => selectedKeys.has(selectionKey("library_holding", holding.file.id, library.id))).map((holding) => holding.file.id)}
                       activeId={resourceDetailsRequest?.library.id === library.id ? resourceDetailsRequest.holding.file.id : null}
@@ -2547,6 +2548,7 @@ function WorkstationShell({
                         onToggleSelected={toggleSelection}
                         selectionDisabled={busyId === "bulk"}
                       />}
+                    {!workbench && pageEnd}
                   </>
                 );
                 const selectionToolbar = selectedEntries.length > 0 ? (
@@ -2600,12 +2602,13 @@ function WorkstationShell({
                           sourceId: target.sourceId, readerPage: target.page, returnFocus: trigger }) } : {})}
                         renderResults={(results, controls) => (<>
                           {selectionToolbar}
-                          {results.some((result) => result.holding) && renderEntries([], [], results.flatMap((result) => result.holding ? [result.holding] : []), controls.sort === "relevance" ? "newest" : controls.sort, controls.onSortChange)}
+                          {results.some((result) => result.holding) && renderEntries([], [], results.flatMap((result) => result.holding ? [result.holding] : []), controls.pageEnd, controls.sort === "relevance" ? "newest" : controls.sort, controls.onSortChange)}
                           {library && results.filter((result) => !result.holding).map((result) => (
                             <button key={result.fileId} className="library-search-result" type="button" onClick={() => void openSearchResult(library, result)}>
                               {result.catalogueDisplayTitle || result.canonicalTitle || result.displayName}
                             </button>
                           ))}
+                          {!results.some(result => result.holding) && controls.pageEnd}
                         </>)}
                       />
                     )}
@@ -2616,14 +2619,9 @@ function WorkstationShell({
                     ) : catalogueEmpty ? (
                       <EmptyState title={t("sharedLibrary.noHoldings")} />
                     ) : (
-                      renderEntries(rootFolders, rootFiles, holdings)
-                    )}
-                    {!librarySearchActive && nextCursor && (
-                      <div className="library-load-more">
-                        <button className="button button--quiet" type="button" disabled={loadingMore} onClick={onLoadMore}>
-                          {loadingMore ? t("library.loadingMore") : t("library.loadMore")}
-                        </button>
-                      </div>
+                      renderEntries(rootFolders, rootFiles, holdings, nextCursor && (
+                        <LibraryPageEnd cursor={nextCursor} loading={loadingMore} error={pageError} onNext={onLoadMore} language={language} />
+                      ))
                     )}
                   </section>
                 );

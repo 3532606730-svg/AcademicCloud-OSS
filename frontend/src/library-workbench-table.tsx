@@ -28,6 +28,7 @@ export interface LibraryWorkbenchTableProps {
   onVisibleColumnsChange?: (columns: readonly Column[]) => void;
   /** A completed drag or keyboard resize, rather than each pointer movement. */
   onColumnWidthsChange?: (widths: LibraryWorkbenchColumnWidths) => void;
+  pageEnd?: ReactNode;
   /** Invoked only while this holding's related-resource subrow is expanded. */
   renderRelated?: (holding: LibraryHolding) => ReactNode;
 }
@@ -81,7 +82,7 @@ function resizePair(widths: Widths, key: Column, next: Column, delta: number): W
 }
 
 /** Pure presentation: row order, rights and data remain with the authenticated controller. */
-export function LibraryWorkbenchTable({ holdings, library, selectedIds, activeId, onSelect, sort, onSortChange, onOpen, onContextMenu, disabled = false, language, initialColumnWidths, onColumnWidthsChange, initialVisibleColumns, onVisibleColumnsChange, renderRelated }: LibraryWorkbenchTableProps) {
+export function LibraryWorkbenchTable({ holdings, library, selectedIds, activeId, onSelect, sort, onSortChange, onOpen, onContextMenu, disabled = false, language, initialColumnWidths, onColumnWidthsChange, initialVisibleColumns, onVisibleColumnsChange, renderRelated, pageEnd }: LibraryWorkbenchTableProps) {
   const instanceId = useId();
   const tableId = `${instanceId}-catalogue`;
   const helpId = `${instanceId}-help`;
@@ -302,6 +303,7 @@ export function LibraryWorkbenchTable({ holdings, library, selectedIds, activeId
           </tr>{expanded && renderRelated && <tr id={relatedId} className="lwt-related-row" role="row" aria-rowindex={rowIndex + 1}><td role="gridcell" colSpan={columns.length} aria-colspan={columns.length}><div className="lwt-related-content" inert={disabled || undefined} onClick={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()} onContextMenu={(event) => event.stopPropagation()} onKeyDown={(event) => event.stopPropagation()}>{renderRelated(holding)}</div></td></tr>}</Fragment>;
         })}</tbody>
       </table>
+      {pageEnd}
     </div>
     <div className="lwt-status"><span id={helpId} aria-live="polite">{zh ? `${holdings.length} 项文献 · 已选 ${selectedCount} 项` : `${holdings.length} ${holdings.length === 1 ? "item" : "items"} · ${selectedCount} selected`}{atLimit ? zh ? ` · 最多 ${LIBRARY_WORKBENCH_SELECTION_LIMIT} 项` : ` · Maximum ${LIBRARY_WORKBENCH_SELECTION_LIMIT} items` : ""}</span>
       <button className="lwt-columns-trigger" type="button" popoverTarget={`${instanceId}-columns`} disabled={disabled}>{zh ? "显示列" : "Columns"}</button>

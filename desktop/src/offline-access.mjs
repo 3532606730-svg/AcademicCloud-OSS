@@ -80,8 +80,8 @@ export class DesktopOfflineAccess {
   async cookieBinding() {
     const cookies = await this.#sessionCookies();
     const [cookie] = cookies;
-    const expiresAt = Number(cookie?.expirationDate) * 1000;
-    if (cookies.length !== 1 || !cookie.httpOnly || !cookie.value || !(expiresAt > this.now())) return null;
+    const expiresAt = Math.floor(Number(cookie?.expirationDate) * 1000);
+    if (cookies.length !== 1 || !cookie.httpOnly || !cookie.value || !Number.isSafeInteger(expiresAt) || !(expiresAt > this.now())) return null;
     return { key: this.#cookieKey(cookie.value), expiresAt };
   }
 
