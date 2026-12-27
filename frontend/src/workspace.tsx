@@ -651,8 +651,8 @@ function WorkspaceContents({ api, sharedProjects, quotationSource, localOcr, v1A
           {notice && <p role="status" className="research-notice">{notice}</p>}
           {loading && !readerLayout && <p role="status" className="research-empty">{c.loading}</p>}
           <div className={readerLayout ? `research-resource-layout research-resource-layout--${openingReader || readerView === "source" ? "source" : "notes"}` : "research-resource-content"}>
-          {(openingReader || (readerResource && progressReady !== sourceKey)) && <div className="research-reader"><p className="research-reader-message" role="status">{c.readerLoading}</p></div>}
-          {readerResource && onAuthorizeReader && progressReady === sourceKey && <ResearchReader key={`${readerResource.resourceId}:${readerResource.sourceId}`} resource={readerResource}
+          {openingReader && <div className="research-reader"><p className="research-reader-message" role="status">{c.readerLoading}</p></div>}
+          {readerResource && onAuthorizeReader && <ResearchReader progressLoaded={progressReady === sourceKey} key={`${readerResource.resourceId}:${readerResource.sourceId}`} resource={readerResource}
             toolbarActions={actionsInReader ? documentActions : undefined}
             onDownloadReader={onDownloadReader}
             accountId={accountId} collectionId={readerCollectionId} localOcr={localOcr} v1Api={v1Api} sharedText={readerSharedTextApi ? { api: readerSharedTextApi, resourceId: readerResource.resourceId, sourceId: readerResource.sourceId } : undefined} focusReading={focusedSource} sourceControlsLocked={highlightBusy} onAuthorize={onAuthorizeReader} page={readerPage} onPageChange={(page) => { setRenderedPage(null); setReaderPage(page); }}
@@ -799,7 +799,8 @@ function ResearchFrame({ asPage, workbench, dialogRef, children }: {
   return <dialog ref={dialogRef} className="research-dialog" aria-labelledby="research-title">{children}</dialog>;
 }
 
-function ResearchReader({ resource, toolbarActions, checkReaderAccess, accountId, collectionId, localOcr, v1Api, focusReading, sourceControlsLocked, onAuthorize, onDownloadReader, page, onPageChange, onPageRendered, onPageUnavailable, navigationRef, scholarGuard, highlights, onCreateHighlight, onDeleteHighlight, onNewNote, onSaveEvidence, onQuoteToDraft, sharedText }: {
+function ResearchReader({ progressLoaded, resource, toolbarActions, checkReaderAccess, accountId, collectionId, localOcr, v1Api, focusReading, sourceControlsLocked, onAuthorize, onDownloadReader, page, onPageChange, onPageRendered, onPageUnavailable, navigationRef, scholarGuard, highlights, onCreateHighlight, onDeleteHighlight, onNewNote, onSaveEvidence, onQuoteToDraft, sharedText }: {
+  progressLoaded: boolean;
   /** What can be done with the document, shown at the end of the reading tools. */
   toolbarActions?: ReactNode;
   accountId?: string | undefined;
@@ -1000,7 +1001,7 @@ function ResearchReader({ resource, toolbarActions, checkReaderAccess, accountId
   const navigationSequence = useRef(0);
   const goToPage = async (next: number, revalidate = false) => {
     if (next !== page && scholarGuard.current?.() === false) return false;
-    if ((!revalidate && authorizing) || localBusy || !Number.isSafeInteger(next) || next < 1 || next > (pageCount.current ?? 1_000_000)) return false;
+    if (!progressLoaded || (!revalidate && authorizing) || localBusy || !Number.isSafeInteger(next) || next < 1 || next > (pageCount.current ?? 1_000_000)) return false;
     const sequence = ++navigationSequence.current;
     if ((revalidate || (!cachedSource && !authorization) || linkStale || (authorization?.expiresAt && Date.parse(authorization.expiresAt) - 10_000 <= Date.now())) &&
       !await authorize()) return false;
@@ -1098,6 +1099,9 @@ function ResearchReader({ resource, toolbarActions, checkReaderAccess, accountId
   const sourceLabel = cachedSource ? (zh ? "本机缓存" : "Device cache") :
     localFile ? (zh ? "本地原件" : "Local original") : (zh ? "在线原件" : "Online original");
   useImperativeHandle(navigationRef, () => goToPage);
+  // Start device lookup/authorization alongside reading progress. The saved
+  // position must settle before any page can render or write back progress.
+  if (!progressLoaded) return <div className="research-reader"><p className="research-reader-message" role="status">{c.readerLoading}</p></div>;
   return <section className="research-reader" aria-label={c.sourceView}>
     <div className="research-reader-content">
       {authorizing && !authorization && !cachedSource && <p role="status" className="research-reader-message">{c.readerLoading}</p>}

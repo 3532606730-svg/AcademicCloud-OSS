@@ -19,7 +19,14 @@ interface UploadSelection {
 
 const MAX_CONCURRENT_UPLOADS = 2;
 const SMALL_FILE_BYTES = 2 * 1024 * 1024;
-const SMALL_BATCH_SLOTS = 12;
+const BATCH_SLOTS = 12;
+
+// Each 2 MiB of potential payload consumes a slot. Large files have a
+// bounded three-part window, so at most two of those windows can overlap.
+function payloadSlots(bytes: number): number {
+  return Math.min(BATCH_SLOTS / MAX_CONCURRENT_UPLOADS, Math.ceil(bytes / SMALL_FILE_BYTES));
+}
+
 const MAX_CONCURRENT_PARTS = 3;
 const MAX_PART_RETRIES = 3;
 const UPLOAD_METRICS_UPDATE_INTERVAL_MS = 500;
@@ -104,6 +111,10 @@ export function useUploadManager({ api, checksumFile, directUpload, directPartUp
     const job = queue.items.get(jobId);
     if (!job || queue.closed) return;
     queue.items.set(jobId, { ...job, ...patch });
+    if (queue.head < queue.waiting.length && (
+      (job.phase === "checksum" && patch.phase === "reserving" && job.file.size > SMALL_FILE_BYTES) ||
+      patch.phase === "completing" || (patch.phase === "verifying" && patch.uploaded)
+    )) queueMicrotask(pump);
     if (patch.phase === "complete") {
       queue.completed.set(jobId, Date.now() + successDismissMs);
       scheduleDismiss();
@@ -308,7 +319,9 @@ export function useUploadManager({ api, checksumFile, directUpload, directPartUp
       if (recovered.kind !== "complete") throw caught;
     }
     patchJob(job.id, { phase: "complete", progress: 1, uploaded: true, bytesUploaded: file.size });
-    await forgetSourceHandle(transfer.file.id);
+    if (job.fileId || job.sourceHandle || uploadName(job) !== file.name) {
+      await forgetSourceHandle(transfer.file.id);
+    }
   }
 
   async function runUploadWorkflow(job: UploadJob) {
@@ -446,13 +459,25 @@ export function useUploadManager({ api, checksumFile, directUpload, directPartUp
   }
 
   function pump() {
-    // Extra slots overlap small requests only. Keep multipart scans bounded
-    // and revert to the baseline while a server is signalling backpressure.
+    // A slow storage confirmation still counts toward the request cap, but
+    // no longer occupies the bandwidth that the next file could use.
     const batch = queue.waiting.length - queue.head + queue.running.size > 4 && Date.now() >= queue.reducedUntil;
-    const limit = batch ? SMALL_BATCH_SLOTS : MAX_CONCURRENT_UPLOADS;
+    const limit = batch ? BATCH_SLOTS : MAX_CONCURRENT_UPLOADS;
+    let slots = BATCH_SLOTS, largeChecks = 0;
+    for (const id of queue.running.keys()) {
+      const job = queue.items.get(id);
+      if (!job || job.phase === "completing" || (job.phase === "verifying" && job.uploaded)) continue;
+      slots -= payloadSlots(job.file.size);
+      if (job.phase === "checksum" && job.file.size > SMALL_FILE_BYTES) largeChecks++;
+    }
     while (!queue.closed && queue.running.size < limit && queue.head < queue.waiting.length) {
       const next = queue.items.get(queue.waiting[queue.head]!);
-      if (queue.running.size >= MAX_CONCURRENT_UPLOADS && next && next.file.size > SMALL_FILE_BYTES) break;
+      if (next?.phase === "queued") {
+        const cost = payloadSlots(next.file.size);
+        if (cost > slots || (cost > 1 && largeChecks >= MAX_CONCURRENT_UPLOADS)) break;
+        slots -= cost;
+        if (cost > 1 && next.mode === "upload") largeChecks++;
+      }
       const id = queue.waiting[queue.head++]!;
       if (queue.head === queue.waiting.length || (queue.head >= 1024 && queue.head * 2 >= queue.waiting.length)) {
         queue.waiting = queue.waiting.slice(queue.head);
@@ -555,7 +580,7 @@ export function useUploadManager({ api, checksumFile, directUpload, directPartUp
     return job.id;
   }
 
-  async function chooseFreshFiles() {
+  async function chooseFreshFiles(onSelection?: (entries: { file: File; handle: RecoverableFileHandle }[]) => Promise<void>) {
     const picker = prefersNativeFileInput() ? undefined : (window as FilePickerWindow).showOpenFilePicker;
     if (!picker) {
       setUploadPickerFallbackAvailable(false);
@@ -567,16 +592,19 @@ export function useUploadManager({ api, checksumFile, directUpload, directPartUp
       const handles = await picker({ multiple: true });
       setUploadPickerFallbackAvailable(false);
       let failed: unknown;
+      const selected: { file: File; handle: RecoverableFileHandle }[] = [];
       for (let i = 0; i < handles.length && !queue.closed; i += 16) {
         const results = await Promise.allSettled(handles.slice(i, i + 16)
           .map(async handle => ({ file: await handle.getFile(), handle })));
-        const entries: UploadSelection[] = [];
+        const entries: typeof selected = [];
         for (const result of results) {
           if (result.status === "fulfilled") entries.push(result.value);
           else failed = result.reason;
         }
-        enqueueFiles(entries);
+        if (onSelection) selected.push(...entries);
+        else enqueueFiles(entries);
       }
+      if (!queue.closed && selected.length) await onSelection?.(selected);
       if (failed && !queue.closed) setError(failed);
     } catch (caught) {
       if (!(caught instanceof DOMException && caught.name === "AbortError")) setError(caught);

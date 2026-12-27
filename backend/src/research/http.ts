@@ -215,6 +215,32 @@ export async function registerResearchHttp(
   );
 
   if (duplicateLookup) {
+    app.post<{ Body: { sizes: number[]; checksums?: string[] } }>(
+      "/api/research/duplicates/intake",
+      {
+        preHandler: app.authenticate,
+        preValidation: requireJson,
+        schema: {
+          querystring: emptyQuerySchema,
+          body: {
+            type: "object", additionalProperties: false, required: ["sizes"],
+            properties: {
+              sizes: { type: "array", minItems: 1, maxItems: 768, items: { type: "integer", minimum: 1 } },
+              checksums: { type: "array", minItems: 1, maxItems: 256, items: { type: "string", maxLength: 24 } },
+            },
+          },
+        },
+      },
+      async (request, reply) => {
+        if (!request.authAccount) return reply.code(401).send({ error: "unauthorized" });
+        try {
+          return duplicateLookup.checkIntake(request.authAccount, request.body.sizes, request.body.checksums);
+        } catch (error: unknown) {
+          return sendResearchError(reply, error);
+        }
+      },
+    );
+
     interface DuplicateLookupBody {
       algorithm: ChecksumAlgorithm;
       checksum: string;

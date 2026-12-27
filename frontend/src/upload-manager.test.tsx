@@ -5,7 +5,7 @@ import { ApiError, type AcademicCloudApi } from "./api.ts";
 import { LanguageProvider } from "./i18n-react.tsx";
 import { useUploadManager } from "./upload-manager.ts";
 
-function setup() {
+function setup(directPartUpload = vi.fn()) {
   const createUpload = vi.fn(async ({ displayName }) => ({ file: { id: displayName }, upload: {} }));
   const completeUpload = vi.fn(async (_id: string) => {});
   const refresh = vi.fn();
@@ -13,7 +13,7 @@ function setup() {
   const directUpload = vi.fn(async () => {});
   const api = { createUpload, completeUpload } as unknown as AcademicCloudApi;
   const { result } = renderHook(() => useUploadManager({
-    api, checksumFile, directUpload, directPartUpload: vi.fn(),
+    api, checksumFile, directUpload, directPartUpload,
     currentFolderId: "folder", setError: vi.fn(), setNotice: vi.fn(), refresh, successDismissMs: 30_000,
   }), { wrapper: LanguageProvider });
   return { api, result, directUpload, refresh, completeUpload, createUpload, checksumFile };
@@ -158,4 +158,65 @@ it("reconciles a single PUT when completion acknowledgement is lost", async () =
   expect(api.getUploadStatus).toHaveBeenCalledOnce();
   expect(api.completeMultipartUpload).toHaveBeenCalledOnce();
   expect(result.current.jobs[0]?.phase).toBe("complete");
+});
+
+it("pipelines medium PDFs while keeping checksum and payload work bounded", async () => {
+  vi.useFakeTimers();
+  let hashing = 0, peakHashing = 0, sending = 0, peakSending = 0;
+  let active = 0, peakActive = 0;
+  const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+  const { result, api, checksumFile } = setup(vi.fn(async () => { await delay(10); sending--; }));
+  checksumFile.mockImplementation(async () => {
+    peakActive = Math.max(peakActive, ++active);
+    peakHashing = Math.max(peakHashing, ++hashing);
+    await delay(10);
+    hashing--;
+    return "checksum";
+  });
+  const start = Date.now();
+  let finish = start;
+  const complete = vi.fn(async () => { await delay(120); finish = Date.now(); active--; });
+  Object.assign(api, {
+    createUpload: async ({ displayName }: { displayName: string }) => {
+      const file = { id: displayName };
+      peakSending = Math.max(peakSending, ++sending);
+      await delay(20);
+      return { file, transfer: { file, version: "v", state: "uploading", totalParts: 1,
+        partSizeBytes: 8 * 1024 * 1024, completedParts: [], completedBytes: 0 } };
+    },
+    authorizeUploadPart: async () => { await delay(10); return {}; },
+    resumeUpload: vi.fn(), completeMultipartUpload: complete, getUploadStatus: vi.fn(),
+  });
+  const file = new File([new Uint8Array(3 * 1024 * 1024)], "paper.pdf");
+  const entries = Array.from({length: 60}, (_, i) => ({ file, displayName: i + ".pdf" }));
+  await act(async () => {
+    result.current.enqueueFiles(entries);
+    await vi.advanceTimersByTimeAsync(6000);
+  });
+  // Serial pairs would take 30 waves of 170 ms under these simulated delays.
+  expect(finish - start).toBeLessThan(2000);
+  expect(complete).toHaveBeenCalledTimes(entries.length);
+  expect(peakHashing).toBe(2);
+  expect(peakSending).toBeGreaterThan(2);
+  expect(peakSending).toBeLessThanOrEqual(6);
+  expect(peakActive).toBeLessThanOrEqual(12);
+  expect(result.current.jobs.every(job => job.phase === "complete")).toBe(true);
+});
+
+it("keeps large payloads bounded while confirmations overlap new uploads", async () => {
+  const { result, directUpload, completeUpload } = setup();
+  const confirm = Promise.withResolvers<void>();
+  const sending = Promise.withResolvers<void>();
+  completeUpload.mockReturnValue(confirm.promise);
+  directUpload.mockReturnValue(sending.promise);
+  const file = new File([new Uint8Array(12 * 1024 * 1024)], "large.pdf");
+  const entries = Array.from({ length: 20 }, (_, i) => ({ file, displayName: i + ".pdf" }));
+  await act(async () => { result.current.enqueueFiles(entries); });
+  expect(directUpload).toHaveBeenCalledTimes(2);
+  await act(async () => { sending.resolve(); });
+  expect(completeUpload).toHaveBeenCalledTimes(12);
+  expect(result.current.jobs.every(job => job.phase !== "complete")).toBe(true);
+  await act(async () => { confirm.resolve(); });
+  expect(completeUpload).toHaveBeenCalledTimes(entries.length);
+  expect(result.current.jobs.every(job => job.phase === "complete")).toBe(true);
 });

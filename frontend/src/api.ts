@@ -925,7 +925,8 @@ export interface AcademicCloudApi {
   createScholarlyRecord(label: string): Promise<ScholarlyRecord>;
   attachFileToScholarlyRecord(recordId: string, fileId: string): Promise<ScholarlyRecord>;
   detachScholarlyArtifact(recordId: string, artifactId: string): Promise<ScholarlyRecord>;
-  hasLibraryUpload?(libraryId: string, checksum: string, sizeBytes: number): Promise<boolean>;
+  checkDriveIntake?(sizes: number[], checksums: string[] | undefined, signal: AbortSignal): Promise<boolean[]>;
+  hasLibraryUpload?(libraryId: string, checksum: string, sizeBytes: number, signal?: AbortSignal): Promise<boolean>;
   listLibraries(signal?: AbortSignal): Promise<LibrarySummary[]>;
   listLibraryMembers(libraryId: string): Promise<LibraryMember[]>;
   addLibraryMember(libraryId: string, accountId: string, role: LibraryRole): Promise<LibraryMember>;
@@ -1369,9 +1370,17 @@ export class DriveClient implements AcademicCloudApi {
     return response.record;
   }
 
-  async hasLibraryUpload(libraryId: string, checksum: string, sizeBytes: number) {
+  async checkDriveIntake(sizes: number[], checksums: string[] | undefined, signal: AbortSignal) {
+    const result = await this.#jsonBody<{ matches: boolean[] }>(
+      "/api/research/duplicates/intake", "POST", { sizes, checksums }, signal);
+    if (!Array.isArray(result.matches) || result.matches.length !== sizes.length ||
+        result.matches.some(match => typeof match !== "boolean")) throw new ApiError(502, "invalid_response");
+    return result.matches;
+  }
+
+  async hasLibraryUpload(libraryId: string, checksum: string, sizeBytes: number, signal?: AbortSignal) {
     const result = await this.#jsonBody<{matches: {libraryId: string | null; sizeBytes: number}[]}>(
-      "/api/research/duplicates/lookup", "POST", { scope: "library", libraryId, algorithm: "md5", checksum });
+      "/api/research/duplicates/lookup", "POST", { scope: "library", libraryId, algorithm: "md5", checksum }, signal);
     return result.matches.some(match => match.libraryId === libraryId && match.sizeBytes === sizeBytes);
   }
 

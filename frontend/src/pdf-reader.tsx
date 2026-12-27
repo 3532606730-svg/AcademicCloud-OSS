@@ -5,7 +5,7 @@ import type { DocumentInitParameters } from "pdfjs-dist/types/src/display/api";
 import { loadPdfEngine, pdfDocumentOptions, type PdfEngine } from "./pdf-engine.ts";
 import { useLanguage } from "./i18n-react.tsx";
 import { remotePdfTransport } from "./remote-pdf-transport.ts";
-import { localPdfTransport, type LocalPdfSource } from "./local-pdf-transport.ts";
+import { localPdfHead, localPdfTransport, type LocalPdfSource } from "./local-pdf-transport.ts";
 import { captureOcrFrame, renderOcrExportImage, type PaintedOcrPage } from "./local-ocr-frame.ts";
 import { OCR_XML_EXPORT_LIMITS } from "./ocr-xml-export.ts";
 import { ContributionVersions, OcrContributionPanel } from "./ocr-contributions.tsx";
@@ -414,6 +414,10 @@ export function PdfReader(props: PdfReaderProps) {
     callbacks.current.onPageUnavailable?.();
     void (async () => {
       try {
+        const initial = localFile ? {
+          end: Math.min(localFile.size, pdfDocumentOptions.rangeChunkSize),
+          bytes: localPdfHead(localFile, pdfDocumentOptions.rangeChunkSize).catch(() => null),
+        } : undefined;
         const engine = await loadPdfEngine();
         if (cancelled) return;
         const options: DocumentInitParameters = {
@@ -421,7 +425,7 @@ export function PdfReader(props: PdfReaderProps) {
             if (cancelled) return;
             setError(failure); setRendering(false); callbacks.current.onError?.(failure);
             void task?.destroy().catch(() => {});
-          }), length: localFile.size } : remoteSize ? { range: remotePdfTransport(engine.PDFDataRangeTransport, remoteSize, () => callbacks.current.remoteSource!.getUrl(), (failure) => {
+          }, initial), length: localFile.size } : remoteSize ? { range: remotePdfTransport(engine.PDFDataRangeTransport, remoteSize, () => callbacks.current.remoteSource!.getUrl(), (failure) => {
             if (cancelled) return;
             setError(failure); setRendering(false); callbacks.current.onError?.(failure);
             void task?.destroy().catch(() => {});
@@ -518,12 +522,19 @@ export function PdfReader(props: PdfReaderProps) {
             spareCanvases.current.push(canvas);
           }
         } else {
-          void outgoing?.cancel();
+          const keep = !!remoteSize && !localFile && !!outgoing && canvas.width * canvas.height <= MAX_ADJACENT_PIXELS / 2;
+          if (keep) previous.current = outgoing;
+          else void outgoing?.cancel();
           if (active) {
             await active.cancel(true);
             if (cancelled) return;
           }
-          active = preparePage(document, documentState.engine, page, canvas, size);
+          const target = keep ? spareCanvases.current.shift() ?? window.document.createElement("canvas") : canvas;
+          if (keep) {
+            target.setAttribute("aria-hidden", "true");
+            pageCanvas.current = target;
+          }
+          active = preparePage(document, documentState.engine, page, target, size);
           prepared = await active.ready;
         }
         if (!prepared || cancelled) return;
@@ -553,7 +564,8 @@ export function PdfReader(props: PdfReaderProps) {
         const direction = page === 1 ? 1 : page === document.numPages || (from !== null && from > page) ? -1 : 1;
         const next = page + direction;
         const pixels = active.canvas.width * active.canvas.height;
-        if (localFile && !props.manuscriptPreview && !window.document.hidden && next >= 1 && next <= document.numPages
+        if ((localFile || (remoteSize && remoteSize <= pdfDocumentOptions.rangeChunkSize)) &&
+          !props.manuscriptPreview && !window.document.hidden && next >= 1 && next <= document.numPages
           && previous.current?.page !== next && pixels <= MAX_ADJACENT_PIXELS) {
           const spare = spareCanvases.current.shift() ?? window.document.createElement("canvas");
           spare.setAttribute("aria-hidden", "true");
@@ -562,7 +574,7 @@ export function PdfReader(props: PdfReaderProps) {
           discardFailedPrediction(adjacent, warm);
           // After a jump the return slot is empty. Either neighbor may be read next.
           const other = page - direction;
-          if (jump && !previous.current && other >= 1 && other <= document.numPages && pixels <= MAX_ADJACENT_PIXELS / 2) {
+          if (localFile && jump && !previous.current && other >= 1 && other <= document.numPages && pixels <= MAX_ADJACENT_PIXELS / 2) {
             const extra = spareCanvases.current.shift() ?? window.document.createElement("canvas");
             extra.setAttribute("aria-hidden", "true");
             const reverse = preparePage(document, documentState.engine, other, extra, size, adjacent, true);
@@ -571,12 +583,16 @@ export function PdfReader(props: PdfReaderProps) {
           }
         }
         for (const spare of spareCanvases.current.splice(0)) spare.width = spare.height = 0;
-        const readable = await textReady;
-        if (cancelled) return;
-        if (localFile && !props.manuscriptPreview && readable) displayed.current = active;
-        if (!readable) text.remove();
-        if (!text.textContent?.trim() || !readable) setTextUnavailable(true);
-        setNativeTextReady({ geometry: paintedGeometry, text: readable ? text.textContent ?? "" : "", element: text });
+        // Text extraction can outlive the paint. A slow text layer must not
+        // serialize page turns or publish text into a newer page.
+        const painted = active;
+        void textReady.then(readable => {
+          if (cancelled || geometry.current !== paintedGeometry) return;
+          if ((localFile || remoteSize) && !props.manuscriptPreview && readable) displayed.current = painted;
+          if (!readable) text.remove();
+          if (!text.textContent?.trim() || !readable) setTextUnavailable(true);
+          setNativeTextReady({ geometry: paintedGeometry, text: readable ? text.textContent ?? "" : "", element: text });
+        });
       } catch (failure) {
         if (cancelled) return;
         setError(failure);
@@ -593,7 +609,7 @@ export function PdfReader(props: PdfReaderProps) {
       const stopped = active?.cancel(active === pending && active.canvas !== pageCanvas.current);
       renderQueue.current = renderQueue.current.finally(() => stopped);
     };
-  }, [document, documentState, page, validPage, availableWidth, zoom, rotation, localFile, props.manuscriptPreview]);
+  }, [document, documentState, page, validPage, availableWidth, zoom, rotation, localFile, remoteSize, props.manuscriptPreview]);
 
   useEffect(() => {
     setRecognizedState(null);

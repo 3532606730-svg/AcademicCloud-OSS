@@ -1,3 +1,5 @@
+import { runDirectoryDownloads } from "./drive-download.ts";
+import { checkDriveBatch, type DriveCheckProgress, type DriveUploadFile } from "./drive-upload-check.ts";
 import { RecycledAttachmentNotice } from "./recycled-attachment.tsx";
 import type { RecycledAttachment } from "../../backend/src/contracts/errors.ts";
 import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
@@ -19,7 +21,7 @@ import { useUploadManager } from "./upload-manager.ts";
 import { formatBytes } from "./upload-metrics.ts";
 import { publishedWorkstationDownload, workstationDownloadHref, workstationDownloadText } from "./workstation-download.ts";
 
-import { DrivePreviewDialog as Preview } from "./drive-preview.tsx";
+import { DrivePreviewDialog as Preview, startPdfPreview } from "./drive-preview.tsx";
 const OwnerAdministration = lazy(() => import("./owner-administration.tsx").then(module => ({ default: module.OwnerAdministrationDialog })));
 const views = ["files", "recent", "favorites", "recycle"] as const;
 type View = typeof views[number];
@@ -231,7 +233,7 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
   const moreRequest = useRef<AbortSignal | null>(null);
   const actionTrigger = useRef<HTMLButtonElement | null>(null);
   const [details, setDetails] = useState<DriveRow | null>(null);
-  const [preview, setPreview] = useState<{ file: FileRow; trigger: HTMLElement | null } | null>(null);
+  const [preview, setPreview] = useState<{ file: FileRow; trigger: HTMLElement | null; initialPdf: ReturnType<typeof startPdfPreview> } | null>(null);
   const [action, setAction] = useState<FileAction | null>(null);
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const [batch, setBatch] = useState<"recycle" | "purge" | null>(null);
@@ -477,38 +479,35 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
           throw cause;
         }
       }
-      const remaining = chosen.entries();
       let expired = false;
-      const processNext = async () => {
-        while (!signal.aborted && !expired) {
-          const next = remaining.next();
-          if (next.done) return;
-          const [index, row] = next.value;
-          const file = row.item;
-          try {
-            if (operation === "download") {
-              const { url } = await authorize(file, "attachment");
-              if (signal.aborted || expired) return;
-              if (directory) await saveDownload(directory, `${index + 1}-${file.displayName}`, url, signal);
-              else { downloadFile(url); requested.push(file); }
-              remember(file);
-            } else await removeFile(file, operation === "purge");
-          } catch (cause) {
-            if (signal.aborted) return;
-            if (expired) return;
-            if (cause instanceof ApiError && cause.status === 401) { expired = true; batchScope.current?.abort(); onSignedOut(cause); return; }
-            if (operation === "download") retry.push(file);
-            failures.add(selectionKey(row));
-            const reason = operation === "purge" ? describePurgeError(cause, language, !!file.library) : describeError(cause, language);
-            const link = operation === "purge" && !file.library && cause instanceof ApiError
-              && cause.recycledAttachment?.fileId === file.id ? cause.recycledAttachment : undefined;
-            messages.push({ key: selectionKey(row), message: `${file.displayName} · ${reason}`, ...(link && { link }) });
-          }
+      const processFile = async (index: number, row: SelectedFile) => {
+        const file = row.item;
+        try {
+          if (operation === "download") {
+            const { url } = await authorize(file, "attachment");
+            if (signal.aborted || expired) return;
+            if (directory) await saveDownload(directory, `${index + 1}-${file.displayName}`, url, signal);
+            else { downloadFile(url); requested.push(file); }
+            remember(file);
+          } else await removeFile(file, operation === "purge");
+        } catch (cause) {
+          if (signal.aborted) return;
+          if (expired) return;
+          if (cause instanceof ApiError && cause.status === 401) { expired = true; batchScope.current?.abort(); onSignedOut(cause); return; }
+          if (operation === "download") retry.push(file);
+          failures.add(selectionKey(row));
+          const reason = operation === "purge" ? describePurgeError(cause, language, !!file.library) : describeError(cause, language);
+          const link = operation === "purge" && !file.library && cause instanceof ApiError
+            && cause.recycledAttachment?.fileId === file.id ? cause.recycledAttachment : undefined;
+          messages.push({ key: selectionKey(row), message: `${file.displayName} · ${reason}`, ...(link && { link }) });
         }
       };
-      // Only directory downloads have independently writable, uniquely numbered targets.
-      const parallel = directory ? (chosen.some(row => row.item.sizeBytes > 16 * 1024 * 1024) ? 3 : 12) : 1;
-      await Promise.all(Array.from({ length: Math.min(chosen.length, parallel) }, processNext));
+      // Directory targets are uniquely numbered. Browser requests and mutations stay ordered.
+      if (directory) await runDirectoryDownloads(chosen, signal, processFile);
+      else for (const [index, row] of chosen.entries()) {
+        if (signal.aborted || expired) return;
+        await processFile(index, row);
+      }
       if (signal.aborted || expired) return;
       const done = chosen.length - failures.size;
       setBatch(null); setSelected(failures); setFailedFiles(messages);
@@ -526,7 +525,12 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
 
   function openFile(file: FileRow, trigger: HTMLElement) {
     if (!isDrivePreviewable(file)) { download(file); return; }
-    setPreview({ file, trigger });
+    const initialPdf = startPdfPreview(file, async disposition => {
+      const result = await authorize(file, disposition);
+      if (mounted.current) remember(file);
+      return result;
+    });
+    setPreview({ file, trigger, initialPdf });
   }
 
   function openFolder(row: Extract<DriveRow, { kind: "folder" }>) {
@@ -609,6 +613,9 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
   const directoryInput = useRef<HTMLInputElement>(null);
   const [preparing, setPreparing] = useState(0);
   const [batchSummary, setBatchSummary] = useState("");
+  const [checks, setChecks] = useState<Map<AbortController, DriveCheckProgress>>(() => new Map());
+  const [incomplete, setIncomplete] = useState<{ count: number; retry: () => void }[]>([]);
+  const checkControllers = useRef(new Set<AbortController>());
   const [dragging, setDragging] = useState(false);
   const depth = useRef(0);
   const mounted = useRef(false);
@@ -623,6 +630,8 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
     document.addEventListener("drop", protect);
     return () => {
       mounted.current = false;
+      for (const controller of checkControllers.current) controller.abort();
+      checkControllers.current.clear();
       document.removeEventListener("dragover", protect);
       document.removeEventListener("drop", protect);
     };
@@ -645,6 +654,53 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
     }
   }
 
+  async function prepareBatch(files: DriveUploadFile[]) {
+    if (!mounted.current) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    checkControllers.current.add(controller);
+    function progress(value: DriveCheckProgress) {
+      if (!signal.aborted) setChecks(current => new Map(current).set(controller, value));
+    }
+    function offerRetry(remaining: DriveUploadFile[]) {
+      const issue = { count: remaining.length, retry: () => {
+        setIncomplete(current => current.filter(entry => entry !== issue));
+        setError(null);
+        setBatchSummary("");
+        void prepareBatch(remaining);
+      } };
+      setIncomplete(current => [...current, issue]);
+    }
+    progress({ total: files.length, queued: 0, duplicates: 0, failed: 0, pages: 0 });
+    try {
+      const { failed, state } = await checkDriveBatch(files, {
+        api, owner: account.role === "owner", folderId, library: page.library, signal, progress,
+        enqueue: entries => upload.enqueueFiles(entries, folderId),
+      });
+      if (signal.aborted) return;
+      if (failed.length) offerRetry(failed);
+      setBatchSummary(zh
+        ? `已加入 ${state.queued} 份，跳过 ${state.duplicates} 份已有文件`
+        : `Queued ${state.queued}, skipped ${state.duplicates} existing files`);
+    } catch (cause) {
+      if (!signal.aborted) { offerRetry(files); setError(cause); }
+    } finally {
+      checkControllers.current.delete(controller);
+      if (mounted.current) setChecks(current => {
+        const next = new Map(current);
+        next.delete(controller);
+        return next;
+      });
+    }
+  }
+
+  function chooseUploads() {
+    setTransfers(true);
+    void upload.chooseFreshFiles(entries => acceptSelection({
+      sources: entries.map(item => ({ ...item, path: item.file.name })), unreadable: [],
+    }));
+  }
+
   async function acceptSelection(selection: LiteratureSelection | Promise<LiteratureSelection>) {
     setTransfers(true);
     setPreparing(n => n + 1);
@@ -657,62 +713,14 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
       if (files.some(item => item.path.includes("/")) && !window.confirm(zh
         ? `将 ${files.length} 份文件直接上传至「${destinationName}」，不保留子目录。${uploadScope}继续吗？`
         : `Upload ${files.length} files into ${destinationName} without subfolders? ${uploadScope}`)) return;
-      let duplicates = 0;
       if (files.length) {
         const names = intakeNames(files, []);
-        const sizes = new Map<number, Set<string>>();
-        const sharedSizes = new Set<number>();
-        let target: LibrarySummary | undefined;
-        if (sources.length > 1 || files[0]?.path.includes("/")) {
-          if (account.role === "owner" && api.hasLibraryUpload) {
-            target = page.library?.isDefault ? page.library : (await api.listLibraries()).find(entry => entry.isDefault);
-          }
-          if (target) {
-            // A Drive folder lists only personal files. Owner uploads are admitted
-            // to the default library, including holdings beyond the visible page.
-            let cursor: string | null = null;
-            const visited = new Set<string>();
-            do {
-              if (!mounted.current) return;
-              const result = await readShared(target, "", cursor, new AbortController().signal);
-              for (const row of result.rows) if (row.kind === "file") sharedSizes.add(row.item.sizeBytes);
-              cursor = result.nextCursor;
-              if (cursor && visited.has(cursor)) throw new Error("Repeated library cursor");
-              if (cursor) visited.add(cursor);
-            } while (cursor);
-          } else {
-            const entries = page.entries ?? await api.listEntries(folderId);
-            for (const entry of entries.files) {
-              if (entry.folderId !== folderId || entry.state !== "active" || entry.checksumAlgorithm !== "md5") continue;
-              const hashes = sizes.get(entry.sizeBytes) ?? new Set<string>();
-              hashes.add(entry.checksum);
-              sizes.set(entry.sizeBytes, hashes);
-            }
-          }
-        }
-        const fresh = [];
-        for (const item of files) {
-          if (!mounted.current) return;
-          const candidates = sizes.get(item.file.size);
-          if (candidates || sharedSizes.has(item.file.size)) {
-            let checksum: string | undefined;
-            try { checksum = await calculateFileMd5(item.file); }
-            catch { /* Retain unreadable items for the existing retry flow. */ }
-            if (!mounted.current) return;
-            if (checksum && (candidates?.has(checksum) ||
-              (target && await api.hasLibraryUpload!(target.id, checksum, item.file.size)))) {
-              duplicates++;
-              continue;
-            }
-          }
+        const entries = files.map(item => {
           const displayName = names.get(item);
-          fresh.push({ file: item.file, handle: item.handle, ...(displayName && { displayName }) });
-        }
-        if (!mounted.current) return;
-        if (fresh.length) upload.enqueueFiles(fresh, folderId);
-        if (files.length > 1 || duplicates) setBatchSummary(zh
-          ? `已加入 ${fresh.length} 份，跳过 ${duplicates} 份已有文件`
-          : `Queued ${fresh.length}, skipped ${duplicates} existing files`);
+          return displayName ? { ...item, displayName } : item;
+        });
+        if (sources.length > 1 || files[0]?.path.includes("/")) void prepareBatch(entries);
+        else upload.enqueueFiles(entries, folderId);
       }
       if (skipped || !files.length) setNotice(skipped
         ? (zh ? `已跳过 ${skipped} 个空文件或无法读取的项目。` : `Skipped ${skipped} empty or unreadable items.`)
@@ -783,7 +791,7 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
         <div className="drive-toolbar"><h1 className={query || path.length ? undefined : "drive-view-heading"}>{title}</h1><div>
           {view === "files" && <><button type="button" onClick={() => prepareAction({ type: "folder" })}><PlusIcon />{zh ? "新建文件夹" : "New folder"}</button>
             <button type="button" onClick={() => directoryInput.current?.click()}>{zh ? "上传文件夹" : "Upload folder"}</button>
-            <button type="button" className="drive-primary" title={zh ? "选择文件，或拖到文件列表上传" : "Choose files or drop them on the list"} onClick={() => { setTransfers(true); void upload.chooseFreshFiles(); }}><UploadIcon />{folderId
+            <button type="button" className="drive-primary" title={zh ? "选择文件，或拖到文件列表上传" : "Choose files or drop them on the list"} onClick={chooseUploads}><UploadIcon />{folderId
               ? (zh ? "上传至资料库" : "Upload to library") : (zh ? "上传" : "Upload")}</button></>}
           <button type="button" onClick={() => setTransfers(current => !current)} aria-expanded={transfers}>{zh ? "传输" : "Transfers"}{upload.jobs.length ? ` (${upload.jobs.length})` : ""}</button>
         </div></div>
@@ -806,8 +814,24 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
         {transfers && <section className="drive-transfers" aria-label={zh ? "文件传输" : "File transfers"}>
           {upload.uploadPickerFallbackAvailable && <button type="button" onClick={() => upload.uploadInputRef.current?.click()}>{zh ? "用文件选择器上传" : "Choose files another way"}</button>}
           {preparing > 0 && <p role="status">{zh ? "正在读取文件并核对已有内容…" : "Reading files and checking existing content…"}</p>}
+          {Array.from(checks, ([controller, state], index) => {
+            const checked = state.queued + state.duplicates;
+            return <div key={index}>
+              <span role="status">{checked ? (zh
+                ? `已核对 ${checked}/${state.total}，已加入 ${state.queued} 份，跳过 ${state.duplicates} 份已有文件`
+                : `Checked ${checked}/${state.total}, queued ${state.queued}, skipped ${state.duplicates}`) : (zh
+                ? `正在核对 ${state.total} 份文件，已读取 ${state.pages} 页清单`
+                : `Checking ${state.total} files, read ${state.pages} pages`)}</span>
+              <button type="button" onClick={() => controller.abort()}>{zh ? "停止核对，保留已入队文件" : "Stop checking and keep queued files"}</button>
+            </div>;
+          })}
+          {incomplete.map((issue, index) => <div key={index} role="alert">
+            <span>{zh ? `${issue.count} 份未核对，尚未上传` : `${issue.count} unchecked ${issue.count === 1 ? "file" : "files"}, not uploaded`}</span>
+            <button type="button" onClick={issue.retry}>{zh ? "重试核对" : "Retry checks"}</button>
+            <button type="button" onClick={() => setIncomplete(current => current.filter(item => item !== issue))}>{zh ? "忽略" : "Dismiss"}</button>
+          </div>)}
           {batchSummary && <p role="status">{batchSummary}</p>}
-          {!preparing && !batchSummary && upload.jobs.length === 0 && pendingTransfers.length === 0 && <p>{zh ? "没有传输任务" : "No transfers"}</p>}
+          {!preparing && !checks.size && !incomplete.length && !batchSummary && upload.jobs.length === 0 && pendingTransfers.length === 0 && <p>{zh ? "没有传输任务" : "No transfers"}</p>}
           {transferPage.controls}
           {upload.jobs.slice(transferPage.start, transferPage.end).map(job => <div key={job.id}>
             <span>{uploadName(job)}</span>
@@ -970,7 +994,7 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
     {admin && <Suspense fallback={null}><OwnerAdministration api={api} ownerId={account.id} onClose={() => setAdmin(false)} returnFocus={null}
       onAnnouncementChanged={refresh} onLibraryChanged={refresh} /></Suspense>}
     {preview &&
-      <Preview file={preview.file} authorize={async disposition => { const result = await authorize(preview.file, disposition); remember(preview.file); return result; }}
+      <Preview file={preview.file} initialPdf={preview.initialPdf} authorize={async disposition => { const result = await authorize(preview.file, disposition); remember(preview.file); return result; }}
         onClose={() => setPreview(null)} onDownload={() => download(preview.file)} returnFocus={preview.trigger} />}
   </div>;
 }

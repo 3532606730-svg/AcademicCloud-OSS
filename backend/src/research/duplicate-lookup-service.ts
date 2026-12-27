@@ -70,6 +70,31 @@ export class DuplicateLookupService {
     this.#persistence = options.persistence;
   }
 
+  // The Drive owner intake always targets the default library. Return only
+  // positional matches, never filenames, stored digests or other domains.
+  checkIntake(actor: AuthenticatedAccount, sizes: number[], checksums?: string[]) {
+    if (!sizes.length || sizes.length > (checksums ? 256 : 768) ||
+        sizes.some(size => !Number.isSafeInteger(size) || size < 1) ||
+        (checksums && (checksums.length !== sizes.length || checksums.some(hash => !/^[A-Za-z0-9+/]{22}==$/.test(hash))))) {
+      throw new ResearchError("invalid_input");
+    }
+    return this.#database.transaction(() => {
+      const { accounts, libraries } = this.#persistence.repositories;
+      const current = accounts.findById(actor.id);
+      const library = libraries.findDefault();
+      if (actor.role !== "owner" || current?.role !== "owner" || current.state !== "active" ||
+          !library || !libraries.findMembership(library.id, actor.id)) throw new ResearchError("not_found");
+      const column = checksums ? "checksum" : "size_bytes";
+      const rows = this.#database.prepare<[string, string], { size: number; hash: string }>(
+        `SELECT DISTINCT size_bytes AS size, ${checksums ? "checksum" : "''"} AS hash FROM files
+         WHERE owner_domain_id = ? AND state = 'active' AND checksum_algorithm = 'md5'
+           AND ${column} IN (SELECT value FROM json_each(?))`
+      ).all(library.ownerDomainId, JSON.stringify(checksums ?? sizes));
+      const known = new Set(rows.map(row => row.size + ":" + row.hash));
+      return { matches: sizes.map((size, i) => known.has(size + ":" + (checksums?.[i] ?? ""))) };
+    })();
+  }
+
   lookupDuplicates(actor: AuthenticatedAccount, input: DuplicateLookupInput): DuplicateLookupResult {
     const algorithm = input.algorithm;
     if (!SUPPORTED_CHECKSUM_ALGORITHMS.includes(algorithm)) {

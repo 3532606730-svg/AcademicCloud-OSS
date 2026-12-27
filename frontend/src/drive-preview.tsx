@@ -10,6 +10,7 @@ import "./drive-preview.css";
 export interface DrivePreviewDialogProps {
   file: DrivePreviewFile;
   authorize: (disposition: "inline" | "attachment") => Promise<DownloadAuthorization>;
+  initialPdf?: ReturnType<typeof startPdfPreview>;
   onClose: () => void;
   onDownload: () => void;
   returnFocus?: HTMLElement | null;
@@ -21,6 +22,17 @@ type PreviewState = { phase: "loading" }
   | { phase: "unavailable"; reason: "legacy" | "unsupported" | "large" }
   | { phase: "failed"; error: unknown };
 
+// Start the authorized request in the open gesture, before React reconciles the
+// file list. Keep its result only for this click. An abandoned render must not
+// leave an unhandled rejection or allow reuse on a different file or retry.
+export function startPdfPreview(file: DrivePreviewFile, authorize: DrivePreviewDialogProps["authorize"]) {
+  if (drivePreviewKind(file) !== "pdf") return null;
+  return { file, result: (async (): Promise<PreviewState> => {
+    try { return { phase: "ready", url: (await authorize("inline")).url }; }
+    catch (error) { return { phase: "failed", error }; }
+  })() };
+}
+
 function Paragraph({ paragraph }: { paragraph: WordPreviewParagraph }) {
   const runs = paragraph.runs.map((run, index) => {
     let text = <span key={index}>{run.text}</span>;
@@ -31,7 +43,7 @@ function Paragraph({ paragraph }: { paragraph: WordPreviewParagraph }) {
   return paragraph.heading ? <h3>{runs}</h3> : <p>{runs.length ? runs : <br />}</p>;
 }
 
-export function DrivePreviewDialog({ file, authorize, onClose, onDownload, returnFocus }: DrivePreviewDialogProps) {
+export function DrivePreviewDialog({ file, authorize, initialPdf, onClose, onDownload, returnFocus }: DrivePreviewDialogProps) {
   const { language, t } = useLanguage();
   const zh = language === "zh-CN";
   const titleId = useId();
@@ -53,7 +65,11 @@ export function DrivePreviewDialog({ file, authorize, onClose, onDownload, retur
     const timeout = window.setTimeout(() => controller.abort(new Error("preview_unavailable")), 30_000);
     void (async () => {
       try {
-        if (kind === "docx") {
+        if (kind === "pdf" && initialPdf?.file === file && attempt === 0) {
+          const result = await initialPdf.result;
+          controller.signal.throwIfAborted();
+          if (current) setState(result);
+        } else if (kind === "docx") {
           if (file.sizeBytes > MAX_DOCX_PREVIEW_BYTES) {
             if (current) setState({ phase: "unavailable", reason: "large" });
             return;
@@ -81,7 +97,7 @@ export function DrivePreviewDialog({ file, authorize, onClose, onDownload, retur
       }
     })();
     return () => { current = false; window.clearTimeout(timeout); controller.abort(); };
-  }, [file.id, file.displayName, file.mediaType, file.sizeBytes, file.version, kind, attempt]);
+  }, [file.id, file.displayName, file.mediaType, file.sizeBytes, file.version, kind, attempt, initialPdf]);
 
   const unavailable = state.phase === "unavailable" ? state.reason === "legacy"
     ? (zh ? "此 Word 格式请下载后查看。" : "Download this Word format to view it.")

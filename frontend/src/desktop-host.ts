@@ -435,13 +435,18 @@ export function desktopLocalPdf(original: DesktopOriginal, cache: NonNullable<De
     size: original.size,
     async readRange(begin, end) {
       const bytes = new Uint8Array(end - begin);
-      // PDF.js can group adjacent ranges. Bound each IPC request independently.
-      for (let offset = begin; offset < end;) {
-        const until = Math.min(offset + 1024 * 1024, end);
-        const chunk = await cache.read(original.handle, offset, until);
-        if (!chunk || chunk.byteLength !== until - offset) throw new Error("desktop original no longer available");
-        bytes.set(chunk, offset - begin);
-        offset = until;
+      // Offset reads are independent. Keep IPC bounded and never deliver
+      // a partial range if the host invalidates the original during a read.
+      const block = 1024 * 1024;
+      for (let offset = begin; offset < end; offset += 2 * block) {
+        const read = async (start: number) => {
+          const until = Math.min(start + block, end);
+          const chunk = await cache.read(original.handle, start, until);
+          if (!chunk || chunk.byteLength !== until - start) throw new Error("desktop original no longer available");
+          bytes.set(chunk, start - begin);
+        };
+        if (offset + block < end) await Promise.all([read(offset), read(offset + block)]);
+        else await read(offset);
       }
       return bytes;
     },

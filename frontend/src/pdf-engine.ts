@@ -1,3 +1,4 @@
+import { PDF_RANGE_BYTES } from "./remote-pdf-transport.ts";
 import { cMapUrl, iccUrl, standardFontDataUrl, wasmUrl, workerUrl } from "./pdf-assets.ts";
 
 export type PdfEngine = typeof import("pdfjs-dist");
@@ -16,6 +17,6 @@ export const pdfDocumentOptions = {
   // Electron retains the decoded native buffer in that case. Use PDF.js codecs
   // while keeping OffscreenCanvas, page prefetch and the existing pixel limits.
   isImageDecoderSupported: false,
-  disableAutoFetch: true, disableStream: true, rangeChunkSize: 256 * 1024,
+  disableAutoFetch: true, disableStream: true, rangeChunkSize: PDF_RANGE_BYTES,
   enableXfa: false, verbosity: 0,
 };
