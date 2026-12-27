@@ -217,6 +217,9 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
   const [revision, setRevision] = useState(0);
   const [loading, setLoading] = useState(true);
   const [more, setMore] = useState(false);
+  const [moreFailed, setMoreFailed] = useState(false);
+  const pageEnd = useRef<HTMLDivElement>(null);
+  const uploadRefreshPending = useRef(false);
   const [error, setError] = useState<unknown>(null);
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
@@ -264,8 +267,24 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
       setPurgeError(null);
     }
   }, [view]);
+  // Upload completions refresh page one. Defer that refresh while reading
+  // farther down so an active transfer cannot collapse the list mid-scroll.
+  const refreshAfterUpload = useCallback(() => {
+    if (window.scrollY > 0) uploadRefreshPending.current = true;
+    else refresh();
+  }, [refresh]);
+  useEffect(() => {
+    const flush = () => {
+      if (uploadRefreshPending.current && window.scrollY <= 0) {
+        uploadRefreshPending.current = false;
+        refresh();
+      }
+    };
+    window.addEventListener("scroll", flush, { passive: true });
+    return () => window.removeEventListener("scroll", flush);
+  }, [refresh]);
   const upload = useUploadManager({ api, currentFolderId: folderId, checksumFile: calculateFileMd5, directUpload: uploadDirectly,
-    directPartUpload: uploadPartDirectly, setError, setNotice, refresh, successDismissMs: 8_000 });
+    directPartUpload: uploadPartDirectly, setError, setNotice, refresh: refreshAfterUpload, successDismissMs: 8_000 });
 
   useEffect(() => {
     const back = () => { setView(driveView()); setPath([]); setQuery(""); setDraftQuery(""); setDetails(null); setMenu(null); };
@@ -298,7 +317,8 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
     const request = new AbortController();
     pageRequest.current = request;
     const signal = request.signal;
-    setLoading(true); setMore(false); setError(null);
+    uploadRefreshPending.current = false;
+    setLoading(true); setMore(false); setMoreFailed(false); setError(null);
     async function load(): Promise<Page> {
       if (view === "favorites") {
         const response: FavoritesResponse = await api.listFavorites(signal);
@@ -386,12 +406,14 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
     const signal = pageRequest.current?.signal;
     if (!signal || signal.aborted || (!page.driveCursor && !page.nextCursor) || moreRequest.current === signal) return;
     moreRequest.current = signal;
-    setMore(true); setError(null);
+    setMore(true); setMoreFailed(false); setError(null);
     try {
       const [personal, shared] = await Promise.all([
         page.driveCursor && api.searchDriveEntries ? api.searchDriveEntries(query, signal, page.driveCursor) : null,
         page.library && page.nextCursor ? readShared(page.library, query, page.nextCursor, signal) : null,
       ]);
+      if ((personal?.nextCursor && personal.nextCursor === page.driveCursor) ||
+          (shared?.nextCursor && shared.nextCursor === page.nextCursor)) throw new Error("Repeated page cursor");
       const rows: DriveRow[] = [
         ...(personal?.folders ?? []).map(item => ({ kind: "folder" as const, item, ancestors: item.ancestors })),
         ...(personal?.files ?? []).map(fileRow),
@@ -402,9 +424,36 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
         return { ...current, driveCursor: personal?.nextCursor ?? null, nextCursor: shared?.nextCursor ?? null,
           rows: [...current.rows, ...rows.filter(row => { const key = rowKey(row); if (ids.has(key)) return false; ids.add(key); return true; })] };
       });
-    } catch (caught) { if (!signal.aborted) setError(caught); }
+    } catch (caught) { if (!signal.aborted) { setMoreFailed(true); setError(caught); } }
     finally { if (moreRequest.current === signal) moreRequest.current = null; if (!signal.aborted) setMore(false); }
   }
+
+  const continueList = useEffectEvent(() => {
+    if (!loading && !more && !moreFailed) void loadMore();
+  });
+  useEffect(() => {
+    const end = pageEnd.current;
+    if (!end || loading || more || moreFailed || (!page.driveCursor && !page.nextCursor)) return;
+    let active = true;
+    if (typeof IntersectionObserver === "function") {
+      const observer = new IntersectionObserver(entries => {
+        if (active && entries.some(entry => entry.isIntersecting)) continueList();
+      }, { rootMargin: "0px 0px 720px 0px" });
+      observer.observe(end);
+      return () => { active = false; observer.disconnect(); };
+    }
+    const check = () => {
+      if (active && end.getBoundingClientRect().top <= window.innerHeight + 720) continueList();
+    };
+    window.addEventListener("scroll", check, { passive: true });
+    window.addEventListener("resize", check);
+    if (end.getClientRects().length) check();
+    return () => {
+      active = false;
+      window.removeEventListener("scroll", check);
+      window.removeEventListener("resize", check);
+    };
+  }, [loading, more, moreFailed, page.driveCursor, page.nextCursor]);
 
   useEffect(() => {
     if (!transfers) return;
@@ -932,7 +981,10 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
         })}</tbody></table></div>
         {loading && <p className="drive-empty" role="status">{zh ? "正在加载文件…" : "Loading files…"}</p>}
         {!loading && error == null && page.rows.length === 0 && <p className="drive-empty">{query ? (zh ? "没有匹配的文件" : "No matching files") : (zh ? "这里还没有文件" : "No files here yet")}</p>}
-        {(page.driveCursor || page.nextCursor) && <button type="button" className="drive-more" onClick={() => { void loadMore(); }} disabled={more}>{more ? (zh ? "正在加载…" : "Loading…") : (zh ? "加载更多" : "Load more")}</button>}
+        {(page.driveCursor || page.nextCursor) && <div ref={pageEnd} className="drive-page-end" role="status">
+          {more ? (zh ? "正在加载…" : "Loading…") : moreFailed &&
+            <button type="button" onClick={() => void loadMore()}>{zh ? "加载失败，重试" : "Retry loading files"}</button>}
+        </div>}
       </main>
       {details && <Properties row={details} trigger={actionTrigger.current} onClose={() => setDetails(null)} />}
     </div>

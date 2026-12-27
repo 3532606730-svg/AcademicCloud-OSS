@@ -104,7 +104,7 @@ h2 { font-size: 1.18rem; }
 .drive-empty { padding: 2.5rem 0; text-align: center; color: var(--drive-muted); }
 .drive-message, .drive-transfers { margin: .7rem 0; padding: .65rem .8rem; border: 1px solid var(--drive-line); border-radius: 8px; }
 .drive-error { color: var(--drive-error); }
-.drive-more { display: block; margin: .75rem auto; }
+.drive-page-end { min-height: 1px; margin: .75rem auto; text-align: center; color: var(--drive-muted); }
 .drive-properties { flex: 0 0 17rem; overflow-wrap: anywhere; border-inline-start: 1px solid var(--drive-line); }
 .drive-properties dt, .drive-dialog dt { color: var(--drive-muted); }
 .drive-properties dd, .drive-dialog dd { margin: .2rem 0 .85rem; }
