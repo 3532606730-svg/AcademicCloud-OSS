@@ -1,6 +1,26 @@
 export const DERIVED_COMPUTE_JOB_KINDS = ["metadata_suggestion"] as const;
 export type DerivedComputeJobKind = (typeof DERIVED_COMPUTE_JOB_KINDS)[number];
 
+/** Optional, local-pull-only hint. No private readings, corrections or raw page images. */
+export const CATALOGUE_WINDOW = Object.freeze({ firstPages: 15, lastPages: 5 });
+export function cataloguePageIndices(pageCount: number): number[] {
+  const indices: number[] = [];
+  for (let i = 1; i <= Math.min(pageCount, CATALOGUE_WINDOW.firstPages); i++) indices.push(i);
+  for (let i = Math.max(indices.length + 1, pageCount - CATALOGUE_WINDOW.lastPages + 1); i <= pageCount; i++) indices.push(i);
+  return indices;
+}
+export const CATALOGUE_PAGE_LIMITS = Object.freeze({
+  maxPageTextCharacters: 16_384, maxTotalTextCharacters: 262_144,
+  maxTotalOcrOutputCharacters: 65_536, minimumOcrConfidence: 55,
+});
+export interface CataloguePageCache {
+  pageCount: number;
+  pages: Array<{ pageIndex: number; text: string } & (
+    { evidenceOrigin: "native_text" } |
+    { evidenceOrigin: "ocr"; ocrEngine: string; ocrConfidence: number }
+  )>;
+}
+
 export const DERIVED_COMPUTE_JOB_STATES = ["queued", "running", "succeeded", "failed"] as const;
 export type DerivedComputeJobState = (typeof DERIVED_COMPUTE_JOB_STATES)[number];
 

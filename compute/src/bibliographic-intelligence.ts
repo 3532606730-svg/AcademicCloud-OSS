@@ -173,6 +173,8 @@ export interface LlamaReasonerConfig {
   executablePath: string;
   modelPath: string;
   gpuLayers: number;
+  /** Explicit per-host capacity, independent of PDF pipeline concurrency. */
+  parallel?: number;
 }
 
 export function parseLlamaChatCompletionResponse(bytes: Uint8Array): unknown {
@@ -215,6 +217,11 @@ function boundedGpuLayers(value: string | undefined): number {
   return result;
 }
 
+function boundedParallel(value: string): number {
+  if (!/^[1-8]$/u.test(value)) throw new Error("BIBLIOGRAPHY_LLAMA_PARALLEL is invalid");
+  return Number(value);
+}
+
 export function loadLlamaReasonerConfig(environment: NodeJS.ProcessEnv = process.env): LlamaReasonerConfig {
   const production = environment.NODE_ENV === "production";
   const releaseExecutable = fileURLToPath(new URL("../../runtime/llama/bin/llama-server", import.meta.url));
@@ -229,6 +236,7 @@ export function loadLlamaReasonerConfig(environment: NodeJS.ProcessEnv = process
     executablePath: boundedPath("BIBLIOGRAPHY_LLAMA_SERVER_PATH", production ? releaseExecutable : environment.BIBLIOGRAPHY_LLAMA_SERVER_PATH, "llama-server"),
     modelPath: boundedPath("BIBLIOGRAPHY_NUEXTRACT_MODEL_PATH", production ? NUEXTRACT_SHARED_MODEL_PATH : environment.BIBLIOGRAPHY_NUEXTRACT_MODEL_PATH, NUEXTRACT_REASONING_MODEL.filename),
     gpuLayers: boundedGpuLayers(environment.BIBLIOGRAPHY_LLAMA_GPU_LAYERS),
+    parallel: boundedParallel(environment.BIBLIOGRAPHY_LLAMA_PARALLEL?.trim() || "1"),
   };
 }
 
@@ -249,7 +257,8 @@ function boundedAbort(timeoutMilliseconds: number, parent?: AbortSignal): { sign
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMilliseconds);
   const onAbort = (): void => controller.abort();
-  parent?.addEventListener("abort", onAbort, { once: true });
+  if (parent?.aborted) onAbort();
+  else parent?.addEventListener("abort", onAbort, { once: true });
   return {
     signal: controller.signal,
     dispose: () => {
@@ -993,21 +1002,57 @@ function normalizeSparseCanonical(value: unknown): unknown {
   };
 }
 
+// Read startup diagnostics only. Never forward native text or accept a
+// suffix of an oversized line, even when stderr is split across chunks.
+function observeGpuOffload(stderr: NodeJS.ReadableStream): () => void {
+  let pending = "", oversized = false;
+  const stop = () => {
+    stderr.off("data", read);
+    pending = "";
+    stderr.resume();
+  };
+  const read = (chunk: Buffer) => {
+    const text = chunk.toString("latin1");
+    for (let start = 0; start < text.length;) {
+      const newline = text.indexOf("\n", start);
+      const end = newline < 0 ? text.length : newline;
+      if (pending.length + end - start > 128) oversized = true;
+      if (!oversized) pending += text.slice(start, end);
+      if (newline < 0) return;
+      const match = !oversized && /^(?:llm_)?load_tensors: offloaded (0|[1-9][0-9]{0,2})\/([1-9][0-9]{0,2}) layers to GPU\r?$/u.exec(pending);
+      pending = "";
+      oversized = false;
+      start = newline + 1;
+      if (!match) continue;
+      const offloadedLayers = Number(match[1]), totalLayers = Number(match[2]);
+      if (offloadedLayers > totalLayers) continue;
+      stop();
+      process.stdout.write(`${JSON.stringify({ event: "compute.catalogue.gpu_offload", offloadedLayers, totalLayers })}\n`);
+      return;
+    }
+  };
+  stderr.on("data", read);
+  return stop;
+}
+
 interface LlamaServerProcess {
   origin: string;
   child: ReturnType<typeof spawn>;
-  exited: Promise<void>;
+  exited: AbortSignal;
   closed: Promise<void>;
   retiring: boolean;
+  active: number;
+  queue: Set<() => void>;
 }
 
 export class LlamaServerBibliographicReasoner implements BibliographicReasoner {
-  readonly #config: LlamaReasonerConfig;
+  readonly #config: Required<LlamaReasonerConfig>;
   #server: LlamaServerProcess | undefined;
+  #starting: { ready: Promise<LlamaServerProcess>; controller: AbortController; waiting: number } | undefined;
   #closing: Promise<void> | undefined;
 
   constructor(config: LlamaReasonerConfig = loadLlamaReasonerConfig()) {
-    this.#config = config;
+    this.#config = { ...config, parallel: boundedParallel(String(config.parallel ?? 1)) };
   }
 
   async infer(prompt: string, signal?: AbortSignal): Promise<unknown> {
@@ -1032,6 +1077,26 @@ export class LlamaServerBibliographicReasoner implements BibliographicReasoner {
     );
   }
 
+  // A slot belongs to one process generation. A shutdown must reject its
+  // waiters, never cause a queued request to start a replacement process.
+  #acquireSlot(server: LlamaServerProcess, signal?: AbortSignal): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const resume = () => {
+        server.queue.delete(resume);
+        signal?.removeEventListener("abort", resume);
+        if (signal?.aborted) reject(new BibliographicIntelligenceError("reasoner_timeout"));
+        else if (server.retiring) reject(new BibliographicIntelligenceError("reasoner_unavailable", "server_exited"));
+        else {
+          server.active++;
+          resolve();
+        }
+      };
+      if (signal?.aborted || server.retiring || server.active < this.#config.parallel) return resume();
+      server.queue.add(resume);
+      signal?.addEventListener("abort", resume, { once: true });
+    });
+  }
+
   async #complete(
     prompt: string,
     task: NuExtractTask,
@@ -1039,9 +1104,17 @@ export class LlamaServerBibliographicReasoner implements BibliographicReasoner {
     signal?: AbortSignal,
   ): Promise<unknown> {
     const server = await this.#ensureServer(signal);
+    await this.#acquireSlot(server, signal);
     try {
+      if (signal?.aborted) throw new BibliographicIntelligenceError("reasoner_timeout");
+      if (server.retiring) throw new BibliographicIntelligenceError("reasoner_unavailable", "server_exited");
       const inference = boundedAbort(SERVER_INFERENCE_TIMEOUT_MILLISECONDS, signal);
-      let response: Response;
+      // Remove the listener on completion. Racing every request against a
+      // single long-lived exit promise retains callbacks until process exit.
+      const exit = Promise.withResolvers<null>();
+      const onExit = () => exit.resolve(null);
+      server.exited.addEventListener("abort", onExit, { once: true });
+      let bytes: ArrayBuffer;
       try {
         const outcome = await Promise.race([
           fetch(`${server.origin}/v1/chat/completions`, {
@@ -1049,27 +1122,27 @@ export class LlamaServerBibliographicReasoner implements BibliographicReasoner {
             headers: { "content-type": "application/json" },
             signal: inference.signal,
             body: JSON.stringify(buildNuExtractChatCompletionRequest(prompt, task, maxTokens)),
+          }).then(async response => {
+            if (!response.ok) throw new BibliographicIntelligenceError("reasoner_unavailable", "http_non_ok");
+            return response.arrayBuffer();
           }),
-          server.exited.then(() => null),
+          exit.promise,
         ]);
         if (outcome === null) throw new BibliographicIntelligenceError("reasoner_unavailable", "server_exited");
-        response = outcome;
+        bytes = outcome;
       } catch (error: unknown) {
+        // A disconnected request must not terminate another document's slot.
+        if (server.active === 1 && !server.queue.size) this.#invalidateServer(server);
         if (inference.signal.aborted) {
-          this.#invalidateServer(server);
           throw new BibliographicIntelligenceError("reasoner_timeout");
         }
         if (error instanceof BibliographicIntelligenceError) throw error;
-        this.#invalidateServer(server);
         throw new BibliographicIntelligenceError("reasoner_unavailable", "request_failed");
       } finally {
+        server.exited.removeEventListener("abort", onExit);
         inference.dispose();
       }
-      if (!response.ok) {
-        this.#invalidateServer(server);
-        throw new BibliographicIntelligenceError("reasoner_unavailable", "http_non_ok");
-      }
-      const native = parseLlamaChatCompletionResponse(new Uint8Array(await response.arrayBuffer()));
+      const native = parseLlamaChatCompletionResponse(new Uint8Array(bytes));
       if (task === "pages") return adaptNuExtractPageClassResponse(native);
       return task === "bibliography"
         ? adaptNuExtractBibliographyResponse(native, prompt)
@@ -1077,6 +1150,9 @@ export class LlamaServerBibliographicReasoner implements BibliographicReasoner {
     } catch (error: unknown) {
       if (error instanceof BibliographicIntelligenceError) throw error;
       throw new BibliographicIntelligenceError("reasoner_unavailable");
+    } finally {
+      server.active--;
+      server.queue.values().next().value?.();
     }
   }
 
@@ -1087,7 +1163,10 @@ export class LlamaServerBibliographicReasoner implements BibliographicReasoner {
   async close(): Promise<void> {
     if (this.#closing) return this.#closing;
     const server = this.#server;
-    if (!server) return;
+    if (!server) {
+      this.#starting?.controller.abort();
+      return;
+    }
     this.#invalidateServer(server);
     const closing = server.closed;
     this.#closing = closing;
@@ -1099,6 +1178,7 @@ export class LlamaServerBibliographicReasoner implements BibliographicReasoner {
     // A kill request does not acknowledge native cleanup. Keep the retiring
     // child visible to close()/restart until Node has observed its closure.
     server.retiring = true;
+    for (const resume of server.queue) resume();
     server.child.kill("SIGKILL");
   }
 
@@ -1106,32 +1186,66 @@ export class LlamaServerBibliographicReasoner implements BibliographicReasoner {
     if (this.#closing) await this.#closing;
     if (this.#server?.retiring) await this.#server.closed;
     if (signal?.aborted) throw new BibliographicIntelligenceError("reasoner_timeout");
-    if (this.#server) return this.#server;
+    // Port allocation and the health check are both asynchronous. Share their
+    // result, never just the child handle of a still-loading model.
+    if (!this.#starting) {
+      if (this.#server) return this.#server;
+      const controller = new AbortController();
+      const ready = this.#startServer(controller.signal).finally(() => { this.#starting = undefined; });
+      this.#starting = { ready, controller, waiting: 0 };
+    }
+    const startup = this.#starting;
+    startup.waiting++;
+    const cancelled = Promise.withResolvers<never>();
+    const cancel = () => cancelled.reject(new BibliographicIntelligenceError("reasoner_timeout"));
+    signal?.addEventListener("abort", cancel, { once: true });
+    try {
+      return await Promise.race([startup.ready, cancelled.promise]);
+    } finally {
+      signal?.removeEventListener("abort", cancel);
+      if (--startup.waiting === 0 && this.#starting === startup) startup.controller.abort();
+    }
+  }
+
+  async #startServer(signal: AbortSignal): Promise<LlamaServerProcess> {
     const port = await allocatePort();
+    if (signal.aborted) throw new BibliographicIntelligenceError("reasoner_timeout");
+    const parallel = this.#config.parallel;
     const origin = `http://127.0.0.1:${port}`;
+    const observeOffload = process.env.NODE_ENV === "production";
     const child = spawn(this.#config.executablePath, [
       "--model", this.#config.modelPath,
       "--host", "127.0.0.1",
       "--port", String(port),
-      "--ctx-size", String(NUEXTRACT_CONTEXT_TOKENS),
+      // llama-server divides the total KV context among its parallel slots.
+      "--ctx-size", String(NUEXTRACT_CONTEXT_TOKENS * parallel),
       "--threads", "2",
-      "--parallel", "1",
+      "--parallel", String(parallel),
+      ...(parallel > 1 ? ["--cont-batching"] : []),
       "--gpu-layers", String(this.#config.gpuLayers),
       "--reasoning", NUEXTRACT_REASONING_MODE,
       "--no-webui",
-      "--log-disable",
+      ...(observeOffload ? ["--no-log-prefix", "--no-log-timestamps", "-lv", "4"] : ["--log-disable"]),
     ], { shell: false, stdio: ["ignore", "ignore", "pipe"], windowsHide: true, env: { PATH: process.env.PATH, LANG: "C.UTF-8", LC_ALL: "C.UTF-8" } });
-    child.stderr?.on("data", () => undefined);
+    const stopObserving = observeOffload ? observeGpuOffload(child.stderr) : undefined;
+    if (!observeOffload) child.stderr.resume();
+    const exit = new AbortController();
     const exited = new Promise<void>((resolve) => {
-      child.once("exit", () => { server.retiring = true; resolve(); });
+      const stopped = () => {
+        server.retiring = true;
+        for (const resume of server.queue) resume();
+        exit.abort();
+        resolve();
+      };
+      child.once("exit", stopped);
       // Spawn failures emit error/close without necessarily emitting exit.
-      child.once("close", () => resolve());
+      child.once("close", stopped);
     });
     const closed = new Promise<void>((resolve) => child.once("close", () => {
       if (this.#server === server) this.#server = undefined;
       resolve();
     }));
-    const server: LlamaServerProcess = { origin, child, exited, closed, retiring: false };
+    const server: LlamaServerProcess = { origin, child, exited: exit.signal, closed, retiring: false, active: 0, queue: new Set() };
     this.#server = server;
     child.once("error", () => this.#invalidateServer(server));
     const startup = boundedAbort(SERVER_START_TIMEOUT_MILLISECONDS, signal);
@@ -1148,6 +1262,7 @@ export class LlamaServerBibliographicReasoner implements BibliographicReasoner {
     } finally {
       // The child may exit before /health resolves. Stop the losing poll even
       // when the startup deadline is cleared and the parent is still live.
+      stopObserving?.();
       health.abort();
       startup.dispose();
     }

@@ -1,3 +1,4 @@
+import { pipelineCapacity, runCataloguePipeline, type CataloguePipeline } from "./catalogue-pipeline.js";
 import { BibliographicIntelligenceError, loadLlamaReasonerConfig, type BibliographicReasoner } from "./bibliographic-intelligence.js";
 import { access, constants, stat } from "node:fs/promises";
 import type { BoundedPdfTextSource } from "./suggestion.js";
@@ -136,6 +137,7 @@ export class DemandDrivenComputeRuntimePool {
   readonly #idleTtlMilliseconds: number;
   readonly #onEvent: ((event: { event: string }) => void) | undefined;
   #runtime: ComputeWorkerRuntime | undefined;
+  #users = 0;
   #idleTimer: ReturnType<typeof setTimeout> | undefined;
   #unloading: Promise<void> | undefined;
 
@@ -157,11 +159,12 @@ export class DemandDrivenComputeRuntimePool {
     const reused = this.#runtime !== undefined;
     const runtime = this.#runtime ?? this.#factory();
     this.#runtime = runtime;
+    this.#users++;
     this.#onEvent?.({ event: reused ? "compute.runtime.reused" : "compute.runtime.started" });
     try {
       return await operation(runtime);
     } finally {
-      if (this.#runtime === runtime) {
+      if (--this.#users===0 && this.#runtime === runtime) {
         this.#idleTimer = setTimeout(() => {
           void this.#unload("compute.runtime.idle_unloaded").catch(() => {
             this.#onEvent?.({ event: "compute.runtime.idle_unload_failed" });
@@ -562,6 +565,7 @@ export async function runLocalPullIteration(
     inspector?: BoundedPdfTextSource;
     reasoner?: BibliographicReasoner;
     signal?: AbortSignal;
+    pipeline?: CataloguePipeline;
     /** Preserve native text and shared OCR when catalogue dispatch is suspended. */
     skipCatalogue?: boolean;
     /** Test-only: production always uses the Core-issued heartbeat interval. */
@@ -577,14 +581,26 @@ export async function runLocalPullIteration(
 ): Promise<ComputeWorkerOutcome | null> {
   if (config.mode === "PAUSED") return null;
   const guard = options.nativeResourceGuard ?? await loadNativeResourceGuard();
-  if (!guard) return withTextWork(config, options.skipCatalogue ? null : await runUnlockedLocalPullIteration(config, options), options);
+  const catalogue = async (signal?:AbortSignal) => {
+    if (options.skipCatalogue) return null;
+    const pull={...options,...(signal && {signal})};
+    if (!options.pipeline) return runUnlockedLocalPullIteration(guard ? {...config,waitMilliseconds:0} : config,pull);
+    let first=true;
+    return runCataloguePipeline(options.pipeline, claimed=>{
+      const waitMilliseconds=!guard && first ? config.waitMilliseconds : 0;
+      const selected=first ? pull : {...pull,onEngineReady:undefined};
+      first=false;
+      return runUnlockedLocalPullIteration({...config,waitMilliseconds},{...selected,claimed});
+    },signal);
+  };
+  if (!guard) return withTextWork(config, await catalogue(options.signal), options);
   const lease = await guard.acquire(options.signal);
   if (!lease) return null; // Never claim a Catalog job while another participant owns native resources.
   try {
     // A shared native lease must not be held during an idle long poll.
     // The guarded worker uses immediate pulls and waits after releasing it.
     const signal = options.signal ? AbortSignal.any([options.signal, lease.signal]) : lease.signal;
-    return await withTextWork(config, options.skipCatalogue ? null : await runUnlockedLocalPullIteration({ ...config, waitMilliseconds: 0 }, { ...options, signal }),
+    return await withTextWork(config, await catalogue(signal),
       { ...options, signal });
   } finally {
     // The configured guard replaces idle warmth with explicit release safety.
@@ -594,7 +610,7 @@ export async function runLocalPullIteration(
   }
 }
 
-/** Catalogue, native text, then shared OCR: one job per guarded iteration. */
+/** After a drained catalogue window, allow native text or shared OCR on an empty pull. */
 async function withTextWork(
   config: LocalPullWorkerConfig,
   outcome: ComputeWorkerOutcome | null,
@@ -623,7 +639,8 @@ async function runUnlockedLocalPullIteration(
     leaseKeeperMode?: "process" | "inline";
     networkTimeouts?: Partial<LocalPullNetworkTimeouts>;
     runtimePool?: DemandDrivenComputeRuntimePool;
-    onEngineReady?: () => void;
+    claimed?: () => void;
+    onEngineReady?: (() => void) | undefined;
   },
 ): Promise<ComputeWorkerOutcome | null> {
   if (config.mode === "PAUSED") return null;
@@ -674,6 +691,7 @@ async function runUnlockedLocalPullIteration(
   try {
     await leaseKeeper.ready;
     await leaseKeeper.assertActive();
+    options.claimed?.();
     const execute = (runtime?: ComputeWorkerRuntime): Promise<ComputeWorkerOutcome> => runComputeWorker({
       coreBaseUrl: config.coreBaseUrl,
       jobId: claim.job.id,
@@ -794,6 +812,28 @@ export async function runLocalPullWorker(
     engineFailures += 1;
     options.onEvent?.({ event: "compute.catalogue.engine_unavailable" });
   };
+  let broken=false;
+  const reportCompletion=(outcome:ComputeWorkerOutcome)=>{
+      options.onEvent?.({
+        event: "compute.local_pull.completed",
+        jobId: outcome.result.jobId,
+        attemptId: outcome.result.attemptId,
+        state: outcome.result.state,
+        // Project only the worker's controlled diagnostic fields. Never
+        // log the error object, source authorization, or extracted text.
+        ...(outcome.failureDiagnostic === undefined ? {} : { failureDiagnostic: {
+          code: outcome.failureDiagnostic.code,
+          stage: outcome.failureDiagnostic.stage,
+          ...(outcome.failureDiagnostic.detail === undefined ? {} : { detail: outcome.failureDiagnostic.detail }),
+          ...(outcome.failureDiagnostic.rangeRequests === undefined ? {} : { rangeRequests: outcome.failureDiagnostic.rangeRequests }),
+          ...(outcome.failureDiagnostic.rangeBytes === undefined ? {} : { rangeBytes: outcome.failureDiagnostic.rangeBytes }),
+        } }),
+      });
+    const startFailed=outcome.failureDiagnostic?.detail==="server_start_failed";
+    if (startFailed && !engineFailures) engineFailed();
+    if (startFailed || (outcome.result.state==="failed" && outcome.result.errorCode==="compute_internal_error")) broken=true;
+  };
+  const pipeline=checkFiles ? {capacity:pipelineCapacity(),completed:reportCompletion} : undefined;
   let failures = 0, reported = { detail: "", at: 0 };
   try {
     while (!options.signal?.aborted) {
@@ -820,7 +860,9 @@ export async function runLocalPullWorker(
           await delay(2_000, options.signal);
           continue;
         }
+        broken=false;
         const outcome = await runLocalPullIteration(config, {
+          ...(pipeline && {pipeline}),
           skipCatalogue,
           ...(options.fetchImplementation === undefined ? {} : { fetchImplementation: options.fetchImplementation }),
           ...(options.signal === undefined ? {} : { signal: options.signal }),
@@ -836,28 +878,10 @@ export async function runLocalPullWorker(
         failures = 0;
         reported = { detail: "", at: 0 };
         if (outcome) {
-          options.onEvent?.({
-            event: "compute.local_pull.completed",
-            jobId: outcome.result.jobId,
-            attemptId: outcome.result.attemptId,
-            state: outcome.result.state,
-            // Project only the worker's controlled diagnostic fields. Never
-            // log the error object, source authorization, or extracted text.
-            ...(outcome.failureDiagnostic === undefined ? {} : { failureDiagnostic: {
-              code: outcome.failureDiagnostic.code,
-              stage: outcome.failureDiagnostic.stage,
-              ...(outcome.failureDiagnostic.detail === undefined ? {} : { detail: outcome.failureDiagnostic.detail }),
-              ...(outcome.failureDiagnostic.rangeRequests === undefined ? {} : { rangeRequests: outcome.failureDiagnostic.rangeRequests }),
-              ...(outcome.failureDiagnostic.rangeBytes === undefined ? {} : { rangeBytes: outcome.failureDiagnostic.rangeBytes }),
-            } }),
-          });
-          // A failed native startup can drain the entire queue. Claim nothing
-          // more until the engine starts, without stopping independent text jobs.
-          const startFailed = outcome.failureDiagnostic?.detail === "server_start_failed";
-          if (startFailed) engineFailed();
-          if (startFailed || (outcome.result.state === "failed" && outcome.result.errorCode === "compute_internal_error")) {
-            await runtimePool.invalidate();
-          }
+          if (!pipeline) reportCompletion(outcome);
+          if (broken) await runtimePool.invalidate();
+          // An immediate reacquire would starve a waiting OCR worker.
+          if (pipeline && nativeResourceGuard) await delay(250,options.signal);
         } else if (nativeResourceGuard || skipCatalogue) {
           await delay(2_000, options.signal);
         }

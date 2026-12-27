@@ -1,5 +1,10 @@
 import type { CatalogBatchChange, CatalogBatchHistoryItem, CatalogBatchHistoryPage, CatalogBatchHistoryRepository, CataloguingStatus, CataloguingProgress, CataloguingOutcomes } from "../../catalog-batch/history.js";
 import type { SqliteDatabase } from "./database.js";
+import { readPhaseTiming } from "../../catalog-batch/phase-timing.js";
+
+const timed = "j.state='succeeded' AND j.finished_at > j.started_at";
+const startMs = "round(unixepoch(j.started_at, 'subsec') * 1000)";
+const finishMs = "round(unixepoch(j.finished_at, 'subsec') * 1000)";
 
 // Bind to the exact job result, never the latest suggestion for that file.
 const evidence = `LEFT JOIN scholarly_metadata_suggestion_runs rj ON j.state='succeeded' AND rj.id=j.result_ref
@@ -45,18 +50,34 @@ export class SqliteCatalogBatchHistory implements CatalogBatchHistoryRepository 
     if (!batchIds.length) return byBatch;
     const totals = `count(*) FILTER (WHERE j.state='queued') AS queued, count(*) FILTER (WHERE j.state='running') AS running,
         count(*) FILTER (WHERE j.state='succeeded') AS succeeded,
+        count(*) FILTER (WHERE ${timed}) AS samples,
+        min(${startMs}) FILTER (WHERE ${timed}) AS firstStart,
+        max(${finishMs}) FILTER (WHERE ${timed}) AS lastFinish,
+        avg(${finishMs} - ${startMs}) FILTER (WHERE ${timed}) AS averageMs,
         ${outcomeTotals},
         count(*) FILTER (WHERE j.state='failed') AS failed,
         count(*) FILTER (WHERE j.state='failed' AND j.error_code='compute_authorization_changed' AND j.finished_at=owner.stopped_at) AS stopped`;
     type Counts = {id:string; queued:number; running:number; succeeded:number; failed:number; stopped:number;
+      samples:number; firstStart:number|null; lastFinish:number|null; averageMs:number|null;
       autoApplied:number; suggestions:number; noBibliography:number};
-    function summarize(row: Counts, dispatched?: number): CataloguingProgress {
+    function summarize(row: Counts, dispatched: number, stagesMs?: Record<string, number>): CataloguingProgress {
       const { queued, running, succeeded, failed, stopped } = row;
-      const detached = dispatched === undefined ? 0 : Math.max(0, dispatched - queued - running - succeeded - failed);
+      const detached = Math.max(0, dispatched - queued - running - succeeded - failed);
+      const { samples, firstStart, lastFinish, averageMs } = row;
+      const timing: NonNullable<CataloguingProgress["timing"]> = {};
+      if (stagesMs && succeeded) timing.stagesMs = stagesMs;
+      if (samples && firstStart !== null && lastFinish !== null && lastFinish > firstStart && averageMs !== null) {
+        // Parallel attempts overlap: extrapolate from wall time, not summed task durations.
+        const interval = (lastFinish - firstStart) / samples;
+        timing.averageMs = averageMs;
+        timing.perMinute = 60_000 / interval;
+        if (queued + running) timing.remainingMs = Math.ceil((queued + running) * interval);
+      }
       return { queued, running, succeeded, failed: failed - stopped, stopped, detached,
+        ...(Object.keys(timing).length > 0 && { timing }),
         ...(succeeded > 0 && { outcomes: outcomes(row, succeeded) }) };
     }
-    const rows = this.database.prepare<[string, string, string], Counts & {dispatched:number; active:number; previous:string|null}>(`SELECT b.batch_id AS id,
+    const rows = this.database.prepare<[string, string, string], Counts & {sequence:number; dispatched:number; active:number; previous:string|null}>(`SELECT b.batch_id AS id, b.sequence,
         coalesce(json_extract(r.counts_json,'$.queued') + json_extract(r.counts_json,'$.retried'),0) AS dispatched,
         json_extract(r.counts_json,'$.active') AS active, json_extract(r.counts_json,'$.previousOutcomes') AS previous, ${totals}
       FROM catalog_history_batches b
@@ -72,7 +93,8 @@ export class SqliteCatalogBatchHistory implements CatalogBatchHistoryRepository 
       if (row.previous) byBatch.set(id, { previousOutcomes: JSON.parse(row.previous) as CataloguingOutcomes });
       if (!dispatched && !attached) continue;
       // A later retry belongs to its new batch. Never attribute its result to this request.
-      byBatch.set(id, { ...byBatch.get(id), progress: summarize(row, dispatched) });
+      byBatch.set(id, { ...byBatch.get(id), progress: summarize(row, dispatched,
+        succeeded ? readPhaseTiming(this.database, row.sequence) : undefined) });
     }
     const followed = rows.filter(row => row.active > 0).map(row => row.id);
     if (followed.length) {

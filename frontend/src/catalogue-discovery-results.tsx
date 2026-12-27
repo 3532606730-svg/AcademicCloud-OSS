@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import type { LibraryTextBatch } from "../../backend/src/retrieval/library-text-processing.ts";
 import type { AcademicCloudApi, CatalogueDiscoveryPage, CataloguingQueueResult } from "./api.ts";
 import { useLanguage } from "./i18n-react.tsx";
+import { CataloguingTiming } from "./cataloguing-timing.tsx";
 import { cataloguingOutcomeText, cataloguingProgressText, scheduleBatchRefresh } from "./batch-catalog-history.tsx";
 
 type Filter = CataloguingQueueResult["filter"];
@@ -163,7 +164,11 @@ export function LibraryBatchProgress({api, libraryId, batchId, initial, kind = "
     setBatch(undefined); setFailed(false); setRetry(value => value + 1);
   }}>{zh ? "刷新进度" : "Refresh progress"}</button></p>;
   if (!batch) return <p role="status">{zh ? "正在核对进度…" : "Checking progress…"}</p>;
-  return <p role="status">{"counts" in batch ? describeOcr(batch, zh) : describeBatch(batch, zh)}</p>;
+  if ("counts" in batch) return <p role="status">{describeOcr(batch, zh)}</p>;
+  return <div role="status">
+    <p>{describeBatch(batch, zh)}</p>
+    <CataloguingTiming batch={batch} zh={zh} estimating={batch.state === "submitted"} />
+  </div>;
 }
 
 /** One request names at most this many editions. */

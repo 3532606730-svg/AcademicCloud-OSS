@@ -225,7 +225,7 @@ export interface CreateAppOptions {
   libraries?: { service: LibraryService };
   resourceRelations?: { service: LibraryResourceRelationService };
   metadata?: { service: CanonicalMetadataService };
-  suggestions?: { service: SuggestionService; queue?:import("../suggestions/cataloguing-queue.js").CataloguingQueuePort; bootstrapSecret?: string | null };
+  suggestions?: { recordTiming?:import("../catalog-batch/phase-timing.js").RecordCatalogueTiming; service: SuggestionService; queue?:import("../suggestions/cataloguing-queue.js").CataloguingQueuePort; bootstrapSecret?: string | null };
   documentText?: { service: DocumentTextService; bootstrapSecret?: string | null };
   documentSearch?: { service: DocumentSearchService;processing?:import("../retrieval/library-text-processing.js").LibraryTextProcessing };
   sharedReaderText?: { service: SharedReaderTextService };

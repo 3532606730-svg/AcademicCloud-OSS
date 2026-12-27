@@ -39,7 +39,14 @@ export function cataloguingQueueTools(store:ResearchAgentStore,queue:Cataloguing
       }
       if (status.libraryId!==library || status.batchId!==expected || start && (status.filter!==filter ||
         status.selectionDigest!==selectionReceipt(selectionJson(selected)).selectionDigest)) throw new ResearchToolError("source_changed");
-      return {ok:true,value:{...status},receiptIds:[],operationReceiptId:start ? status.batchId : null};
+      // Timing is live UI telemetry, not evidence for the conversation receipt.
+      const value = { ...status };
+      for (const key of ["progress", "existing"] as const) {
+        if (!status[key]?.timing) continue;
+        const { timing, ...counts } = status[key];
+        value[key] = counts;
+      }
+      return {ok:true,value,receiptIds:[],operationReceiptId:start ? status.batchId : null};
     }
     return {definition:{name,version:"library_cataloguing_v1",effect:start?"write":"read",replay:start?"core_operation_receipt":"reauthorize_read",
       requiredPermissions:["library_metadata_manage"],inputSchema:schema,outputSchema:{type:"object"},timeoutMs:15_000,maxOutputBytes:2048,

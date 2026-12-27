@@ -6,6 +6,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import {
   INTELLIGENT_BIBLIOGRAPHY_PIPELINE_VERSION,
   type DerivedComputeDispatcher,
+  type CataloguePageCache,
   type DerivedComputeResult,
   type DerivedMetadataCandidate,
   type IntelligentBibliographyResult,
@@ -308,6 +309,7 @@ export interface SuggestionComputeClaim {
 }
 
 export interface SuggestionLocalPullClaim extends SuggestionComputeClaim {
+  source: SuggestionComputeClaim["source"] & { cachedPages?: CataloguePageCache };
   lease: { expiresAt: string; heartbeatAfterMilliseconds: number };
 }
 
@@ -586,6 +588,7 @@ export class SuggestionService {
   readonly #storage: StorageAdapter;
   readonly #metadata: CanonicalMetadataService;
   readonly #dispatcher: DerivedComputeDispatcher;
+  readonly #cataloguePages: ((file: StoredFile) => CataloguePageCache | undefined) | undefined;
   readonly #coreBaseUrl: string;
   readonly #now: () => Date;
   readonly #createId: () => string;
@@ -603,6 +606,7 @@ export class SuggestionService {
     storage: StorageAdapter;
     metadata: CanonicalMetadataService;
     dispatcher: DerivedComputeDispatcher;
+    cataloguePages?: (file: StoredFile) => CataloguePageCache | undefined;
     coreBaseUrl: string;
     now?: () => Date;
     createId?: () => string;
@@ -612,6 +616,7 @@ export class SuggestionService {
     this.#storage = options.storage;
     this.#metadata = options.metadata;
     this.#dispatcher = options.dispatcher;
+    this.#cataloguePages = options.cataloguePages;
     const core = new URL(options.coreBaseUrl);
     if (core.origin !== options.coreBaseUrl) throw new Error("compute Core URL must be an exact origin");
     this.#coreBaseUrl = options.coreBaseUrl;
@@ -1222,7 +1227,7 @@ export class SuggestionService {
         if (!actor) return null;
         const context = resolveHolding(actor, job.scopeId, job.resourceId, repositories);
         if (!context.canCatalogue || sourceFingerprint(context.file).value !== job.inputVersion) return null;
-        return repositories.derivedJobs.claimLocal(
+        const claimed = repositories.derivedJobs.claimLocal(
           job.id,
           job.activeAttemptId!,
           workerId,
@@ -1232,19 +1237,22 @@ export class SuggestionService {
           claimNow,
           deadline,
         );
+        if (!claimed) return null;
+        return { job: claimed, cachedPages: this.#cataloguePages?.(context.file) };
       });
       if (!claimed) continue;
       return {
-        job: { id: claimed.id, attemptId: claimed.activeAttemptId!, kind: "metadata_suggestion" },
+        job: { id: claimed.job.id, attemptId: claimed.job.activeAttemptId!, kind: "metadata_suggestion" },
         capability: { token, expiresAt: capabilityExpiresAt.toISOString() },
         source: {
+          ...(claimed.cachedPages && { cachedPages: claimed.cachedPages }),
           method: "GET",
           url: download.url,
           sizeBytes: metadata!.sizeBytes,
           mediaType: "application/pdf",
           expiresAt: download.expiresAt.toISOString(),
         },
-        callbackUrl: `${this.#coreBaseUrl}/api/internal/compute/jobs/${encodeURIComponent(claimed.id)}/result`,
+        callbackUrl: `${this.#coreBaseUrl}/api/internal/compute/jobs/${encodeURIComponent(claimed.job.id)}/result`,
         lease: {
           expiresAt: leaseExpiresAt.toISOString(),
           heartbeatAfterMilliseconds: LOCAL_PULL_HEARTBEAT_MILLISECONDS,

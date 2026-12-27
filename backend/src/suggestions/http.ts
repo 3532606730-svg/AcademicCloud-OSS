@@ -108,7 +108,7 @@ function sendSuggestionGenerationError(request: FastifyRequest, reply: FastifyRe
 export async function registerSuggestionHttp(
   app: FastifyInstance,
   service: SuggestionService,
-  options: { bootstrapSecret: string | null; queue?:CataloguingQueuePort } = { bootstrapSecret: null },
+  options: { recordTiming?:import("../catalog-batch/phase-timing.js").RecordCatalogueTiming; bootstrapSecret: string | null; queue?:CataloguingQueuePort } = { bootstrapSecret: null },
 ): Promise<void> {
   const paramsSchema = {
     type: "object",
@@ -560,7 +560,13 @@ export async function registerSuggestionHttp(
       }
       if (result.jobId !== request.params.jobId) return reply.code(409).send({ error: "compute_identity_mismatch" });
       try {
-        return { job: await service.applyComputeResult(result, capability) };
+        const start=performance.now();
+        const job=await service.applyComputeResult(result, capability);
+        if (job.state==="succeeded") {
+          try { options.recordTiming?.(result.jobId,result.attemptId,request.headers["x-ac-catalogue-ms"],performance.now()-start); }
+          catch { /* Optional diagnostics cannot change a committed result. */ }
+        }
+        return {job};
       } catch (error: unknown) {
         if (error instanceof SuggestionError) return sendSuggestionError(reply, error);
         const errorStack = safeErrorStack(error);

@@ -19,6 +19,8 @@ export interface CatalogBatchHistoryRow {
 /** Immutable output at processing time. Acceptance and undo are separate history events. */
 export type CataloguingOutcomes = { suggestions: number; autoApplied: number; noBibliography: number; unverified: number };
 export type CataloguingProgress = {
+  /** Successful attempts only. Throughput spans the first measured start to the last completion. */
+  timing?: { perMinute?: number; averageMs?: number; remainingMs?: number; stagesMs?: Record<string, number> };
   outcomes?: CataloguingOutcomes;
   queued: number; running: number; succeeded: number; failed: number; stopped: number; detached: number;
 };

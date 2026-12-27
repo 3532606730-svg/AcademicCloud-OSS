@@ -46,7 +46,7 @@ export interface ComputeWorkerInput {
 export interface WorkerClaim {
   job: { id: string; attemptId: string; kind: "metadata_suggestion" };
   capability: { token: string; expiresAt: string };
-  source: { method: "GET"; url: string; sizeBytes: number; mediaType: "application/pdf"; expiresAt: string };
+  source: { readonly cachedPages?: unknown; method: "GET"; url: string; sizeBytes: number; mediaType: "application/pdf"; expiresAt: string };
   callbackUrl: string;
 }
 
@@ -89,7 +89,7 @@ export function createDefaultComputeWorkerRuntime(): ComputeWorkerRuntime {
       ? new PaddleOcrSidecarAdapter()
       : new TesseractCliOcrAdapter(),
   );
-  const inspector = new PdfJsFrontMatterInspector(ocrAdapter);
+  const inspector = new PdfJsFrontMatterInspector(ocrAdapter, true);
   const reasoner = process.env.NODE_ENV === "production" ? new LlamaServerBibliographicReasoner() : undefined;
   return {
     inspector,
@@ -172,6 +172,11 @@ export class HttpPdfRangeSource implements PdfRangeSource {
   readonly #requestTimeoutMilliseconds: number;
   #expiresAt: number;
   #renewing: Promise<void> | undefined;
+  readonly cachedPages?: unknown;
+  #reading = 0;
+  #readingSince = 0;
+  #downloadMs = 0;
+  get downloadMs() { return this.#downloadMs; }
   #rangeRequests = 0;
   #rangeBytes = 0;
 
@@ -180,6 +185,7 @@ export class HttpPdfRangeSource implements PdfRangeSource {
     length: number,
     fetchImplementation: typeof fetch = fetch,
     options: {
+      cachedPages?: unknown;
       expiresAt?: string;
       renew?: (signal?: AbortSignal) => Promise<WorkerSourceAuthorization>;
       requestTimeoutMilliseconds?: number;
@@ -189,6 +195,7 @@ export class HttpPdfRangeSource implements PdfRangeSource {
     if (!Number.isSafeInteger(length) || length < 5 || length > SUGGESTION_LIMITS.maxObjectSizeBytes) {
       throw new RangeError("compute source length is invalid");
     }
+    this.cachedPages = options.cachedPages;
     this.#url = url;
     this.length = length;
     this.#fetch = fetchImplementation;
@@ -204,6 +211,13 @@ export class HttpPdfRangeSource implements PdfRangeSource {
   }
 
   async read(begin: number, end: number, signal?: AbortSignal): Promise<Uint8Array> {
+    // PDF.js can request overlapping ranges. Measure their wall-clock union.
+    if (++this.#reading === 1) this.#readingSince = performance.now();
+    try { return await this.#readRange(begin,end,signal); }
+    finally { if (--this.#reading === 0) this.#downloadMs += performance.now() - this.#readingSince; }
+  }
+
+  async #readRange(begin:number,end:number,signal?:AbortSignal):Promise<Uint8Array> {
     if (!Number.isSafeInteger(begin) || begin < 0 || !Number.isSafeInteger(end) || end <= begin
       || end > this.length || end - begin > MAX_HTTP_RANGE_BYTES) {
       throw new RangeError("compute source range is invalid");
@@ -414,8 +428,9 @@ async function postResultWithRetry(
   signal?: AbortSignal,
   timeoutMilliseconds = CORE_REQUEST_TIMEOUT_MILLISECONDS,
   beforeRequest?: () => void | Promise<void>,
+  stages?: string,
 ): Promise<void> {
-  const headers = { authorization: `Bearer ${claim.capability.token}`, "content-type": "application/json" };
+  const headers = { ...(stages && {"x-ac-catalogue-ms":stages}), authorization: `Bearer ${claim.capability.token}`, "content-type": "application/json" };
   let lastError: unknown;
   for (let attempt = 0; attempt <= RESULT_CALLBACK_RETRY_DELAYS_MS.length; attempt += 1) {
     await beforeRequest?.();
@@ -487,8 +502,11 @@ export async function runComputeWorker(
     let sourceAccess: ComputeWorkerOutcome["sourceAccess"];
     let source: HttpPdfRangeSource | undefined;
     let workerStage: ComputeWorkerStage = "pdf_inspection";
+    const inspectionStart = performance.now();
+    let inferenceStart = inspectionStart, inferenceEnd = inspectionStart;
     try {
       source = new HttpPdfRangeSource(claim.source.url, claim.source.sizeBytes, fetchImplementation, {
+        ...(options.claim && process.env.ACADEMICCLOUD_OCR_EMERGENCY_LEGACY !== "1" && {cachedPages:claim.source.cachedPages}),
         expiresAt: claim.source.expiresAt,
         ...(options.sourceAuthorizationRenewal === undefined ? {} : { renew: options.sourceAuthorizationRenewal }),
         requestTimeoutMilliseconds: networkTimeouts.sourceRangeMilliseconds,
@@ -506,7 +524,11 @@ export async function runComputeWorker(
         options.signal,
         reasoner,
         emergencyLegacyOcr,
-        (stage) => { workerStage = stage; },
+        (stage) => {
+          workerStage = stage;
+          if (stage === "bibliographic_reasoning") inferenceStart = performance.now();
+          if (stage === "callback_fitting") inferenceEnd = performance.now();
+        },
         !options.retainRuntime,
       );
       result = { jobId: input.jobId, attemptId: input.attemptId, kind: "metadata_suggestion", state: "succeeded", output };
@@ -549,6 +571,9 @@ export async function runComputeWorker(
         options.signal,
         networkTimeouts.coreRequestMilliseconds,
         options.beforeResultCallback,
+        options.claim && source && result.state === "succeeded"
+          ? [source.downloadMs, inferenceStart - inspectionStart - source.downloadMs, inferenceEnd - inferenceStart]
+              .map(ms => Math.max(0,Math.round(ms))).join(",") : undefined,
       );
     } catch (callbackError: unknown) {
       if (options.signal?.aborted) throw callbackError;

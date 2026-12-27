@@ -5,10 +5,11 @@ import { pathToFileURL } from "node:url";
 import { localPdfAssetOptions } from './local-pdf-assets.js';
 
 import { isUsableBibliographicEvidence } from "./evidence-usability.js";
+import { PADDLE_OCR_ENGINE_ID } from "./paddle-ocr.js";
+import { cataloguePageIndices, type CataloguePageCache } from "@academiccloud/compute-contracts";
 import { OcrError, TesseractCliOcrAdapter, type OcrAdapter, type OcrRecognition } from "./ocr.js";
 import {
   SUGGESTION_LIMITS,
-  SUGGESTION_WINDOW,
   type BoundedPdfTextSource,
   type PdfEmbeddedMetadata,
   type PdfTextInspection,
@@ -114,18 +115,40 @@ function normaliseEmbedded(info: unknown, limits: Readonly<SuggestionLimits>): P
 }
 
 export function selectedPageIndices(pageCount: number, limits: Readonly<SuggestionLimits> = SUGGESTION_LIMITS): number[] {
-  const first = Math.min(SUGGESTION_WINDOW.firstPages, pageCount);
-  const lastStart = Math.max(1, pageCount - SUGGESTION_WINDOW.lastPages + 1);
-  const selected = new Set<number>();
-  for (let index = 1; index <= first; index += 1) selected.add(index);
-  for (let index = lastStart; index <= pageCount; index += 1) selected.add(index);
-  const result = [...selected].sort((left, right) => left - right);
+  const result = cataloguePageIndices(pageCount);
   if (result.length > limits.maxPages) throw new PdfTextInspectionError("limit_exceeded");
   return result;
 }
 
 export function isUsableNativeText(text: string): boolean {
   return isUsableBibliographicEvidence(text, "native_text");
+}
+
+/** Treat cache rows as hints only. A missing, unsupported or weak page falls
+ * through to the normal PDF.js and OCR path without trusting extra fields. */
+function reusablePages(value: unknown, pageCount: number, indices: number[], limits: Readonly<SuggestionLimits>) {
+  const pages = new Map<number, CataloguePageCache["pages"][number]>();
+  const cache = value as Partial<CataloguePageCache> | null;
+  if (cache?.pageCount !== pageCount || !Array.isArray(cache.pages) || cache.pages.length > indices.length) return pages;
+  let previous = 0;
+  for (const row of cache.pages) {
+    if (!row || !indices.includes(row.pageIndex) || row.pageIndex <= previous) {
+      pages.clear();
+      return pages;
+    }
+    previous = row.pageIndex;
+    const { pageIndex, text } = row;
+    if (typeof text !== "string" || text.length > limits.maxPageTextCharacters) continue;
+    if (row.evidenceOrigin === "native_text" && pageIndex !== 1 && isUsableNativeText(text)) {
+      // The first page needs actual byline positions, which the text index omits.
+      pages.set(pageIndex, { pageIndex, text, evidenceOrigin: "native_text" });
+    } else if (row.evidenceOrigin === "ocr" && row.ocrEngine === PADDLE_OCR_ENGINE_ID
+      && Number.isInteger(row.ocrConfidence) && row.ocrConfidence >= limits.minimumOcrConfidence && row.ocrConfidence <= 100
+      && text.length <= limits.maxOcrOutputCharactersPerPage && isUsableBibliographicEvidence(text, "ocr", row)) {
+      pages.set(pageIndex, { pageIndex, text, evidenceOrigin: "ocr", ocrEngine: row.ocrEngine, ocrConfidence: row.ocrConfidence });
+    }
+  }
+  return pages;
 }
 
 export class PdfRangeTransport extends PDFDataRangeTransport {
@@ -363,6 +386,30 @@ async function readBoundedPageText(
 
 class OcrRequestGate {
   #active = 0;
+  readonly #queue = new Set<() => void>();
+
+  async acquire(maximum:number,deadline:number,signal?:AbortSignal) {
+    throwIfAborted(signal);
+    const release=this.tryAcquire(maximum);
+    if (release) return release;
+    return new Promise<()=>void>((resolve,reject)=>{
+      const clear=()=>{
+        this.#queue.delete(resume);
+        signal?.removeEventListener("abort",cancel);
+        clearTimeout(timer);
+      };
+      const cancel=()=>{clear();reject(new PdfTextInspectionError("aborted"));};
+      const resume=()=>{
+        const held=this.tryAcquire(maximum);
+        if (!held) return;
+        clear();
+        resolve(held);
+      };
+      const timer=setTimeout(()=>{clear();reject(new PdfTextInspectionError("timeout"));},Math.max(0,deadline-Date.now()));
+      this.#queue.add(resume);
+      signal?.addEventListener("abort",cancel,{once:true});
+    });
+  }
 
   tryAcquire(maximum: number): (() => void) | null {
     if (this.#active >= maximum) return null;
@@ -372,6 +419,7 @@ class OcrRequestGate {
       if (released) return;
       released = true;
       this.#active -= 1;
+      this.#queue.values().next().value?.();
     };
   }
 }
@@ -485,6 +533,7 @@ async function inspectPdf(options: {
   signal?: AbortSignal;
   ocr?: OcrAdapter;
   gate?: OcrRequestGate;
+  queueOcr?: boolean;
 }): Promise<PdfTextInspection> {
   const { bytes, source, file, limits, signal, ocr } = options;
   throwIfAborted(signal);
@@ -564,6 +613,7 @@ async function inspectPdf(options: {
       throw new PdfTextInspectionError("limit_exceeded");
     }
     const pageIndices = selectedPageIndices(pageCount, limits);
+    const cachedPages = reusablePages(source?.cachedPages, pageCount, pageIndices, limits);
     // Retain only bounded derived text between phases. PDFPageProxy objects
     // own parser/font/image caches and must not accumulate across the exact
     // first-15/last-5 window.
@@ -575,6 +625,12 @@ async function inspectPdf(options: {
       throwIfAborted(signal);
       let page: PDFPageProxy | undefined;
       try {
+        const cached = cachedPages.get(pageIndex);
+        if (cached?.evidenceOrigin === "native_text" && decodedTextCharacters + cached.text.length <= limits.maxTotalTextCharacters) {
+          inspectedPages.push({ pageIndex, nativeText: cached.text });
+          decodedTextCharacters += cached.text.length;
+          continue;
+        }
         page = await atInspectionStage("page_load", () => withTimeout(
           document.getPage(pageIndex),
           operationBudget(parseDeadline, limits.timeoutMilliseconds),
@@ -631,6 +687,13 @@ async function inspectPdf(options: {
     const pages: PdfTextPage[] = [];
     let totalCharacters = decodedTextCharacters;
     let totalOcrCharacters = 0;
+    function countOcrText(text: string) {
+      totalOcrCharacters += text.length;
+      totalCharacters += text.length;
+      if (totalOcrCharacters > limits.maxTotalOcrOutputCharacters || totalCharacters > limits.maxTotalTextCharacters) {
+        throw new PdfTextInspectionError("limit_exceeded");
+      }
+    }
     let nativePageCount = 0;
     let ocrPageCount = 0;
     let ocrStopped = false;
@@ -649,13 +712,25 @@ async function inspectPdf(options: {
         pages.push({ pageIndex, text: nativeText, evidenceOrigin: "native_text", ocrEngine: null, ocrConfidence: null });
         continue;
       }
+      // Shared OCR can cover a short but valid native title. Prefer the native
+      // layer above before deciding whether a second recognition is needed.
+      const cached = cachedPages.get(pageIndex);
+      if (cached?.evidenceOrigin === "ocr") {
+        countOcrText(cached.text);
+        pages.push(cached);
+        ocrPageCount++;
+        continue;
+      }
       if (ocrStopped || (ocrDeadline !== undefined && Date.now() >= ocrDeadline)) {
         if (pages.length === 0) throw new PdfTextInspectionError("ocr_timeout");
         complete = false;
         continue;
       }
       if (releaseOcrRequest === undefined) {
-        const release = (options.gate ?? DEFAULT_OCR_REQUEST_GATE).tryAcquire(limits.maxConcurrentOcrRequests);
+        const gate=options.gate ?? DEFAULT_OCR_REQUEST_GATE;
+        const release = options.queueOcr
+          ? await gate.acquire(limits.maxConcurrentOcrRequests,inspectDeadline,signal)
+          : gate.tryAcquire(limits.maxConcurrentOcrRequests);
         if (!release) throw new PdfTextInspectionError("ocr_capacity");
         releaseOcrRequest = release;
       }
@@ -718,11 +793,7 @@ async function inspectPdf(options: {
             "ocr",
             { ocrConfidence: recognized.confidence },
           ) ? boundedRecognition : "";
-          totalOcrCharacters += text.length;
-          totalCharacters += text.length;
-          if (totalOcrCharacters > limits.maxTotalOcrOutputCharacters || totalCharacters > limits.maxTotalTextCharacters) {
-            throw new PdfTextInspectionError("limit_exceeded");
-          }
+          countOcrText(text);
           pages.push({
             pageIndex,
             text,
@@ -853,7 +924,7 @@ export class PdfJsTextInspector implements BoundedPdfTextSource {
 export class PdfJsFrontMatterInspector implements BoundedPdfTextSource {
   readonly #ocr: OcrAdapter;
 
-  constructor(ocr: OcrAdapter = new TesseractCliOcrAdapter()) {
+  constructor(ocr: OcrAdapter = new TesseractCliOcrAdapter(), private readonly queueOcr=false) {
     this.#ocr = ocr;
   }
 
@@ -862,7 +933,7 @@ export class PdfJsFrontMatterInspector implements BoundedPdfTextSource {
   }
 
   inspectRange(source: PdfRangeSource, limits: Readonly<SuggestionLimits>, signal?: AbortSignal): Promise<PdfTextInspection> {
-    return inspectPdfFrontMatterRange(source, this.#ocr, limits, signal);
+    return inspectPdf({source,ocr:this.#ocr,limits,queueOcr:this.queueOcr,...(signal && {signal})});
   }
 
   inspectFile(path: string, length: number, limits: Readonly<SuggestionLimits>, signal?: AbortSignal): Promise<PdfTextInspection> {

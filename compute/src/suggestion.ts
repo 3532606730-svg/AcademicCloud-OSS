@@ -1,3 +1,4 @@
+import { CATALOGUE_WINDOW, CATALOGUE_PAGE_LIMITS } from "@academiccloud/compute-contracts";
 import type {
   DerivedAuthorityRole,
   DerivedAuthorityType,
@@ -12,7 +13,7 @@ import type {
 } from "@academiccloud/compute-contracts";
 
 export const SUGGESTION_RULESET_VERSION = "rf-frontmatterocr-v2" as const;
-export const SUGGESTION_WINDOW = Object.freeze({ firstPages: 15, lastPages: 5 });
+export const SUGGESTION_WINDOW = CATALOGUE_WINDOW;
 
 export interface SuggestionLimits {
   maxObjectBytes: number;
@@ -54,8 +55,7 @@ export const SUGGESTION_LIMITS: Readonly<SuggestionLimits> = Object.freeze({
   maxPdfJsBufferBytes: 1 * 1024 * 1024 * 1024,
   rangeChunkBytes: 1 * 1024 * 1024,
   maxPages: 20,
-  maxPageTextCharacters: 16_384,
-  maxTotalTextCharacters: 262_144,
+  ...CATALOGUE_PAGE_LIMITS,
   maxEmbeddedValueCharacters: 4_096,
   maxEmbeddedTotalCharacters: 16_384,
   renderScale: 1.5,
@@ -65,9 +65,7 @@ export const SUGGESTION_LIMITS: Readonly<SuggestionLimits> = Object.freeze({
   maxRenderedBitmapBytes: 22_400_000,
   maxEncodedPageImageBytes: 8 * 1024 * 1024,
   maxOcrOutputCharactersPerPage: 16_384,
-  maxTotalOcrOutputCharacters: 65_536,
   maxOcrProcessOutputBytes: 2 * 1024 * 1024,
-  minimumOcrConfidence: 55,
   perPageOcrTimeoutMilliseconds: 60_000,
   totalRequestTimeoutMilliseconds: 300_000,
   maxInspectionMilliseconds: 600_000,
@@ -134,6 +132,7 @@ export interface BoundedPdfTextSource {
 }
 
 export interface PdfRangeSource {
+  readonly cachedPages?: unknown;
   readonly length: number;
   read(begin: number, end: number, signal?: AbortSignal): Promise<Uint8Array>;
 }

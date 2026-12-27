@@ -17,6 +17,7 @@ export async function registerLibraryOperations(app: FastifyInstance, options: C
   if (options.suggestions) {
     await registerSuggestionHttp(app, options.suggestions.service, {
       bootstrapSecret: options.suggestions.bootstrapSecret ?? null,
+      ...(options.suggestions.recordTiming && {recordTiming:options.suggestions.recordTiming}),
       ...(options.suggestions.queue && {queue:options.suggestions.queue}),
     });
   }

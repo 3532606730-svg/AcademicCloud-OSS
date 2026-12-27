@@ -159,7 +159,7 @@ jq -n \
       shared: true,
       path: $modelPath
     },
-    worker: {entrypoint: "compute/dist/local-pull-main.js", concurrency: 1}
+    worker: {entrypoint: "compute/dist/local-pull-main.js", concurrency: 1, defaultPipelineLimit: 2, defaultModelSlots: 1}
   }' > "$OUTPUT/release-manifest.json"
 
 (

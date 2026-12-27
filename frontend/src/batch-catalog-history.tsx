@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { CatalogBatchHistoryItem, CatalogBatchHistoryPage, CatalogBatchHistoryRow, CataloguingProgress, CatalogUndoResult } from "../../backend/src/catalog-batch/history.ts";
 import type { AcademicCloudApi } from "./api.ts";
 import { useCatalogFieldDisplay } from "./batch-catalog-review.tsx";
+import { CataloguingTiming } from "./cataloguing-timing.tsx";
 
 const undoStatus: Record<CatalogUndoResult["status"], [string, string]> = {
   stopped: ["已停止", "Stopped"], undone: ["已撤销", "Undone"], already_undone: ["此前已撤销", "Previously undone"],
@@ -169,6 +170,7 @@ export function BatchCatalogHistory({ api, libraryId, initialBatchId, busy, onBu
         onClick={() => openBatch(selected === batch.batchId ? null : batch.batchId)}>
         {batchSummary(batch, zh)}
       </button>
+      {!historyError && !rechecking && <CataloguingTiming batch={batch} zh={zh} estimating={batch.state !== "stopped" && !batch.scan} />}
       {batch.batchId === selected && <>
         {batch.scan && <p>
           {batch.scan.filter === "uncatalogued" ? (zh ? "未编目文献" : "Uncatalogued documents") : (zh ? "不完整书目" : "Incomplete records")}

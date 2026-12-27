@@ -1,3 +1,4 @@
+import { recordPhaseTiming } from "../catalog-batch/phase-timing.js";
 import { OcrContributions } from "../local-ocr/contributions.js";
 import { DesktopOcrRetention } from "../local-ocr/desktop-retention.js";
 import { LocalOcrService, type LocalOcrCloudDeps } from "../local-ocr/service.js";
@@ -13,6 +14,7 @@ import { CitationService } from "../citation/citation-service.js";
 import { ScholarlyExportService } from "../citation/scholarly-export-service.js";
 import { CatalogBatchService } from "../catalog-batch/catalog-batch-service.js";
 import { SuggestionService } from "../suggestions/suggestion-service.js";
+import { cataloguePages } from "../retrieval/catalogue-pages.js";
 import { LibraryCataloguingQueue } from "../suggestions/cataloguing-queue.js";
 import { LibraryResourceRelationService } from "../library/resource-relations.js";
 import { SqliteLibraryResourceRelationRepository } from "../persistence/sqlite/library-resource-relations.js";
@@ -47,6 +49,7 @@ export function composeLibraryOperations(database: SqliteDatabase, persistence: 
     coreBaseUrl: appOrigin,
   });
   const suggestionService = new SuggestionService({
+    cataloguePages: file => cataloguePages(database, file),
     persistence,
     storage,
     metadata: canonicalMetadataService,
@@ -66,7 +69,7 @@ export function composeLibraryOperations(database: SqliteDatabase, persistence: 
       ...(!deviceOnly && { contributions: new OcrContributions(database,persistence,localOcrService,documentTextRepository) }),
       retention: new DesktopOcrRetention(database, persistence, localOcrService) },
     metadata: { service: canonicalMetadataService },
-    suggestions: { service: suggestionService, queue:cataloguingQueue, bootstrapSecret: computeRuntime.bootstrapSecret },
+    suggestions: { recordTiming:recordPhaseTiming.bind(null,database), service: suggestionService, queue:cataloguingQueue, bootstrapSecret: computeRuntime.bootstrapSecret },
     documentText: { service: new DocumentTextService(documentTextRepository, storage), bootstrapSecret: computeRuntime.bootstrapSecret },
     documentSearch: { service: documentSearchService, processing: libraryTextProcessing },
     sharedReaderText: { service: sharedReaderTextService },
