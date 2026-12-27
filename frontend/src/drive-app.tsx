@@ -529,14 +529,16 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
         }
       }
       let expired = false;
-      const processFile = async (index: number, row: SelectedFile) => {
+      type Grant = Awaited<ReturnType<typeof authorize>>;
+      const processFile = async (index: number, row: SelectedFile, prepared?: PromiseSettledResult<Grant>) => {
         const file = row.item;
         try {
           if (operation === "download") {
-            const { url } = await authorize(file, "attachment");
+            if (prepared?.status === "rejected") throw prepared.reason;
+            const grant = prepared?.value ?? await authorize(file, "attachment");
             if (signal.aborted || expired) return;
-            if (directory) await saveDownload(directory, `${index + 1}-${file.displayName}`, url, signal);
-            else { downloadFile(url); requested.push(file); }
+            if (directory) await saveDownload(directory, `${index + 1}-${file.displayName}`, grant.url, signal);
+            else { downloadFile(grant.url); requested.push(file); }
             remember(file);
           } else await removeFile(file, operation === "purge");
         } catch (cause) {
@@ -553,6 +555,27 @@ function Drive({ account, api, onSignedOut }: { account: Account; api: AcademicC
       };
       // Directory targets are uniquely numbered. Browser requests and mutations stay ordered.
       if (directory) await runDirectoryDownloads(chosen, signal, processFile);
+      else if (operation === "download") {
+        // Fetch a bounded wave of grants, then keep anchor clicks in selection order.
+        for (let start = 0; start < chosen.length && !signal.aborted; start += 6) {
+          const rows = chosen.slice(start, start + 6);
+          const grants = await Promise.allSettled(rows.map(async row => {
+            try { return await authorize(row.item, "attachment"); }
+            catch (cause) {
+              if (!signal.aborted && cause instanceof ApiError && cause.status === 401) {
+                expired = true;
+                batchScope.current?.abort();
+                onSignedOut(cause);
+              }
+              throw cause;
+            }
+          }));
+          for (const [i, row] of rows.entries()) {
+            if (signal.aborted || expired) return;
+            await processFile(start + i, row, grants[i]);
+          }
+        }
+      }
       else for (const [index, row] of chosen.entries()) {
         if (signal.aborted || expired) return;
         await processFile(index, row);

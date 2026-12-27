@@ -99,7 +99,7 @@ function summarizeBlockForAgent(block: ManuscriptBlockNode, fnCounter: AgentNote
   }
 }
 
-type CitationAuditInput = { manuscriptId: string; firstFootnote?: number };
+type CitationAuditInput = { manuscriptId: string; firstFootnote?: number; firstReference?: number };
 const MAX_FOOTNOTE_INDEX = 1_000_000;
 
 function makeDefinition(
@@ -460,7 +460,7 @@ export function createResearchManuscriptTools(
     },
   };
 
-  const computeCitationAudit = (context: CoreExecutionContext, { manuscriptId, firstFootnote = 1 }: CitationAuditInput): Json => {
+  const computeCitationAudit = (context: CoreExecutionContext, { manuscriptId, firstFootnote = 1, firstReference = 1 }: CitationAuditInput): Json => {
     const { scopedProjectId } = assertManuscriptScopeAllowed(store, context);
     const actor = resolveLiveActor(persistence, context);
     try {
@@ -477,7 +477,6 @@ export function createResearchManuscriptTools(
       const researchPositions = new Map<string,Position>();
       const references = new Map<string,(Position & {blockIndex:number})[]>();
       const MAX_REPORT_ITEMS = 200, MAX_REPORT_BYTES = 180_000;
-      let referenceCount=0;
       const foundFootnotes: Array<{
         index: number;
         blockIndex: number;
@@ -492,7 +491,7 @@ export function createResearchManuscriptTools(
               if (node.type !== "footnote") continue;
               const position={row:r+1,column:c+1,status,manual};
               if (!node.referenceTo) researchPositions.set(node.id,position);
-              else if (++referenceCount<=MAX_REPORT_ITEMS) {
+              else {
                 const cells=references.get(node.referenceTo) ?? [];
                 cells.push({...position,blockIndex});
                 references.set(node.referenceTo,cells);
@@ -517,6 +516,8 @@ export function createResearchManuscriptTools(
       let issueCount = 0;
       let reportBytes = 0;
       let nextFootnote: number | null = null;
+      let nextReference: number | null = null;
+      let remainingReferences = MAX_REPORT_ITEMS;
 
       for (const entry of foundFootnotes) {
         const fn = entry.footnote;
@@ -638,19 +639,29 @@ export function createResearchManuscriptTools(
           code: item.code,
           detail: item.detail,
         }));
+        const cells = references.get(fn.id) ?? [];
+        const offset = entry.index === firstFootnote ? firstReference - 1 : 0;
+        if (offset > 0 && offset >= cells.length) throw new ResearchToolError("invalid_input");
+        const visible = cells.slice(offset, offset + remainingReferences);
+        remainingReferences -= visible.length;
+        if (offset + visible.length < cells.length) {
+          nextFootnote = entry.index;
+          nextReference = offset + visible.length + 1;
+          if (!visible.length) continue;
+        }
         const citation: Json = {
           index: entry.index,
           footnoteId: fn.id,
           blockIndex: entry.blockIndex,
           ...(position && {cell:position}),
-          ...(references.has(fn.id) && {referencingCells:references.get(fn.id)!}),
+          ...(visible.length && {referencingCells:visible}),
           citationOrder,
           firstOccurrenceIndex,
           physicalPage: link?.physicalPage ?? null,
           locator: link?.locator ?? null,
           projectSourceId: link?.projectSourceId ?? null,
           evidenceCardId: link?.evidenceCardId ?? null,
-          textPreview: fn.text.slice(0, 240),
+          textPreview: fn.text.slice(0, 240).toWellFormed(),
           issueCodes: fnIssues.map((i) => i.code),
         };
         issues.push(...found);
@@ -677,7 +688,8 @@ export function createResearchManuscriptTools(
         citations,
         issues,
         nextFootnote,
-        truncated: nextFootnote !== null || referenceCount>MAX_REPORT_ITEMS,
+        ...(nextReference !== null && {nextReference}),
+        truncated: nextFootnote !== null,
       } as unknown as Json;
     } catch (error) {
       mapManuscriptError(error);
@@ -689,7 +701,7 @@ export function createResearchManuscriptTools(
       AUDIT_MANUSCRIPT_CITATIONS_TOOL,
       "Deterministically audit all footnotes and citation links across a private manuscript: verifies project source and evidence card integrity, "
         + "detects replaced or revoked Library PDFs (source_version_drifted / source_unavailable), missing page locators, unlinked footnotes, "
-        + "first vs subsequent citation sequence (初引/复引), and consecutive duplicate citations. The summary counts all footnotes; one report lists up to 200. Pass nextFootnote as firstFootnote for the following ones.",
+        + "first vs subsequent citation sequence (初引/复引), and consecutive duplicate citations. The summary counts all footnotes. One report lists up to 200. Pass nextFootnote as firstFootnote. If nextReference is present also pass it as firstReference to continue the same note's referencing cells. Count each note's issues once.",
       {
         type: "object",
         additionalProperties: false,
@@ -697,6 +709,7 @@ export function createResearchManuscriptTools(
         properties: {
           manuscriptId: { type: "string", minLength: 1, maxLength: 128 },
           firstFootnote: { type: "integer", minimum: 1, maximum: MAX_FOOTNOTE_INDEX },
+          firstReference: { type: "integer", minimum: 1, maximum: MAX_FOOTNOTE_INDEX },
         },
       },
       {
@@ -714,12 +727,14 @@ export function createResearchManuscriptTools(
           citations: { type: "array" },
           issues: { type: "array" },
           nextFootnote: { type: ["integer", "null"] },
+          nextReference: { type: "integer" },
           truncated: { type: "boolean" },
         },
       },
     ),
     parse(input: Json) {
-      providerObject(input, ["manuscriptId"], ["firstFootnote"]);
+      providerObject(input, ["manuscriptId"], ["firstFootnote","firstReference"]);
+      if (input.firstReference !== undefined) providerInteger(input.firstReference, 1, MAX_FOOTNOTE_INDEX);
       providerId(input.manuscriptId);
       if (input.firstFootnote !== undefined) providerInteger(input.firstFootnote, 1, MAX_FOOTNOTE_INDEX);
       return input;

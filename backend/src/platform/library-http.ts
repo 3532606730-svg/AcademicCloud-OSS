@@ -2,6 +2,7 @@ import type { FastifyInstance } from "fastify";
 import type { CreateAppOptions } from "./app.js";
 import { registerLibraryResourceRelationsHttp } from "../library/resource-relations-http.js";
 import { registerMetadataHttp } from "../metadata/http.js";
+import { registerCataloguingDetails } from "../suggestions/cataloguing-details.js";
 import { registerSuggestionHttp } from "../suggestions/http.js";
 import { registerDocumentTextHttp } from "../retrieval/document-text-http.js";
 import { registerDocumentSearchHttp } from "../retrieval/document-search-http.js";
@@ -15,6 +16,7 @@ export async function registerLibraryOperations(app: FastifyInstance, options: C
   if (options.resourceRelations) await registerLibraryResourceRelationsHttp(app, options.resourceRelations.service);
   if (options.metadata) await registerMetadataHttp(app, options.metadata.service);
   if (options.suggestions) {
+    if (options.suggestions.details) registerCataloguingDetails(app,options.suggestions.details);
     await registerSuggestionHttp(app, options.suggestions.service, {
       bootstrapSecret: options.suggestions.bootstrapSecret ?? null,
       ...(options.suggestions.recordTiming && {recordTiming:options.suggestions.recordTiming}),

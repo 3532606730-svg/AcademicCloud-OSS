@@ -4,7 +4,7 @@ import type { PDFDocumentLoadingTask, PDFDocumentProxy, PDFPageProxy, RenderTask
 import type { DocumentInitParameters } from "pdfjs-dist/types/src/display/api";
 import { loadPdfEngine, pdfDocumentOptions, type PdfEngine } from "./pdf-engine.ts";
 import { useLanguage } from "./i18n-react.tsx";
-import { remotePdfTransport } from "./remote-pdf-transport.ts";
+import { remotePdfTransport, startRemotePdf } from "./remote-pdf-transport.ts";
 import { localPdfHead, localPdfTransport, type LocalPdfSource } from "./local-pdf-transport.ts";
 import { captureOcrFrame, renderOcrExportImage, type PaintedOcrPage } from "./local-ocr-frame.ts";
 import { OCR_XML_EXPORT_LIMITS } from "./ocr-xml-export.ts";
@@ -126,9 +126,13 @@ function preparePage(source: PDFDocumentProxy, engine: PdfEngine, page: number, 
   let pdfPage: PDFPageProxy | undefined;
   let pixels = 0;
   let cancelled = false;
+  const stopped = Promise.withResolvers<null>();
   const ready = (async () => {
-    pdfPage = await source.getPage(page);
-    if (cancelled) return null;
+    // Until getPage resolves this task has no canvas ownership. A slow lookup
+    // must not hold the rendering queue after a jump or a change of book.
+    const loaded = await Promise.race([source.getPage(page), stopped.promise]);
+    if (!loaded || cancelled) return null;
+    pdfPage = loaded;
     const pageRotation = (pdfPage.rotate + rotation) % 360;
     const original = pdfPage.getViewport({ scale: 1, rotation: pageRotation });
     const scale = zoom === "width" ? Math.min(MAX_ZOOM, availableWidth / original.width) : zoom;
@@ -193,6 +197,7 @@ function preparePage(source: PDFDocumentProxy, engine: PdfEngine, page: number, 
   })();
   function cancel(discardCanvas = false) {
     cancelled = true;
+    if (!pdfPage) stopped.resolve(null);
     renderTask?.cancel();
     renderTask = undefined;
     textLayer?.cancel();
@@ -408,6 +413,8 @@ export function PdfReader(props: PdfReaderProps) {
   useEffect(() => {
     let cancelled = false;
     let task: PDFDocumentLoadingTask | undefined;
+    const getRangeUrl = () => callbacks.current.remoteSource!.getUrl();
+    const startup = !localFile && remoteSize ? startRemotePdf(remoteSize, getRangeUrl) : undefined;
     setDocumentState(null);
     setError(null);
     setRendering(true);
@@ -425,11 +432,11 @@ export function PdfReader(props: PdfReaderProps) {
             if (cancelled) return;
             setError(failure); setRendering(false); callbacks.current.onError?.(failure);
             void task?.destroy().catch(() => {});
-          }, initial), length: localFile.size } : remoteSize ? { range: remotePdfTransport(engine.PDFDataRangeTransport, remoteSize, () => callbacks.current.remoteSource!.getUrl(), (failure) => {
+          }, initial), length: localFile.size } : remoteSize ? { range: remotePdfTransport(engine.PDFDataRangeTransport, remoteSize, getRangeUrl, (failure) => {
             if (cancelled) return;
             setError(failure); setRendering(false); callbacks.current.onError?.(failure);
             void task?.destroy().catch(() => {});
-          }), length: remoteSize } : { url }),
+          }, fetch, startup), length: remoteSize } : { url }),
           ...pdfDocumentOptions,
           canvasMaxAreaInBytes: MAX_CANVAS_PIXELS * 4,
         };
@@ -439,6 +446,7 @@ export function PdfReader(props: PdfReaderProps) {
         setDocumentState({ document: loadedDocument, engine, url, localFile });
         callbacks.current.onDocumentLoaded?.(loadedDocument.numPages);
       } catch (failure) {
+        startup?.abort();
         if (cancelled) return;
         setError(failure);
         setRendering(false);
@@ -448,6 +456,7 @@ export function PdfReader(props: PdfReaderProps) {
     return () => {
       cancelled = true;
       // Aborts network requests and terminates this document's dedicated worker.
+      startup?.abort();
       if (task) void task.destroy().catch(() => {});
     };
   }, [url, localFile, retry, remoteSize]);
@@ -496,7 +505,20 @@ export function PdfReader(props: PdfReaderProps) {
     previous.current = null;
     adjacent.current = null;
     const hit = pending?.page === page && pending.source === document && pending.size.pixelRatio === size.pixelRatio;
-    for (const stale of [unused, hit ? null : pending]) {
+    // At a book boundary the next turn leads back to the outgoing sheet.
+    // Keep the page beyond it too, within the same two off-screen slots.
+    const fromPage = displayed.current?.page;
+    const atEdge = page === 1 || page === document.numPages;
+    const retain = hit && fromPage !== undefined && Math.abs(fromPage - page) === 1 &&
+      displayed.current && displayed.current.pixels <= MAX_ADJACENT_PIXELS / 2 &&
+      unused?.page === (atEdge ? 2 * fromPage - page : 2 * page - fromPage) &&
+      unused.source === document && unused.size.pixelRatio === size.pixelRatio &&
+      unused.pixels > 0 && unused.pixels <= MAX_ADJACENT_PIXELS / 2;
+    if (retain) {
+      adjacent.current = unused;
+      discardFailedPrediction(adjacent, unused);
+    }
+    for (const stale of [retain ? null : unused, hit ? null : pending]) {
       if (!stale) continue;
       const stopped = stale.cancel();
       spareCanvases.current.push(stale.canvas);
@@ -540,6 +562,8 @@ export function PdfReader(props: PdfReaderProps) {
         if (!prepared || cancelled) return;
         const { pdfPage, viewport, scale, pageRotation, sheet, text, textReady } = prepared;
         host.replaceChildren(sheet);
+        // A painted sheet can be reused while its own text layer is streaming.
+        if ((localFile || remoteSize) && !props.manuscriptPreview) displayed.current = active;
         const paintedGeometry = { page, pdfPage, viewport, sheet };
         geometry.current = paintedGeometry;
         const isCurrent = () => {
@@ -566,7 +590,7 @@ export function PdfReader(props: PdfReaderProps) {
         const pixels = active.canvas.width * active.canvas.height;
         if ((localFile || (remoteSize && remoteSize <= pdfDocumentOptions.rangeChunkSize)) &&
           !props.manuscriptPreview && !window.document.hidden && next >= 1 && next <= document.numPages
-          && previous.current?.page !== next && pixels <= MAX_ADJACENT_PIXELS) {
+          && previous.current?.page !== next && adjacent.current?.page !== next && pixels <= MAX_ADJACENT_PIXELS) {
           const spare = spareCanvases.current.shift() ?? window.document.createElement("canvas");
           spare.setAttribute("aria-hidden", "true");
           const warm = preparePage(document, documentState.engine, next, spare, size, previous);
@@ -585,10 +609,9 @@ export function PdfReader(props: PdfReaderProps) {
         for (const spare of spareCanvases.current.splice(0)) spare.width = spare.height = 0;
         // Text extraction can outlive the paint. A slow text layer must not
         // serialize page turns or publish text into a newer page.
-        const painted = active;
         void textReady.then(readable => {
           if (cancelled || geometry.current !== paintedGeometry) return;
-          if ((localFile || remoteSize) && !props.manuscriptPreview && readable) displayed.current = painted;
+          if (!readable && displayed.current === active) displayed.current = null;
           if (!readable) text.remove();
           if (!text.textContent?.trim() || !readable) setTextUnavailable(true);
           setNativeTextReady({ geometry: paintedGeometry, text: readable ? text.textContent ?? "" : "", element: text });
@@ -871,21 +894,36 @@ export function PdfReader(props: PdfReaderProps) {
     setTextBusy(true); setToolMessage(""); if (mode === "search") setResults([]);
     const found: Array<{ page: number; excerpt: string }> = [];
     const chunks: string[] = [];
+    const unreadable: number[] = [];
     let totalChars = 0, nonempty = false, reachedLimit = false;
     try {
-      const recognized = new Map((props.deviceOcrHandle && await desktopHost()?.compute?.readBookOcr?.(props.deviceOcrHandle).catch(() => null) || []).map(item => [item.page, item]));
+      const compute = desktopHost()?.compute;
+      const readings = props.deviceOcrHandle && compute?.readBookOcr
+        ? await compute.readBookOcr(props.deviceOcrHandle).catch(() => null) : [];
+      const recognized = new Map((readings ?? []).map(item => [item.page, item]));
+      const coverage = readings === null ? (zh ? "未能载入本机识别文字，仅使用 PDF 原生文字。" : "Saved OCR unavailable. Only native PDF text was used. ") : "";
       for (let physicalPage=start; physicalPage<=end; physicalPage++) {
         if (isCancelled()) return;
         if (Date.now() > deadline) { reachedLimit = true; break; }
         // One-page batches preserve progressive search and stop before reading another page at the last match shown.
-        const result = await readPdfPageTexts(document, { start: physicalPage, end: physicalPage, signal: controller.signal,
-          deadline, maxChars: MAX_TEXT_CHARS - totalChars });
+        let result;
+        try {
+          result = await readPdfPageTexts(document, { start: physicalPage, end: physicalPage, signal: controller.signal,
+            deadline, maxChars: MAX_TEXT_CHARS - totalChars });
+        } catch (error) {
+          if (isCancelled() || controller.signal.aborted) return;
+          if (error instanceof Error && ["AbortError", "AbortException", "ResponseException", "PasswordException"].includes(error.name)) throw error;
+          unreadable.push(physicalPage);
+          await new Promise<void>(resolve => window.setTimeout(resolve, 0));
+          continue;
+        }
         reachedLimit ||= result.reachedLimit;
         if (isCancelled()) return;
         const entry = result.pages[0];
         if (!entry) break;
         const saved = recognized.get(physicalPage);
         const text = !saved ? entry.text : !usableReaderNative(entry.text) ? saved.text : saved.supplement ? entry.text + "\n" + saved.text : entry.text;
+        if (totalChars + text.length > MAX_TEXT_CHARS) { reachedLimit = true; break; }
         totalChars += text.length;
         nonempty ||= !!text.trim();
         if (mode === "export") chunks.push((zh ? "第 " : "Page ") + physicalPage + (zh ? " 页" : "") + "\n" + text + "\n");
@@ -905,6 +943,17 @@ export function PdfReader(props: PdfReaderProps) {
         await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
       }
       if (isCancelled()) return;
+      if (unreadable.length) {
+        const list = unreadable.slice(0, 12).join(zh ? "、" : ", ") + (unreadable.length > 12 ? "…" : "");
+        const status = mode === "export" ? (zh ? "未导出，请缩小范围重试。" : "No file exported. Retry a smaller range.")
+          : (zh ? `已找到 ${found.length} 处。` : `Found ${found.length} matches. `);
+        const limit = reachedLimit ? (zh ? "已达到本次读取上限。" : "Reading limit reached. ") : "";
+        setToolMessage(unreadable.length === end - start + 1
+          ? coverage + (zh ? "没有读到文字，请重试" : "Could not read the text; please retry")
+          : coverage + limit + status + (zh ? `未能读取第 ${list} 页。` : `Unreadable pages: ${list}.`));
+        return;
+      }
+      if (coverage && !nonempty) { setToolMessage(coverage + (zh ? "此范围没有原生文字。" : "No native text in this range.")); return; }
       if (!nonempty) { setToolMessage(ocrPanel ? (zh ? "这份文献还没有文字，请先识别（阅读工具 → 识别文字）。" : "This document has no text yet. Recognize it first (Reading tools → Recognize text).") : (zh ? "此范围没有可提取的文字。" : "There is no text in this range.")); return; }
       if (mode === "export") {
         if (reachedLimit) { setToolMessage(zh ? "已达到本次文字或时间上限，请缩小页码范围后导出" : "Text or time limit reached; export a smaller page range"); return; }
@@ -913,7 +962,10 @@ export function PdfReader(props: PdfReaderProps) {
         link.download = title.replace(/[\\/:*?"<>|]/g, "_") + "-" + start + "-" + end + ".txt";
         link.click(); window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
       }
-      setToolMessage(mode === "export" ? (zh ? "已请求导出，请检查浏览器下载。" : "Export requested. Check your browser downloads.") : (reachedLimit ? (zh ? "已达到本次搜索上限，请缩小页码范围继续" : "Search limit reached; narrow the page range to continue") : (zh ? "搜索完成，共 " + found.length + " 处" : "Search complete: " + found.length + " matches")));
+      const summary = mode === "export" ? (zh ? "已请求导出，请检查浏览器下载。" : "Export requested. Check your browser downloads.")
+        : reachedLimit ? (zh ? "已达到本次搜索上限，请缩小页码范围继续" : "Search limit reached; narrow the page range to continue")
+        : (zh ? "搜索完成，共 " + found.length + " 处" : "Search complete: " + found.length + " matches");
+      setToolMessage(coverage + summary);
     } catch { if (!isCancelled()) setToolMessage(zh ? "没有读到文字，请重试" : "Could not read the text; please retry"); }
     finally { if (textController.current === controller) textController.current = null; if (!isCancelled()) setTextBusy(false); }
   };

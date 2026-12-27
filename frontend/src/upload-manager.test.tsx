@@ -4,12 +4,39 @@ import { DirectUploadError } from "./direct-upload.ts";
 import { ApiError, type AcademicCloudApi } from "./api.ts";
 import { LanguageProvider } from "./i18n-react.tsx";
 import { useUploadManager } from "./upload-manager.ts";
+import { checkDriveBatch, type DriveUploadFile } from "./drive-upload-check.ts";
+import { calculateFileMd5 } from "./md5.ts";
+
+it("reads 3000 same-size candidates once each through duplicate checking and fresh upload", async () => {
+  const { result, api, checksumFile, completeUpload } = setup();
+  const entries = Array.from({length: 3000}, (_, i) => {
+    const path = i + ".pdf";
+    return { path, handle: null, file: new File([String(i).padStart(8, "0")], path) };
+  });
+  const reads = vi.spyOn(File.prototype, "slice");
+  checksumFile.mockImplementation(calculateFileMd5);
+  api.checkDriveIntake = async (sizes, hashes) => sizes.map((_, i) => !hashes || i % 2 === 0);
+  const enqueue = vi.fn((batch: DriveUploadFile[]) => { result.current.enqueueFiles(batch); });
+  await act(async () => {
+    const { state } = await checkDriveBatch(entries, {
+      api, owner: true, library: null, folderId: "folder", signal: new AbortController().signal,
+      progress: vi.fn(), enqueue,
+    });
+    expect(state).toMatchObject({ queued: 1500, duplicates: 1500, failed: 0 });
+  });
+  expect(enqueue).toHaveBeenCalledTimes(12);
+  expect(completeUpload).toHaveBeenCalledTimes(1500);
+  expect(reads).toHaveBeenCalledTimes(3000);
+  expect(checksumFile).not.toHaveBeenCalled();
+  await act(async () => { result.current.enqueueFiles([entries[1]!]); });
+  expect(checksumFile).toHaveBeenCalledOnce();
+}, 30_000);
 
 function setup(directPartUpload = vi.fn()) {
   const createUpload = vi.fn(async ({ displayName }) => ({ file: { id: displayName }, upload: {} }));
   const completeUpload = vi.fn(async (_id: string) => {});
   const refresh = vi.fn();
-  const checksumFile = vi.fn(async () => "checksum");
+  const checksumFile = vi.fn<typeof calculateFileMd5>(async () => "checksum");
   const directUpload = vi.fn(async () => {});
   const api = { createUpload, completeUpload } as unknown as AcademicCloudApi;
   const { result } = renderHook(() => useUploadManager({

@@ -1,0 +1,168 @@
+import { useEffect, useRef, useState } from "react";
+import type { AcademicCloudApi, LibraryHolding, MaterialType } from "./api.ts";
+import type { CatalogTableRow } from "../../backend/src/contracts/catalogue.ts";
+import { matchCatalogueTable } from "./catalogue-table.ts";
+import { describeError } from "./i18n.ts";
+
+const types = {
+  article: ["论文", "Article", "期刊论文", "文章", "journal article", "期刊文章"],
+  book: ["图书", "Book", "专著", "书籍", "书"],
+  manuscript: ["手稿", "Manuscript"],
+  inscription: ["碑刻", "Inscription"],
+  archival_document: ["档案", "Archival document", "档案文献"],
+};
+const kinds = Object.keys(types) as MaterialType[];
+function category(kind?: string) {
+  return kinds.find(key => [key, ...types[key]].some(label => label.toLowerCase() === kind?.toLowerCase()));
+}
+type Match = Omit<CatalogTableRow, "materialType">;
+type Props = {
+  api: AcademicCloudApi; libraryId: string; selected: LibraryHolding[] | undefined;
+  zh: boolean; busy: boolean; onBusy: (busy: boolean) => void; onApplied: () => void;
+};
+
+export function CatalogueTableImport({api, libraryId, selected, zh, busy, onBusy, onApplied}: Props) {
+  const [rows, setRows] = useState<Match[]>([]);
+  const [notes, setNotes] = useState<string[]>([]);
+  const [status, setStatus] = useState("");
+  const [fallback, setFallback] = useState<MaterialType | "">("");
+  const [page, setPage] = useState(0);
+  const [excluded, setExcluded] = useState(new Set<string>());
+  const pending = useRef<AbortController | null>(null);
+  const t = (cn: string, en: string) => zh ? cn : en;
+  useEffect(() => {
+    setRows([]); setNotes([]); setStatus(""); setExcluded(new Set()); setPage(0);
+    return () => pending.current?.abort();
+  }, [api, libraryId, selected]);
+  const chosen = rows.filter(row => !excluded.has(row.resourceId));
+  const missingType = chosen.filter(row => !category(row.kind)).length;
+  const ready = chosen.flatMap(row => {
+    const materialType = category(row.kind) || fallback;
+    return materialType ? [{...row, materialType}] : [];
+  });
+
+  async function run(action: (signal: AbortSignal) => Promise<void>) {
+    const controller = new AbortController();
+    pending.current = controller;
+    onBusy(true);
+    try { await action(controller.signal); }
+    catch (error) {
+      if (!controller.signal.aborted) setStatus(describeError(error, zh ? "zh-CN" : "en") +
+        t(" 请重试。已写入的条目可在编目变更记录中核对，重试会跳过已有记录。",
+          " Retry to continue. Check saved entries in history. Existing records are skipped."));
+    } finally {
+      if (pending.current === controller) { pending.current = null; onBusy(false); }
+    }
+  }
+
+  async function load(file: File, signal: AbortSignal) {
+    setRows([]); setNotes([]); setPage(0); setExcluded(new Set()); setFallback("");
+    const files = new Map<string, LibraryHolding>();
+    const scope = selected && new Map(selected.map(item => [item.file.id, item]));
+    let cursor: string | null = null;
+    const seen = new Set<string>();
+    do {
+      setStatus(t("正在核对未编目 PDF", "Checking uncatalogued PDFs") + " · " + files.size);
+      const result = await api.discoverLibraryCatalogue!(libraryId, "uncatalogued", cursor, signal, 100);
+      signal.throwIfAborted();
+      for (const {holding, sourceId} of result.entries) {
+        const original = scope?.get(holding.file.id);
+        if (scope && (!original || original.versionId !== holding.versionId || original.artifactId !== holding.artifactId
+          || original.sourceId && original.sourceId !== sourceId)) continue;
+        files.set(holding.file.id, {...holding, sourceId});
+      }
+      cursor = result.nextCursor;
+      if (cursor && seen.has(cursor)) throw new Error("catalogue cursor");
+      if (cursor) seen.add(cursor);
+    } while (cursor && (!scope || files.size < scope.size));
+    const match = await matchCatalogueTable(file, [...files.values()], signal, zh);
+    signal.throwIfAborted();
+    setRows(match.rows.map(row => ({...row, sourceId: files.get(row.resourceId)?.sourceId ?? null})));
+    setNotes(match.notes);
+    setStatus(t("已匹配 " + match.rows.length + " 份，尚未写入。", match.rows.length + " matched. Nothing written."));
+  }
+
+  async function apply(signal: AbortSignal) {
+    let saved = 0;
+    const completed = new Set<string>();
+    const reasons = {
+      stale: t("文件已变化或缺少来源标识", "File changed or source unavailable"),
+      recorded: t("已有编目或人工修改", "Already catalogued or edited"),
+      invalid: t("请检查题名、日期和其他字段", "Check title, date and other fields"),
+    };
+    for (let start = 0; start < ready.length; start += 500) {
+      signal.throwIfAborted();
+      const part = ready.slice(start, start + 500);
+      setStatus(t("已写入 ", "Saved ") + saved + " / " + ready.length);
+      const {preview, skipped} = await api.previewCatalogueTable!(libraryId, part, signal);
+      signal.throwIfAborted();
+      const messages = skipped.map(item => "#" + item.row + " · " + reasons[item.reason]);
+      const targets = new Map(part.map(row => [row.resourceId, row]));
+      if (preview) {
+        const selections = preview.items.flatMap(item => {
+          const row = targets.get(item.resourceId);
+          if (!row || row.filename !== item.currentFilename || item.category !== "review" || !item.identityMatch ||
+            item.proposedFilename || item.requiresAcknowledgement.clear || item.requiresAcknowledgement.humanConflict ||
+            item.canonicalTitle !== row.title.normalize("NFC")) {
+            messages.push(item.currentFilename + t(" · 预览发生变化，未写入", " · Preview changed, skipped"));
+            return [];
+          }
+          return [{resourceId:item.resourceId, previewVersion:item.previewVersion, acknowledgeEvidence:true as const}];
+        });
+        if (selections.length) {
+          const {results} = await api.applyCatalogBatchResults!(libraryId, preview.planId, selections);
+          signal.throwIfAborted();
+          for (const item of results) {
+            if (item.status === "applied" || item.status === "unchanged") {
+              completed.add(item.resourceId);
+              if (item.status === "applied") saved++;
+            } else messages.push(targets.get(item.resourceId)?.filename + t(" · 未写入，请重新核对文件和权限", " · Check file and permissions"));
+          }
+          if (results.some(item => item.status === "applied")) onApplied();
+        }
+      }
+      setNotes(prev => [...prev, ...messages]);
+      setRows(prev => prev.filter(item => !completed.has(item.resourceId)));
+      setPage(0);
+    }
+    setStatus(t("本次已写入 " + saved + " 份。可在编目变更记录中分批撤销。", saved + " saved. Undo by batch in history."));
+  }
+
+  return <details className="catalog-preparation">
+    <summary>{t("导入已有题录", "Import existing bibliography")}</summary>
+    <p>{selected ? t("只匹配本批勾选的未编目 PDF。", "Only checked uncatalogued PDFs in this batch.") :
+      t("匹配整个馆藏中未编目的 PDF。", "Match uncatalogued PDFs in this Library.")}
+      {t("支持 Excel、CSV、TSV。首行填文件名、题名、作者、年份、出版社、类型。题名必填，缺文件名时用题名匹配。不会重跑 AI 或修改原文件。",
+        " Use XLSX, CSV or TSV with Filename, Title, Author, Year, Publisher and Type. Title is required and used when Filename is blank. No AI or file changes.")}</p>
+    <input type="file" aria-label={t("选择题录表", "Choose bibliography table")} accept=".xlsx,.csv,.tsv" disabled={busy || selected?.length === 0}
+      onChange={e => { const file = e.target.files?.[0]; e.target.value = ""; if (file) void run(signal => load(file, signal)); }}/>
+    {status && <p role="status">{status}</p>}
+    {notes.length > 0 && <details><summary>{t("未匹配及说明", "Skipped rows and notes")} · {notes.length}</summary>
+      <pre style={{maxHeight:200, overflow:"auto", whiteSpace:"pre-wrap"}}>{notes.join("\n")}</pre></details>}
+    {!!rows.length && <>
+      {!!missingType && <label>{t("未注明或无法识别类型的资料", "Missing or unfamiliar types")} · {missingType}
+        <select disabled={busy} value={fallback} onChange={e => setFallback(e.target.value as MaterialType | "")}>
+          <option value="">{t("暂不写入这些条目", "Skip these rows for now")}</option>
+          {kinds.map(k => <option key={k} value={k}>{types[k][zh ? 0 : 1]}</option>)}
+        </select></label>}
+      <div className="batch-catalog-resource-list">
+        {rows.slice(page*50, page*50+50).map(row => <label key={row.resourceId}>
+          <input type="checkbox" disabled={busy} checked={!excluded.has(row.resourceId)} onChange={() => {
+            const next = new Set(excluded);
+            if (!next.delete(row.resourceId)) next.add(row.resourceId);
+            setExcluded(next);
+          }}/>
+          <span>{[row.filename + " → " + row.title, row.author, row.year, row.publisher,
+            category(row.kind) ? types[category(row.kind)!][zh ? 0 : 1] : [row.kind, fallback && types[fallback][zh ? 0 : 1]].filter(Boolean).join(" → ")].filter(Boolean).join(" · ")}</span>
+        </label>)}
+      </div>
+      {rows.length > 50 && <nav className="catalog-review-pages">
+        <button type="button" disabled={busy || !page} onClick={() => setPage(page-1)}>{t("上一页", "Previous")}</button>
+        {page+1} / {Math.ceil(rows.length/50)}
+        <button type="button" disabled={busy || (page+1)*50 >= rows.length} onClick={() => setPage(page+1)}>{t("下一页", "Next")}</button>
+      </nav>}
+      <button type="button" className="button button--primary" disabled={busy || !ready.length}
+        onClick={() => void run(apply)}>{t("确认将表中题录写入馆藏", "Confirm catalogue changes")} · {ready.length}</button>
+    </>}
+  </details>;
+}

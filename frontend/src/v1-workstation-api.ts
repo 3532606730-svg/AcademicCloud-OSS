@@ -93,7 +93,7 @@ export interface V1WorkstationApi {
   importBibliography(input: { rawText?: string; identifier?: string; projectId?: string; offset?: number;
     collectionImage?: import("../../backend/src/directory/collection-image.ts").CollectionImage }): Promise<{
     evidenceId?: string;
-    parsedCount: number; importedCount: number; importedSourceIds: string[]; duplicateCount: number; skippedCount: number; nextOffset: number | null;
+    parsedCount: number; importedCount: number; importedSourceIds: string[]; duplicateCount: number; skippedCount: number; skippedOffsets?: number[]; nextOffset: number | null;
   }>;
   listProjectMemory(projectId: string, kind?: ProjectMemoryKind): Promise<ProjectMemoryEntry[]>;
   createProjectMemory(projectId: string, input: { entryKind: ProjectMemoryKind; title: string; content: string; epistemicStatus?: EpistemicStatus; tags?: string[] }): Promise<ProjectMemoryEntry>;

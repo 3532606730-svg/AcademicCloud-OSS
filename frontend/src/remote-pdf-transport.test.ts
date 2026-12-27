@@ -1,6 +1,6 @@
 import type { PDFDataRangeTransport } from "pdfjs-dist";
 import { describe, expect, it, vi } from "vitest";
-import { remotePdfTransport } from "./remote-pdf-transport.ts";
+import { PDF_RANGE_BYTES as chunk, remotePdfTransport, startRemotePdf } from "./remote-pdf-transport.ts";
 class TransportDouble {
   onDataRange = vi.fn();
   constructor(_size: number, _data: Uint8Array, _done: boolean) {}
@@ -14,6 +14,50 @@ function response(range = "bytes 0-3/10", bytes = new Uint8Array([1, 2, 3, 4]), 
   return { status, headers: new Headers({ "content-range": range }), body: new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(bytes); controller.close(); } }) };
 }
 describe("remote PDF ranges", () => {
+  it("starts both ends before worker setup and avoids predicting already requested chunks on reversal", async () => {
+    const size = chunk * 5;
+    const fetcher = vi.fn(async (_url: string, init: RequestInit) => {
+      const range = new Headers(init.headers).get("Range")!.replace("=", " ");
+      return response(`${range}/${size}`, new Uint8Array(chunk));
+    });
+    const getUrl = vi.fn().mockResolvedValue("https://files.test/book");
+    const startup = startRemotePdf(size, getUrl, fetcher as unknown as typeof fetch);
+    await startup.head;
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    const transport = remotePdfTransport(TransportDouble as unknown as typeof PDFDataRangeTransport, size,
+      getUrl, vi.fn(), fetcher as unknown as typeof fetch, startup);
+    for (const [i, index] of [0, 4, 3, 2, 1].entries()) {
+      transport.requestDataRange(index * chunk, (index + 1) * chunk);
+      await vi.waitFor(() => expect(transport.onDataRange).toHaveBeenCalledTimes(i + 1));
+    }
+    expect(fetcher).toHaveBeenCalledTimes(5);
+    expect(getUrl).toHaveBeenCalledTimes(6);
+    transport.abort();
+  });
+  it("discards both early reads after URL renewal", async () => {
+    const size = chunk + 1;
+    const fetcher = vi.fn().mockResolvedValueOnce(response()).mockResolvedValueOnce(response())
+      .mockResolvedValueOnce(response(`bytes 0-${chunk - 1}/${size}`, new Uint8Array(chunk)))
+      .mockResolvedValueOnce(response(`bytes ${chunk}-${chunk}/${size}`, new Uint8Array([9])));
+    const getUrl = vi.fn().mockResolvedValueOnce("/old").mockResolvedValue("/new");
+    const startup = startRemotePdf(size, getUrl, fetcher);
+    await startup.head;
+    const transport = remotePdfTransport(TransportDouble as unknown as typeof PDFDataRangeTransport, size,
+      getUrl, vi.fn(), fetcher, startup);
+    transport.requestDataRange(0, chunk);
+    await vi.waitFor(() => expect(transport.onDataRange).toHaveBeenCalledTimes(1));
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual(["/old", "/old", "/new", "/new"]);
+    expect(fetcher.mock.calls[0]![1].signal.aborted).toBe(true);
+    expect(fetcher.mock.calls[1]![1].signal.aborted).toBe(true);
+    transport.abort();
+  });
+  it("cancels before engine startup without sending a request", async () => {
+    const fetcher = vi.fn();
+    const startup = startRemotePdf(chunk, async () => "/book", fetcher);
+    startup.abort();
+    await startup.head;
+    expect(fetcher).not.toHaveBeenCalled();
+  });
   it.each([false, true])("overlaps header and trailer and retries a bad prediction only on demand (%s)", async fail => {
     const size = 256 * 1024;
     const header = Promise.withResolvers<ReturnType<typeof response>>();

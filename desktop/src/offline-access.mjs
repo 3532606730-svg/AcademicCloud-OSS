@@ -7,7 +7,12 @@ const leaseMs = 24 * 60 * 60 * 1000;
 // Every way in which no connection comes about, such as a proxy that was closed. A wrong certificate is not one of them.
 const networkError = /^ERR_(?:INTERNET_DISCONNECTED|NETWORK_(?:CHANGED|IO_SUSPENDED|ACCESS_DENIED)|NAME_(?:NOT_RESOLVED|RESOLUTION_FAILED)|DNS_[A-Z_]+|CONNECTION_[A-Z_]+|ADDRESS_UNREACHABLE|TIMED_OUT|EMPTY_RESPONSE|PROXY_CONNECTION_FAILED|TUNNEL_CONNECTION_FAILED|SOCKS_CONNECTION_[A-Z_]+|HTTP2_PING_FAILED)$/u;
 export function coreUnavailable(error) {
-  const code = String(error?.code ?? error?.cause?.code ?? error?.message ?? "").match(/\bERR_[A-Z_]+\b/u)?.[0];
+  if (error?.name === "AbortError" || error instanceof SyntaxError) return false;
+  const raw = String(error?.code ?? error?.cause?.code ?? error?.message ?? "");
+  // Fetch can resolve after headers and then lose the socket during json().
+  if (["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "ENETUNREACH", "EHOSTUNREACH",
+    "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_BODY_TIMEOUT"].includes(raw)) return true;
+  const code = raw.match(/\bERR_[A-Z0-9_]+\b/u)?.[0];
   return networkError.test(code ?? "") || error?.name === "TimeoutError";
 }
 
@@ -331,7 +336,7 @@ export class DesktopOfflineAccess {
       if (!validAccount(account?.id) || (account.role !== undefined && !["member", "owner"].includes(account.role))) return { state: "unavailable" };
       const loginName = validLoginName(account.loginName) ? account.loginName : "";
       return { state: "online", accountId: account.id, account: { id: account.id, loginName, role: account.role === "owner" ? "owner" : "member" } };
-    } catch { return { state: "unavailable" }; }
+    } catch (error) { return { state: coreUnavailable(error) ? "offline" : "unavailable" }; }
   }
 
   async available(keys = null) {

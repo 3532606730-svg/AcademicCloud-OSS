@@ -5,7 +5,7 @@ export { SHARED_REVIEW_WRITES } from "./shared-review.js";
 import { sameResearchSource } from "./project-scope.js";
 import { writingScope } from "./manuscript-tools-contract.js";
 import { usesV49Tools, V49_REGISTRY, usesV47Tools, usesV41Tools, usesV40Tools } from "./research-instructions.js";
-import { AGENT_BIBLIOGRAPHY_IMPORT_LIMIT, type AgentRunState, type CoreExecutionContext, type ExplicitScope, type Json } from "./contracts.js";
+import { type AgentRunState, type CoreExecutionContext, type ExplicitScope, type Json } from "./contracts.js";
 import { providerJson } from "./provider-model.js";
 import { ResearchToolError, type RegisteredResearchTool } from "./tool-registry.js";
 import { parseBoundedToolObject } from "./tool-input.js";
@@ -21,11 +21,12 @@ import { localQueryLimit, type DeepResearchRunRecord, type DeepResearchService }
 import type { SharedManuscriptsService } from "../shared-projects/shared-manuscripts.js";
 import type { ResearchProjectsService } from "../manuscripts/projects-service.js";
 import { autoParseBibliographyText, importedBibliography } from "../research/bibliography-importer.js";
-import { importedWorkKey } from "../bibliography/import-identity.js";
+import { createHash } from "node:crypto";
 import { selectedWholeSource, type SourceVersion } from "./contracts.js";
 import type { Persistence } from "../persistence/contracts.js";
 
 export interface ScholarlyV2AgentDeps {
+  readonly store?:ResearchAgentStore;
   readonly knowledge?: ScholarlyKnowledgeService;
   readonly classicalTei?: ClassicalTeiService;
   readonly publication?: ScholarlyPublicationService;
@@ -167,6 +168,28 @@ type SearchReadOptions = {
   locateSource?: (p: ResearchAgentPrincipal, locator: {resourceId: string; sourceId: string}) => Promise<{source: SourceVersion; libraryId: string | null} | null>;
   includeDevice?: (ctx: CoreExecutionContext, searchId?: string) => boolean | "selected_external";
 };
+
+function bibliographyPlan(deps:ScholarlyV2AgentDeps,p:ResearchAgentPrincipal,runId:string,input:Record<string,unknown>) {
+  const projectId=String(input.projectId);
+  const actor=need(deps.persistence).repositories.accounts.findById(p.accountId);
+  if (!actor) throw new ResearchToolError("not_found_or_forbidden");
+  if ((input.fromAttachment===true)===(typeof input.rawText==="string")) throw new ResearchToolError("invalid_input");
+  const raw=input.fromAttachment===true ? need(deps.store).bibliographyForTurn(p,runId) : String(input.rawText);
+  let examined=0;
+  const records=autoParseBibliographyText(raw,entries=>{ examined=entries.length; return entries; });
+  if (!records.length) throw new ResearchToolError("invalid_input");
+  const keys=need(deps.projects).existingFilelessWorkKeys(actor,projectId,new Set(records.map(r=>r.dedupKey)));
+  const fresh=records.filter(row=>{
+    if (keys.has(row.dedupKey)) return false;
+    keys.add(row.dedupKey);
+    return true;
+  });
+  // The bound preview also prevents extending an old first-100 approval to a larger import.
+  const digest=createHash("sha256").update(raw);
+  for (const row of fresh) digest.update(JSON.stringify([row.dedupKey]));
+  return {actor,projectId,fresh,summary:{examined,importCount:fresh.length,duplicateCount:records.length-fresh.length,
+    skippedCount:examined-records.length,sourceDigest:digest.digest("hex")}};
+}
 
 function buildRawTools(deps: ScholarlyV2AgentDeps, historicalV29 = false, historicalV37 = false, options: SearchReadOptions = {}): RegisteredResearchTool[] {
   const priorReview=options.historicalV41 || options.historicalV42;
@@ -350,30 +373,20 @@ function buildRawTools(deps: ScholarlyV2AgentDeps, historicalV29 = false, histor
           sources: sources.filter(Boolean), nextOffset: end < task.findings.length ? end : null };
       },
     ),
-    writeTool("import_bibliography_records", "bibliography_import_v1",
-      "Parse BibTeX, RIS, or CSL-JSON bibliography text and import deduplicated references into a research project.",
-      ["projectId", "rawText"], { projectId: { type: "string" }, rawText: { type: "string", minLength: 1, maxLength: 524288 } },
-      (ctx, i) => {
-        const projects = need(deps.projects);
-        const account = need(deps.persistence).repositories.accounts.findById(ctx.authenticatedAccountId);
-        if (!account) throw new ResearchToolError("not_found_or_forbidden");
-        const actor = { id: account.id, loginName: account.loginName, role: account.role };
-        const records = autoParseBibliographyText(String(i.rawText));
-        if (!records.length) throw new ResearchToolError("invalid_input");
-        const projectId = String(i.projectId);
-        const existing = projects.listSources(actor, projectId);
-        const existingKeys = new Set(existing.flatMap((s) => (s.bibliography ? [importedWorkKey(s.bibliography)] : [])));
-        const importedIds: string[] = [];
-        for (const rec of records.slice(0, AGENT_BIBLIOGRAPHY_IMPORT_LIMIT)) {
-          if (existingKeys.has(rec.dedupKey)) continue;
-          existingKeys.add(rec.dedupKey);
-          const added = projects.addFilelessSource(actor, projectId, {
-            bibliography: importedBibliography(rec),
-            note: rec.note ?? rec.abstract?.slice(0, 1000) ?? `Imported via Agent (${rec.sourceFormat})`,
-          });
-          importedIds.push(added.id);
+    writeTool("import_bibliography_records", "bibliography_import_v2",
+      "Import all usable BibTeX, RIS, CSL or Zotero JSON records into the private project, skipping duplicates. For a single attached bibliography use fromAttachment=true instead of copying the text. Otherwise supply rawText. Choose exactly one.",
+      ["projectId"], { projectId:{type:"string"}, rawText:{type:"string",minLength:1,maxLength:524288}, fromAttachment:{type:"boolean",enum:[true]} },
+      (ctx,i)=>{
+        const {actor,projectId,fresh,summary}=bibliographyPlan(deps,{accountId:ctx.authenticatedAccountId,authRevision:ctx.authRevision},ctx.runId,i);
+        const projects=need(deps.projects);
+        let first:string|undefined;
+        for (const rec of fresh) {
+          const added=projects.addFilelessSource(actor,projectId,{bibliography:importedBibliography(rec),
+            note:rec.note ?? rec.abstract ?? `Imported via Agent (${rec.sourceFormat})`});
+          first??=added.id;
         }
-        return { entityId: importedIds[0] ?? `bib_${projectId}`, value: { entry: { id: importedIds[0] ?? `bib_${projectId}`, parsedCount: records.length, importedCount: importedIds.length, importedSourceIds: importedIds } } };
+        const id=first??`bib_${projectId}`;
+        return {entityId:id,value:{entry:{id,...summary}}};
       },
     ),
     writeTool("propose_shared_manuscript_patch", options.historicalV49 ? "shared_manuscript_patch_v1" : options.historicalV51 ? "shared_manuscript_patch_v2" : "shared_manuscript_patch_v4",
@@ -463,6 +476,10 @@ export function createScholarlyV2Operations(deps: ScholarlyV2AgentDeps, deviceRe
         const project = need(deps.projects).getProject(account, projectId);
         if (project.archivedAt || project.status === "archived") throw new ResearchToolError("not_found_or_forbidden");
       } catch (error) { wrapErr(error); }
+    }
+    if (action==="import_bibliography_records") {
+      const {summary}=bibliographyPlan(deps,principal,run.envelope.runId,fields);
+      return {tool,input,before:json(summary)};
     }
     if (action === "create_scholarly_link" && usesV40Tools(run.envelope.registryVersion)) {
       try {

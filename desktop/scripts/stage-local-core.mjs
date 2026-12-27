@@ -105,7 +105,8 @@ export async function bundleLocalCore(repoRoot, target) {
   // The workstation supplies the account's directory at runtime. Keep the server-only fallback out of the public package.
   const bundled = await build({
     absWorkingDir: repoRoot,
-    entryPoints: { "local-runtime/entry": "backend/src/local-runtime/entry.ts" },
+    entryPoints: { "local-runtime/entry": "backend/src/local-runtime/entry.ts",
+      "contracts/bibliography-batches": "backend/src/contracts/bibliography-batches.ts" },
     outdir: target,
     bundle: true, splitting: true, format: "esm", platform: "node", target: "node24",
     packages: "external", external: ["*/database-directory.js", "*/capability-matrix.js"],

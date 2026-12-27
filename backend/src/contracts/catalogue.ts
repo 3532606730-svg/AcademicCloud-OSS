@@ -2,6 +2,24 @@ import type { MaterialClass } from "../bibliography/bibliography.js";
 import type { MaterialType } from "../metadata/metadata.js";
 import type { CatalogEvidenceSummary, ImportedCatalogResult } from "../catalog-batch/contracts.js";
 
+export interface CatalogTableRow {
+  resourceId: string;
+  filename: string;
+  title: string;
+  author?: string;
+  year?: string;
+  publisher?: string;
+  kind?: string;
+  row: number;
+  sourceId: string | null;
+  materialType: MaterialType;
+}
+
+export interface CatalogTablePreview {
+  preview: CatalogPreview | null;
+  skipped: Array<{ row: number; reason: "stale" | "recorded" | "invalid" }>;
+}
+
 export interface CatalogFieldDiff {
   field: string;
   currentValue: unknown;

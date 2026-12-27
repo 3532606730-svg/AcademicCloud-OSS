@@ -1,7 +1,7 @@
 import { isSelectedHoldings } from "../drive/document-source.js";
 import { projectHoldingId } from "../manuscripts/project-holdings.js";
 import { GLOBAL_SEARCH_KINDS } from "../contracts/global-search.js";
-import { isInvestigationSummary, runDeadlineTime, WORKSPACE_MODULES } from "./contracts.js";
+import { RESEARCH_ATTACHMENT_FORMATS, isInvestigationSummary, runDeadlineTime, WORKSPACE_MODULES } from "./contracts.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { Persistence } from "../persistence/contracts.js";
 import { cachedPrepare, type SqliteDatabase } from "../persistence/sqlite/database.js";
@@ -230,7 +230,7 @@ function assertReadScope(envelope: RunEnvelope, data: Pick<SourceReadInput, "sou
 }
 
 function envelope(v: unknown): asserts v is RunEnvelope {
-  exact(v, ["contractVersion", "runId", "requestId", "turnId", "conversationId", "conversationRevision", "accountId", "workspace", "scope", "provider", "registryVersion", "budget"], ["referents", "webEnabled", "desktopOcr", "submissionReview", "retainedDesktopOcrId", "devicePageOcr", "desktopOcrCatalogue"]);
+  exact(v, ["contractVersion", "runId", "requestId", "turnId", "conversationId", "conversationRevision", "accountId", "workspace", "scope", "provider", "registryVersion", "budget"], ["referents", "webEnabled", "attachment", "desktopOcr", "submissionReview", "retainedDesktopOcrId", "devicePageOcr", "desktopOcrCatalogue"]);
   one(v.contractVersion, [1]); for (const key of ["runId", "requestId", "turnId", "conversationId", "accountId", "registryVersion"]) id(v[key]);
   num(v.conversationRevision, 1); workspace(v.workspace,true);
   if (v.devicePageOcr !== undefined) {
@@ -244,6 +244,15 @@ function envelope(v: unknown): asserts v is RunEnvelope {
   assertResearchScope(v.scope);
   if (v.webEnabled !== undefined) bool(v.webEnabled);
   const scope = v.scope;
+  if (v.attachment !== undefined) {
+    exact(v.attachment,["digest","format","records","bytes"]);
+    str(v.attachment.digest,64);
+    if (!SHA.test(v.attachment.digest) || !["auto","none","library","project","objects"].includes(scope.kind)
+      || v.submissionReview || v.devicePageOcr || v.retainedDesktopOcrId || v.desktopOcr) fail("invalid_input");
+    one(v.attachment.format,RESEARCH_ATTACHMENT_FORMATS);
+    num(v.attachment.bytes,1,Number.MAX_SAFE_INTEGER);
+    num(v.attachment.records,1,Number.MAX_SAFE_INTEGER);
+  }
   if (v.workspace.navigation.operationLibraryId !== undefined) {
     id(v.workspace.navigation.operationLibraryId);
     if (scope.kind !== "auto" || !v.workspace.reader || v.workspace.navigation.module !== "reader" ||
@@ -427,6 +436,13 @@ export class ResearchAgentStore {
       return this.conversation(p, result);
     });
   }
+  requireConversation(p: ResearchAgentPrincipal, conversationId: string): void {
+    this.transaction(() => {
+      this.principal(p); id(conversationId);
+      if (!this.sql<[string,string],{id:string}>("SELECT id FROM research_agent_conversations WHERE id=? AND account_id=?")
+        .get(conversationId,p.accountId)) fail("not_found_or_forbidden");
+    });
+  }
   getConversation(p: ResearchAgentPrincipal, conversationId: string): ConversationContext {
     return this.transaction(() => this.conversationView(p, conversationId));
   }
@@ -494,7 +510,7 @@ export class ResearchAgentStore {
       return run;
     });
   }
-  createRun(p: ResearchAgentPrincipal, input: RunEnvelope, submissionDigest?: string): AgentRunState {
+  createRun(p: ResearchAgentPrincipal, input: RunEnvelope, submissionDigest?: string, attachmentText?:string): AgentRunState {
     envelope(input);
     // Referents are always loaded from this account's stored conversation.
     const { referents: _untrustedReferents, ...supplied } = input;
@@ -518,7 +534,30 @@ export class ResearchAgentStore {
       const stamp = this.stamp();
       this.sql("INSERT INTO research_agent_runs(id,account_id,conversation_id,request_id,request_digest,auth_revision,envelope_json,status,revision,lease_epoch,created_at,updated_at) VALUES(?,?,?,?,?,?,?,'queued',1,0,?,?)")
         .run(input.runId, p.accountId, c.conversationId, input.requestId, requestDigest, p.authRevision, json(stored, RESEARCH_AGENT_LIMITS.snapshotBytes), stamp, stamp);
+      if (input.attachment) {
+        if (!attachmentText || createHash("sha256").update(attachmentText).digest("hex")!==input.attachment.digest) fail("invalid_input");
+        this.sql("INSERT INTO research_turn_attachments(run_id,account_id,body) VALUES(?,?,?)").run(input.runId,p.accountId,attachmentText);
+      }
       return this.state(this.row(p, input.runId));
+    });
+  }
+  // A confirmed import can be reviewed while the model lease is paused.
+  bibliographyForTurn(p:ResearchAgentPrincipal,runId:string) {
+    const run=this.load(p,runId);
+    const meta=run.envelope.attachment;
+    if (!meta || !["bib","ris","json","txt"].includes(meta.format)) return fail("invalid_input");
+    const row=this.sql<[string,string],{body:string}>("SELECT body FROM research_turn_attachments WHERE account_id=? AND run_id=?").get(p.accountId,runId);
+    if (!row || createHash("sha256").update(row.body).digest("hex")!==meta.digest) return fail("source_changed");
+    return row.body;
+  }
+  attachmentForRun(context:CoreExecutionContext) {
+    return this.inRunTransaction(context,run=>{
+      const meta=run.envelope.attachment;
+      if (!meta) return fail("tool_not_allowed");
+      const row=this.sql<[string,string],{body:string}>("SELECT body FROM research_turn_attachments WHERE account_id=? AND run_id=?")
+        .get(context.authenticatedAccountId,context.runId);
+      if (!row) return fail("context_unavailable");
+      return {meta,text:row.body};
     });
   }
   load(p: ResearchAgentPrincipal, runId: string): AgentRunState { return this.transaction(() => this.state(this.row(p, runId))); }

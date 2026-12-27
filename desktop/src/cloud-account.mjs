@@ -105,7 +105,7 @@ export async function requestAccountJson({path,method,body,origin,authority,fetc
     try {value=await readBoundedJson(response,maxResponseBytes);}
     catch {return await current() ? failure(response.ok ? 502 : response.status,"service_unavailable") : failure(404,"not_found");}
     if (signal?.aborted || !await current()) return failure(404,"not_found");
-    if (requiresProtocol && unversionedCore(response) && (path.endsWith("/selected")
+    if (requiresProtocol && unversionedCore(response) && (path.endsWith("/selected") || path.endsWith("/metadata/cataloguing-queue/latest")
         ? response.status===404 && value?.error==="not_found"
         : response.status===400 && value?.error==="invalid_request"))
       return {statusCode:response.status,body:{error:"server_upgrade_required"}};

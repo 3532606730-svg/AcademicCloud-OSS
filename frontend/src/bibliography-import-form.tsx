@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { V1WorkstationApi } from "./v1-workstation-api.ts";
 
-const MAX_IMPORT_BYTES = 8 * 1024 * 1024;
+import { invalidEntriesLabel } from "./bibliography-notice.ts";
+import { bibliographyBatches } from "../../backend/src/contracts/bibliography-batches.ts";
 class ImportInputError extends Error {}
 
 export function BibliographyImportForm({ api, projectId, zh, onImported, files, onFilesChange, projectPicker, onBusy }: {
@@ -21,7 +22,7 @@ export function BibliographyImportForm({ api, projectId, zh, onImported, files, 
   const active = useRef(true);
   const submitting = useRef(false);
   const stopRequested = useRef(false);
-  const cursors = useRef(new Map<File | null, number>());
+  const cursors = useRef(new Map<File | null, { first: number; offset: number; valid: number; invalid: number[]; large: number[] }>());
   const currentProject = useRef(projectId);
   currentProject.current = projectId;
   const pending = files ?? ownFiles;
@@ -49,40 +50,62 @@ export function BibliographyImportForm({ api, projectId, zh, onImported, files, 
     for (const file of entries) {
       if (!current() || stopRequested.current) break;
       const label = file?.name ?? t("粘贴内容", "Pasted reference");
+      const state = cursors.current.get(file) ?? { first: 0, offset: 0, valid: 0, invalid: [] as number[], large: [] as number[] };
       try {
-        if (file && (!file.size || file.size > MAX_IMPORT_BYTES)) throw new ImportInputError(t("请选择 8 MiB 以内的非空书目文件。", "Choose a non-empty bibliography file of up to 8 MiB."));
         const raw = file ? (await file.text()).trim() : input.trim();
         if (!current() || stopRequested.current) break;
         const structured = /^[{[@]/u.test(raw) || /^TY\s*-\s*/mu.test(raw);
         const identifier = !structured && raw && !raw.includes("\n");
-        if (raw.length > MAX_IMPORT_BYTES || new Blob([JSON.stringify(identifier ? { projectId, identifier: raw } : { projectId, rawText: raw, offset: raw.length })]).size > MAX_IMPORT_BYTES) {
-          throw new ImportInputError(t("书目超过单次 8 MiB 的传输上限，请拆分输入。", "This bibliography exceeds the 8 MiB request limit. Split the input into smaller files."));
+        if (!raw) throw new ImportInputError(t("文件里没有可读取的题录。", "This file is empty."));
+        const batches = identifier ? [{first: 0, count: 1, rawText: raw, oversized: false}] : bibliographyBatches(raw, projectId);
+        let incomplete = false;
+        for (const batch of batches) {
+          if (!current() || stopRequested.current) { incomplete = true; break; }
+          if (batch.first < state.first) continue;
+          if (batch.oversized) {
+            skipped++;
+            state.large.push(batch.first+1);
+            state.first = batch.first + batch.count;
+            cursors.current.set(file, state);
+            continue;
+          }
+          while (true) {
+            if (!current() || stopRequested.current) { incomplete = true; break; }
+            const result = await api.importBibliography(identifier ? { projectId, identifier: raw } :
+              { projectId, rawText: batch.rawText, offset: state.offset });
+            if (!current()) { incomplete = true; break; }
+            imported += result.importedCount;
+            if (result.duplicateCount === undefined || result.skippedCount === undefined || result.nextOffset === undefined) {
+              throw new ImportInputError(t("此版本未返回分批导入回执。请更新工作站后重试，已保存的书目会自动去重。", "Update the workstation to continue this import. A retry checks previously saved references."));
+            }
+            duplicates += result.duplicateCount;
+            skipped += result.skippedCount;
+            state.valid += result.parsedCount;
+            if (result.skippedOffsets?.length) state.invalid.push(...result.skippedOffsets.map(index => batch.first + index + 1));
+            setNotice(summary());
+            if (result.nextOffset == null) {
+              state.first = batch.first + batch.count;
+              state.offset = 0;
+              cursors.current.set(file, state);
+              break;
+            }
+            if (!Number.isSafeInteger(result.nextOffset) || result.nextOffset <= state.offset || result.nextOffset >= batch.count) throw new Error("Invalid import cursor");
+            state.offset = result.nextOffset;
+            cursors.current.set(file, state);
+          }
+          if (incomplete) break;
         }
-        let offset = cursors.current.get(file) ?? 0;
-        let valid = 0;
-        while (current() && !stopRequested.current) {
-          const result = await api.importBibliography(identifier ? { projectId, identifier: raw } : { projectId, rawText: raw, offset });
-          if (!current()) break;
-          imported += result.importedCount;
-          if (result.duplicateCount === undefined || result.skippedCount === undefined || result.nextOffset === undefined) {
-            throw new ImportInputError(t("此版本未返回分批导入回执。请更新工作站后重试，已保存的书目会自动去重。", "Update the workstation to continue this import. A retry checks previously saved references."));
-          }
-          duplicates += result.duplicateCount;
-          skipped += result.skippedCount;
-          valid += result.parsedCount;
-          setNotice(summary());
-          if (result.nextOffset == null) {
-            if (!valid && !cursors.current.has(file)) throw new ImportInputError(t("没有查到可导入的题录。", "No reference could be resolved."));
-            cursors.current.delete(file);
-            completed.add(file);
-            break;
-          }
-          if (!Number.isSafeInteger(result.nextOffset) || result.nextOffset <= offset || result.nextOffset > raw.length) throw new Error("Invalid import cursor");
-          offset = result.nextOffset;
-          cursors.current.set(file, offset);
+        if (!incomplete && current()) {
+          cursors.current.delete(file);
+          if (!state.valid) throw new ImportInputError(t("没有查到可导入的题录，请检查格式和题名。", "No reference could be resolved. Check the format and titles."));
+          completed.add(file);
         }
       } catch (error) {
         failed.push(label + " · " + (error instanceof ImportInputError ? error.message : t("未确认导入，输入已保留。", "Import unconfirmed. Input retained.")));
+      } finally {
+        if (state.invalid.length) failed.push(label + " · " + invalidEntriesLabel(state.invalid, zh));
+        if (state.large.length) failed.push(label + t(" · 以下条目单独超过 8 MiB，请缩短摘要或附注后重试。条目 ",
+          " · Shorten abstracts or notes over 8 MiB and retry. Entries ") + state.large.join(", "));
       }
     }
     if (current()) {

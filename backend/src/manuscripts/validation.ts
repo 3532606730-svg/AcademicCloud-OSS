@@ -152,9 +152,9 @@ export function normalizeFilelessBibliography(value: unknown): FilelessBibliogra
     volume: opt(raw.volume, 64),
     issue: opt(raw.issue, 64),
     pages: opt(raw.pages, 64),
-    doi: opt(raw.doi, 200),
+    doi: opt(raw.doi, 65536),
     isbn: opt(raw.isbn, 64),
-    url: opt(raw.url, 600),
+    url: opt(raw.url, 65536),
     itemType,
   };
 }

@@ -169,11 +169,20 @@ export async function requestCatalogueMetadata(kind, input, connection) {
 
 export async function requestLibraryCataloguing(kind,input,connection) {
   if (connection.authority.state !== "online" || !validId(input?.libraryId)) return {statusCode:503};
+  if (kind==="library_cataloguing_details") {
+    const {batchId,filter,cursor,selectedHoldings}=input;
+    return requestAccountJson({...connection, method:"POST", requiresProtocol:true,
+      path:"/api/libraries/"+input.libraryId+"/metadata/cataloguing-details",
+      body:JSON.stringify({batchId,filter,cursor,selectedHoldings}),maxResponseBytes:262144});
+  }
   const root="/api/libraries/"+input.libraryId+"/metadata/cataloguing-queue";
   if (kind==="library_cataloguing_start" && validId(input.requestId) && ["uncatalogued","incomplete"].includes(input.filter)) {
     return requestAccountJson({...connection,method:"POST",requiresProtocol:input.selectedHoldings!==undefined,path:input.selectedHoldings===undefined ? root : root+"/selected",
       body:JSON.stringify({requestId:input.requestId,filter:input.filter,selectedHoldings:input.selectedHoldings}),maxResponseBytes:4096});
   }
+  if (kind==="library_cataloguing_status" && input.latest===true && input.batchId===undefined)
+    return requestAccountJson({...connection,method:"POST",requiresProtocol:true,path:root+"/latest",
+      body:JSON.stringify({selectedHoldings:input.selectedHoldings}),maxResponseBytes:4096});
   if (kind==="library_cataloguing_status" && /^[a-f0-9]{64}$/u.test(input.batchId ?? ""))
     return requestAccountJson({...connection,method:"GET",path:root+"/"+input.batchId,maxResponseBytes:4096});
   return {statusCode:400};

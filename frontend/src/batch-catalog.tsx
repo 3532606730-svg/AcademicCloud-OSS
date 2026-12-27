@@ -1,3 +1,4 @@
+import { CatalogueTableImport } from "./catalogue-table-import.tsx";
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { MAX_SELECTED_HOLDINGS } from "../../backend/src/drive/document-source.ts";
 
@@ -533,6 +534,10 @@ function CatalogSession({
         }} />}
       </>}
       {!historyOnly && <>
+      {api.previewCatalogueTable && api.discoverLibraryCatalogue && api.applyCatalogBatchResults &&
+        <CatalogueTableImport api={api} libraryId={library.id} zh={zh} busy={busy} onBusy={setBusy}
+          selected={holdings.length || initialHoldings.length ? selectedHoldings : undefined}
+          onApplied={() => { setHistoryRevision(n => n + 1); onApplied(); }} />}
       {localExportError && <div className="alert alert--error" role="alert">{direct ? <>
         {zh ? "暂时无法准备这些文献的核验材料。" : "Could not prepare the selected documents for review."}
         <details><summary>{zh ? "故障详情" : "Troubleshooting"}</summary>{localExportError}</details>

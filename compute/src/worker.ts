@@ -1,4 +1,6 @@
 import { setTimeout as wait } from "node:timers/promises";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { CATALOGUE_ENGINE_HEADER, type CatalogueEngineReport } from "@academiccloud/compute-contracts";
 import type {
   DerivedComputeErrorCode,
   DerivedComputeResult,
@@ -83,6 +85,10 @@ export interface ComputeWorkerRuntime {
   close(): Promise<void>;
 }
 
+// An inspector is shared across concurrent documents. Only a real adapter
+// call counts as OCR activity, never a page read from a previous OCR cache.
+const paddleActivity = new AsyncLocalStorage<{ called: boolean }>();
+const paddleInspectors = new WeakSet<BoundedPdfTextSource>();
 export function createDefaultComputeWorkerRuntime(): ComputeWorkerRuntime {
   const emergencyLegacyOcr = process.env.ACADEMICCLOUD_OCR_EMERGENCY_LEGACY === "1";
   const ocrAdapter = createConfiguredOcrAdapter(process.env, () =>
@@ -90,7 +96,16 @@ export function createDefaultComputeWorkerRuntime(): ComputeWorkerRuntime {
       ? new PaddleOcrSidecarAdapter()
       : new TesseractCliOcrAdapter(),
   );
-  const inspector = new PdfJsFrontMatterInspector(ocrAdapter, true);
+  const paddle = ocrAdapter instanceof PaddleOcrSidecarAdapter;
+  const inspector = new PdfJsFrontMatterInspector(paddle ? {
+    recognizePage(input, signal) {
+      const activity = paddleActivity.getStore();
+      if (activity) activity.called = true;
+      return ocrAdapter.recognizePage(input, signal);
+    },
+    close: () => ocrAdapter.close(),
+  } : ocrAdapter, true);
+  if (paddle) paddleInspectors.add(inspector);
   const reasoner = process.env.NODE_ENV === "production" ? new LlamaServerBibliographicReasoner() : undefined;
   return {
     inspector,
@@ -238,7 +253,9 @@ export class HttpPdfRangeSource implements PdfRangeSource {
           signal: requestSignal,
         });
         if (response.status === 206) buffer = await response.arrayBuffer();
-        else await response.body?.cancel().catch(() => undefined);
+        // cancel() closes the stream immediately. Transport cleanup can settle
+        // later and must not hold up renewal, retry backoff or error delivery.
+        else void response.body?.cancel().catch(() => undefined);
       } catch (error: unknown) {
         if (signal?.aborted) throw cancelledBy(signal);
         if (requestSignal.aborted) throw requestSignal.reason ?? error;
@@ -329,10 +346,24 @@ export async function computeMetadataSuggestions(
   closeResources = true,
 ): Promise<MetadataSuggestionComputeOutput> {
   if (!inspector.inspectRange) throw new Error("compute inspector requires bounded range support");
+  // Only a claimed job in a retained runtime can overlap cold startup with
+  // inspection. The shared server detaches cancelled waiters independently.
+  signal?.throwIfAborted();
+  const preparing = new AbortController();
+  const startup = !closeResources && reasoner instanceof LlamaServerBibliographicReasoner
+    ? reasoner.prepare(signal ? AbortSignal.any([signal, preparing.signal]) : preparing.signal)
+    : undefined;
+  // Observe an early failure immediately, then surface it at the reasoning
+  // boundary. A failed inspection still owns its original diagnostic.
+  void startup?.catch(() => {});
   let inspection;
   try {
     onStage?.("pdf_inspection");
     inspection = await inspector.inspectRange(source, SUGGESTION_LIMITS, signal);
+  } catch (error) {
+    preparing.abort();
+    await startup?.catch(() => {});
+    throw error;
   } finally {
     try {
       if (closeResources) await inspector.close?.();
@@ -355,6 +386,7 @@ export async function computeMetadataSuggestions(
     // Extraction and OCR are evidence stages, not successful AI cataloguing.
     // A successful callback must retain one schema-validated Qwen result.
     if (reasoner === undefined) throw new BibliographicIntelligenceError("reasoner_unavailable");
+    await startup;
     bibliography = await deriveIntelligentBibliography(inspection, reasoner, signal, legacyOcrFallback);
   } finally {
     try {
@@ -446,8 +478,10 @@ async function postResultWithRetry(
   timeoutMilliseconds = CORE_REQUEST_TIMEOUT_MILLISECONDS,
   beforeRequest?: () => void | Promise<void>,
   stages?: string,
+  engines?: CatalogueEngineReport,
 ): Promise<void> {
-  const headers = { ...(stages && {"x-ac-catalogue-ms":stages}), authorization: `Bearer ${claim.capability.token}`, "content-type": "application/json" };
+  const headers = { ...(stages && {"x-ac-catalogue-ms":stages}), ...(engines && { [CATALOGUE_ENGINE_HEADER]: engines }),
+    authorization: `Bearer ${claim.capability.token}`, "content-type": "application/json" };
   let lastError: unknown;
   for (let attempt = 0; attempt <= RESULT_CALLBACK_RETRY_DELAYS_MS.length; attempt += 1) {
     await beforeRequest?.();
@@ -519,6 +553,7 @@ export async function runComputeWorker(
     let sourceAccess: ComputeWorkerOutcome["sourceAccess"];
     let source: HttpPdfRangeSource | undefined;
     let workerStage: ComputeWorkerStage = "pdf_inspection";
+    let engines: CatalogueEngineReport | undefined;
     const inspectionStart = performance.now();
     let inferenceStart = inspectionStart, inferenceEnd = inspectionStart;
     try {
@@ -535,7 +570,8 @@ export async function runComputeWorker(
           : new TesseractCliOcrAdapter(),
       );
       const reasoner = options.reasoner ?? (process.env.NODE_ENV === "production" ? new LlamaServerBibliographicReasoner() : undefined);
-      const output = await computeMetadataSuggestions(
+      const activity = { called: false };
+      const output = await paddleActivity.run(activity, computeMetadataSuggestions,
         source,
         inspector,
         options.signal,
@@ -548,6 +584,10 @@ export async function runComputeWorker(
         },
         !options.retainRuntime,
       );
+      if (options.claim && reasoner instanceof LlamaServerBibliographicReasoner && process.env.NODE_ENV === "production") {
+        engines = !paddleInspectors.has(inspector) ? "nuextract3+other"
+          : activity.called ? "nuextract3+paddleocr" : "nuextract3+paddleocr-idle";
+      }
       result = { jobId: input.jobId, attemptId: input.attemptId, kind: "metadata_suggestion", state: "succeeded", output };
     } catch (error: unknown) {
       if (error instanceof PdfTextInspectionError) {
@@ -591,6 +631,7 @@ export async function runComputeWorker(
         options.claim && source && result.state === "succeeded"
           ? [source.downloadMs, inferenceStart - inspectionStart - source.downloadMs, inferenceEnd - inferenceStart]
               .map(ms => Math.max(0,Math.round(ms))).join(",") : undefined,
+        engines,
       );
     } catch (callbackError: unknown) {
       if (options.signal?.aborted) throw callbackError;

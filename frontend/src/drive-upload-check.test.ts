@@ -7,6 +7,42 @@ const files = (n: number) => Array.from({ length: n }, (_, index) => {
   return { file: new File(["x"], path), path, handle: null };
 });
 
+it("batches 3000 legacy folder checks without duplicating fresh files", async () => {
+  const { options, queued } = fixture(undefined);
+  const enqueue = vi.fn(options.enqueue);
+  options.api.listEntries = vi.fn().mockResolvedValue({ files: [
+    { folderId: null, state: "active", checksumAlgorithm: "md5", checksum: "different", sizeBytes: 1 },
+  ] });
+  const candidates = files(3000);
+  const { state } = await checkDriveBatch(candidates, { ...options, owner: false, enqueue });
+  expect(state.queued).toBe(3000);
+  expect(new Set(queued).size).toBe(3000);
+  expect(enqueue.mock.calls[0]![0]).toHaveLength(1);
+  expect(enqueue.mock.calls.length).toBeLessThan(50);
+});
+
+it.each([false, true])("flushes a short batch during a slow lookup unless cancelled (%s)", async cancel => {
+  vi.useFakeTimers();
+  try {
+    const { options, queued, controller } = fixture(undefined);
+    options.api.listEntries = vi.fn().mockResolvedValue({ files: [
+      { folderId: null, state: "active", checksumAlgorithm: "md5", checksum: "different", sizeBytes: 1 },
+    ] });
+    const candidates = files(3);
+    const pending = Promise.withResolvers<ArrayBuffer>();
+    vi.spyOn(candidates[2]!.file, "slice").mockReturnValue({ arrayBuffer: () => pending.promise } as Blob);
+    const run = checkDriveBatch(candidates, { ...options, owner: false });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(queued).toHaveLength(1);
+    if (cancel) controller.abort();
+    await vi.advanceTimersByTimeAsync(201);
+    expect(queued).toHaveLength(cancel ? 1 : 2);
+    pending.resolve(new Uint8Array([120]).buffer);
+    if (cancel) await expect(run).rejects.toMatchObject({name: "AbortError"});
+    else expect((await run).state.queued).toBe(3);
+  } finally { vi.useRealTimers(); }
+});
+
 function fixture(checkDriveIntake: AcademicCloudApi["checkDriveIntake"]) {
   const controller = new AbortController();
   const queued: DriveUploadFile[] = [];
@@ -16,6 +52,53 @@ function fixture(checkDriveIntake: AcademicCloudApi["checkDriveIntake"]) {
   };
   return { controller, queued, options };
 }
+
+it("allows later candidates through while one read is stalled", async () => {
+  vi.useFakeTimers();
+  try {
+    const candidates = files(512);
+    const stalled = Promise.withResolvers<ArrayBuffer>();
+    vi.spyOn(candidates[0]!.file, "slice").mockReturnValue({ arrayBuffer: () => stalled.promise } as Blob);
+    const { options, queued } = fixture(async (sizes, hashes) => sizes.map(() => !hashes));
+    const run = checkDriveBatch(candidates, options);
+    await vi.advanceTimersByTimeAsync(250);
+    const through = queued.length;
+    stalled.resolve(new Uint8Array([120]).buffer);
+    expect((await run).state.queued).toBe(512);
+    expect(new Set(queued).size).toBe(512);
+    expect(through).toBe(511);
+  } finally { vi.useRealTimers(); }
+});
+
+it("returns only unsubmitted candidates when a later lookup fails with reads in flight", async () => {
+  const candidates = files(800);
+  const lookup = Promise.withResolvers<boolean[]>();
+  let calls = 0;
+  const { options, queued } = fixture(async (sizes, hashes) => {
+    if (!hashes) return sizes.map(() => true);
+    if (++calls === 2) return lookup.promise;
+    return sizes.map(() => false);
+  });
+  const run = checkDriveBatch(candidates, options);
+  await vi.waitFor(() => expect(calls).toBe(2));
+  lookup.reject(new ApiError(403, "forbidden"));
+  const result = await run;
+  expect(result.state).toMatchObject({ queued: 256, failed: 544 });
+  expect(result.failed).toEqual(candidates.filter(item => !queued.includes(item)));
+});
+
+it("cancels before a stalled file read finishes", async () => {
+  const candidates = files(2);
+  const stalled = Promise.withResolvers<ArrayBuffer>();
+  const slice = vi.spyOn(candidates[0]!.file, "slice").mockReturnValue({ arrayBuffer: () => stalled.promise } as Blob);
+  const { options, queued, controller } = fixture(async (sizes, hashes) => sizes.map(() => !hashes));
+  const run = checkDriveBatch(candidates, options);
+  await vi.waitFor(() => expect(slice).toHaveBeenCalled());
+  controller.abort();
+  await expect(run).rejects.toMatchObject({ name: "AbortError" });
+  stalled.resolve(new Uint8Array([120]).buffer);
+  expect(queued).toHaveLength(0);
+});
 
 it("checks 2882 files in 15 requests without disclosing names or treating size as proof", async () => {
   const group = files(2882);

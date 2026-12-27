@@ -1,6 +1,5 @@
 import { describeWordFormatChange } from "./manuscript-word-format.ts";
 import { validWordFormatChange, wordReviewSurroundings } from "@academiccloud/compute-contracts/manuscript-types";
-import { AGENT_BIBLIOGRAPHY_IMPORT_LIMIT } from "../../backend/src/research-agent/contracts.ts";
 import { subscriptionSettings } from "../../backend/src/research-sources/federated-defaults.ts";
 import { pageRangeLabel, type PageNumberingStyle } from "../../backend/src/contracts/page-numbering.ts";
 import { CANONICAL_METADATA_FIELDS, TYPE_FIELD_NAMES } from "../../backend/src/metadata/metadata.ts";
@@ -272,8 +271,12 @@ export function researchReview(name: unknown, before: Fields, input: Fields, tex
       break;
     }
     case "import_bibliography_records":
-      add("导入范围", "Import scope", text(`只处理解析出的前 ${AGENT_BIBLIOGRAPHY_IMPORT_LIMIT} 条，再跳过重复书目。`,
-        `Only the first ${AGENT_BIBLIOGRAPHY_IMPORT_LIMIT} parsed records are considered. Duplicates in that set are skipped.`));
+      if (typeof before.importCount==="number") {
+        add("将导入", "To import", String(before.importCount));
+        add("重复", "Duplicates", String(before.duplicateCount));
+        add("缺少有效题名等，已跳过", "Unusable entries skipped", String(before.skippedCount));
+        if(input.fromAttachment) add("来源","Source",text("本轮书目附件","Attached bibliography"));
+      } else add("导入范围","Import scope",text("旧请求仅处理前 100 条，去重后导入。","Legacy request covers the first 100 parsed records. Duplicates are skipped."));
       add("书目原文", "Bibliography input", input.rawText, true);
       break;
     case "create_academic_subscription": {

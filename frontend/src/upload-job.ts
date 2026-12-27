@@ -1,6 +1,20 @@
 import type { FileEntry, MultipartTransfer } from "./api.ts";
 import type { RecoverableFileHandle } from "./file-source-recovery.ts";
 
+// Only the synchronous handoff from duplicate checking can supply a digest.
+// Neither a reselected file with the same name nor another queue inherits it.
+const checked = new WeakMap<object, { file: File; checksum: string }>();
+export function enqueueChecked<T extends { file: File }>(entries: T[], digests: string[], enqueue: (items: T[]) => void) {
+  entries.forEach((entry, i) => checked.set(entry, { file: entry.file, checksum: digests[i]! }));
+  try { enqueue(entries); }
+  finally { for (const entry of entries) checked.delete(entry); }
+}
+export function checkedUploadDigest(entry: { file: File }) {
+  const result = checked.get(entry);
+  checked.delete(entry);
+  return result?.file === entry.file ? result.checksum : undefined;
+}
+
 export type UploadPhase = "queued" | "checksum" | "reserving" | "uploading" | "paused" | "resumable" | "completing" | "verifying" | "complete" | "error" | "abandoned";
 
 export interface UploadJob {

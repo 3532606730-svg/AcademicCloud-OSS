@@ -324,7 +324,7 @@ interface DesktopHostBridge {
   bibliographyFolder?: {
     run(input:{action:"choose"|"stop"|"status"|"import"; projectId:string; id?:string; version?:string; folderId?:string; page?:number}): Promise<
       {ok:false;code:string}|{ok:true;folder:string|null;folderId?:string;unavailable?:boolean;limited?:boolean;page?:number;pageCount?:number;files:WatchedBibliographyFile[]}|
-      {ok:true;added:number;duplicates:number}>;
+      {ok:true;added:number;duplicates:number;skipped?:number;skippedEntries?:number[];oversizedEntries?:number[]}>;
     subscribe(callback:()=>void):()=>void;
   };
   saveProjectBibliography?(input: { projectId: string; expectedAccountId: string; format: "bibtex" | "ris" }):

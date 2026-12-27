@@ -1,3 +1,5 @@
+import {AttachmentTransfers,AttachmentTransferError,type AttachmentManifest,type AttachmentPart} from "./attachment-transfer.js";
+import { INLINE_ATTACHMENT_BYTES, RESEARCH_ATTACHMENT_FORMATS } from "./contracts.js";
 import { requireJson } from "../platform/http-request.js";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { researchPrincipal } from "./http-principal.js";
@@ -19,6 +21,7 @@ type Turn = Parameters<ResearchSessionService["startTurn"]>[2];
 async function respond(reply: FastifyReply, work: () => unknown) {
   void reply.header("cache-control", "private, no-store");
   try { return await work(); } catch (error) {
+    if (error instanceof AttachmentTransferError) return reply.code(error.status).send({error:error.message});
     if (!(error instanceof ResearchAgentStoreError)) throw error;
     return reply.code(STATUS[error.code] ?? 409).send({ error: error.code });
   }
@@ -61,13 +64,30 @@ export async function registerResearchAgentSessionHttp(app: FastifyInstance, ses
   app.get<{ Params: { id: string; requestId: string } }>(`${ROOT}/conversations/:id/turns/:requestId`,
     { preHandler: app.authenticate, schema: { params: turnParams, querystring: empty } },
     (request, reply) => respond(reply, async () => researchTurnView((await session()).getTurn(researchPrincipal(request), request.params.id, request.params.requestId))));
+  const uploads=new AttachmentTransfers();
+  app.addHook("onClose",async()=>uploads.clear());
+  app.post<{Params:{id:string};Body:AttachmentPart}>(`${ROOT}/conversations/:id/attachment-parts`,{
+    preHandler:app.authenticate,preValidation:requireJson,bodyLimit:1024*1024,
+    schema:{params,querystring:empty,body:{type:"object",additionalProperties:false,required:["requestId","index","text"],
+      properties:{requestId:id,index:{type:"integer",minimum:0},text:{type:"string",minLength:1,maxLength:128*1024}}}}},
+    (request,reply)=>respond(reply,async()=>{
+      const p=researchPrincipal(request);
+      (await session()).requireConversation(p,request.params.id);
+      uploads.append(p,request.params.id,request.body);
+      return {received:true};
+    }));
+  type WireTurn=Omit<Turn,"attachment"> & {attachment?:Turn["attachment"]|AttachmentManifest};
   // Match the Workstation request envelope. A turn can include 100 edition references and a 120,000-character question.
-  app.post<{ Params: { id: string }; Body: Turn }>(`${ROOT}/conversations/:id/turns`, { preHandler: app.authenticate, preValidation: requireJson, bodyLimit: 1024 * 1024,
+  app.post<{ Params: { id: string }; Body: WireTurn }>(`${ROOT}/conversations/:id/turns`, { preHandler: app.authenticate, preValidation: requireJson, bodyLimit: 2 * INLINE_ATTACHMENT_BYTES + 1024 * 1024,
     schema: { params, querystring: empty, body: { type: "object", additionalProperties: false,
       required: ["requestId", "expectedRevision", "message", "workspace", "scope", "profileId"], properties: {
         requestId: id, expectedRevision: { type: "integer", minimum: 1 }, message: { type: "string", minLength: 1, maxLength: RESEARCH_SESSION_LIMITS.messageChars * 2 },
         workspace: { type: "object" }, scope: { type: "object" }, profileId: id,
         automatic: { type: "object", additionalProperties: false, properties: { selectionText: { type: "string", minLength: 1, maxLength: MAX_AUTOMATIC_SELECTION } } },
+        attachment: {type:"object",additionalProperties:false,required:["format","profileRevision","credentialRevision"],
+          oneOf:[{required:["text"],not:{anyOf:[{required:["parts"]},{required:["digest"]}]}},{required:["parts","digest"],not:{required:["text"]}}],
+          properties:{parts:{type:"integer",minimum:1},digest:{type:"string",pattern:"^[0-9a-f]{64}$"},format:{type:"string",enum:[...RESEARCH_ATTACHMENT_FORMATS]},text:{type:"string",minLength:1,maxLength:INLINE_ATTACHMENT_BYTES},
+            profileRevision:{type:"integer",minimum:1},credentialRevision:{type:"integer",minimum:0}}},
         webEnabled: { type: "boolean" }, desktopOcr: { type: "object" },
         devicePageOcr: { type: "object", additionalProperties: false, required: ["sourceId", "physicalPage", "profileRevision", "text", "truncated"], properties: {
           sourceId: id, physicalPage: { type: "integer", minimum: 1, maximum: 1_000_000 }, profileRevision: { type: "integer", minimum: 1 },
@@ -79,7 +99,11 @@ export async function registerResearchAgentSessionHttp(app: FastifyInstance, ses
           properties: { id, profileRevision: { type: "integer", minimum: 1 } } },
         // ADR-073: a per-question thinking mode; omitted means the profile’s saved shape.
         thinkingMode: { type: ["string", "null"], enum: ["off", "low", "high", "max", null] } } } } },
-  (request, reply) => respond(reply, async () => researchTurnView((await session()).startTurn(researchPrincipal(request), request.params.id, request.body))));
+  (request, reply) => respond(reply, async () => {
+    const p=researchPrincipal(request), {attachment,...body}=request.body;
+    const file=attachment && "parts" in attachment ? uploads.assemble(p,request.params.id,body.requestId,attachment) : attachment;
+    return researchTurnView((await session()).startTurn(p,request.params.id,file ? {...body,attachment:file} : body));
+  }));
   app.get<{ Params: { id: string }; Querystring: { after?: number; temporary?: boolean } }>(`${ROOT}/runs/:id`, { preHandler: app.authenticate,
     schema: { params, querystring: { type: "object", additionalProperties: false, properties: {
       after: { type: "integer", minimum: 0 }, temporary: { type: "boolean" },

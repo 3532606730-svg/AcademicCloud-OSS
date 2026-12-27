@@ -2,12 +2,17 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants, watch } from "node:fs";
 import { lstat, open, opendir, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { SealedJsonStore } from "./sealed-store.mjs";
 
 const pageSize = 128;
 const maxScanned = 4096;
-/** Core accepts 8 MiB per request. Line breaks and backslashes take two bytes there. */
-const maxBytes = 4 * 1024 * 1024;
+async function batchContract() {
+  if (!process.versions.electron) return import(new URL("../../backend/src/contracts/bibliography-batches.ts", import.meta.url).href);
+  const {app} = await import("electron");
+  const base = app.isPackaged ? join(process.resourcesPath,"local-core") : join(app.getAppPath(),"..");
+  return import(pathToFileURL(join(base,"backend/dist/contracts/bibliography-batches.js")).href);
+}
 const digest = value => createHash("sha256").update(value).digest("hex");
 const fileType = name => /\.(?:bib|ris)$/iu.test(name);
 const identity = stat => [stat.dev,stat.ino,stat.birthtimeNs].join(":");
@@ -82,7 +87,7 @@ export class BibliographyFolder {
       if (!stat || !regular(stat)) continue;
       const id=digest(folder.id+"\0"+name), stamp=revision(stat);
       const receipt=receipts.find(row=>row.id===id && row.stamp===stamp);
-      files.push({id,name,version:digest(stamp),state:stat.size>maxBytes?"too_large":receipt?"processed":"pending",
+      files.push({id,name,version:digest(stamp),state:receipt?"processed":"pending",
         ...(receipt && {added:receipt.added,duplicates:receipt.duplicates})});
     }
     if (!await folderCurrent(folder)) throw Error("folder_unavailable");
@@ -133,7 +138,6 @@ export class BibliographyFolder {
       if (!await folderCurrent(folder)) return failed("folder_unavailable");
       const entry=inventory.files.find(row=>row.id===input.id);
       if (input.folderId!==folder.id || !entry || entry.version!==input.version) return failed("file_changed");
-      if (entry.state==="too_large") return failed("too_large");
       const path=join(folder.path,entry.name);
       if (!samePath(dirname(resolve(path)),folder.path) || !samePath(await realpath(path),path)) return failed("file_changed");
       const file=await open(path,constants.O_RDONLY|(constants.O_NOFOLLOW ?? 0));
@@ -141,7 +145,7 @@ export class BibliographyFolder {
       try {
         const before=await file.stat({bigint:true}), leaf=await lstat(path,{bigint:true});
         stamp=revision(before);
-        if (!regular(before) || !regular(leaf) || revision(leaf)!==stamp || digest(stamp)!==entry.version || before.size>maxBytes
+        if (!regular(before) || !regular(leaf) || revision(leaf)!==stamp || digest(stamp)!==entry.version
           || !await folderCurrent(folder) || !samePath(await realpath(path),path)) return failed("file_changed");
         if (!await context.current()) return failed("not_authorized");
         // One bounded read also protects a file which grows after its initial stat.
@@ -156,36 +160,58 @@ export class BibliographyFolder {
           || !await folderCurrent(folder) || !await context.current()) return failed("file_changed");
       } finally {await file.close();}
       const hash=digest(bytes);
-      const previous=receipts.find(row=>row.hash===hash);
       let rawText;
       try {rawText=new TextDecoder("utf-8",{fatal:true}).decode(bytes);} catch {return failed("invalid_encoding");}
-      const request=(body={})=>context.request({method:"POST",path:"/api/research/bibliography/import",body:{rawText,...body}});
-      // The same bytes need no second check for entries. Only the private project Core
-      // decides which sources are still present when the member confirms import.
-      if (!previous?.parsed) {
-        const preview=await request();
-        if (preview.statusCode!==200) return failed("import_unavailable");
-        if (!preview.body.parsedCount) return failed("no_entries");
+      // An empty preview cannot exclude valid references later in the file.
+      // On retry the project Core deduplicates the batches already saved.
+      let parsed=0, added=0, skipped=0;
+      const skippedEntries=[],oversizedEntries=[];
+      const active=this.#active;
+      const authorized=async()=>await context.current() && this.#active===active && active?.id===folder.id && active.binding===context.binding;
+      const unchanged=async()=>{
+        if (!await folderCurrent(folder)) return false;
+        const leaf=await lstat(path,{bigint:true});
+        return regular(leaf) && revision(leaf)===stamp && samePath(await realpath(path),path);
+      };
+      const contract=await batchContract().catch(()=>null);
+      if (!contract) return failed("import_unavailable");
+      for (const batch of contract.bibliographyBatches(rawText,context.projectId)) {
+        if (batch.oversized) { skipped++; oversizedEntries.push(batch.first+1); continue; }
+        for (let offset=0; offset!==null;) {
+          if (!await unchanged()) return failed("file_changed");
+          if (!await authorized()) return failed("not_authorized");
+          let response;
+          try {
+            response=await context.request({method:"POST",path:"/api/research/bibliography/import",
+              body:{rawText:batch.rawText,offset,projectId:context.projectId}});
+          } catch { return failed("import_unavailable"); }
+          if (!await authorized() || [401,403].includes(response?.statusCode)) return failed("not_authorized");
+          const {parsedCount,importedCount,skippedCount=0,nextOffset:next,skippedOffsets}=response?.body ?? {};
+          if (response?.statusCode!==200 || ![parsedCount,importedCount,skippedCount].every(n=>Number.isSafeInteger(n) && n>=0)
+            || importedCount>parsedCount || (next!==null && !(Number.isSafeInteger(next) && next>offset && next<batch.count))
+            || parsedCount+skippedCount>(next ?? batch.count)-offset) return failed("import_unavailable");
+          if (skippedOffsets!==undefined) {
+            if (!Array.isArray(skippedOffsets) || skippedOffsets.length!==skippedCount || new Set(skippedOffsets).size!==skippedCount ||
+              skippedOffsets.some(i=>!Number.isSafeInteger(i) || i<offset || i>=(next ?? batch.count))) return failed("import_unavailable");
+            for (const i of skippedOffsets) skippedEntries.push(batch.first+i+1);
+          }
+          parsed+=parsedCount; added+=importedCount; skipped+=skippedCount;
+          offset=next;
+        }
       }
-      // Core writes a long list in batches. After an interruption a retry finds the earlier ones as duplicates.
-      let parsed=0, added=0;
-      for (let offset=0; offset!==null;) {
-        if (!await context.current()) return failed("not_authorized");
-        const response=await request({offset,projectId:context.projectId});
-        const next=response.body?.nextOffset ?? null;
-        if (response.statusCode!==200 || (next!==null && !(Number.isSafeInteger(next) && next>offset))) return failed("import_unavailable");
-        parsed+=response.body.parsedCount; added+=response.body.importedCount;
-        offset=next;
-      }
+      if (!await unchanged()) return failed("file_changed");
+      if (!await authorized()) return failed("not_authorized");
+      if (!parsed && !skipped) return failed("no_entries");
       const duplicates=parsed-added;
       if (!await store.update(async state=>{
-        if (state.folder?.id!==folder.id || !await context.current()) return false;
+        if (state.folder?.id!==folder.id || !await authorized()) return false;
         state.receipts=state.receipts.filter(row=>row.id!==entry.id);
         state.receipts.push({id:entry.id,stamp,hash,parsed,added,duplicates});
         if (state.receipts.length>maxScanned) state.receipts.shift();
         return true;
       })) return failed("receipt_unavailable");
-      return {ok:true,added,duplicates};
+      return {ok:true,added,duplicates,...(skipped && {skipped}),
+        ...(skippedEntries.length && {skippedEntries}),...(oversizedEntries.length && {oversizedEntries})};
     } catch {
       if (this.#active?.id===folder.id) this.close();
       return method==="import"?failed("file_changed"):{...base,unavailable:true,files:[]};

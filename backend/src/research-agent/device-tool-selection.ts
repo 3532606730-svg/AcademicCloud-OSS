@@ -348,7 +348,7 @@ export function researchToolsForModel(step: ProviderStep, memberDevice: boolean,
     });
     return { ...(books && {books}), step: {...step, tools} };
   }
-  const selected = new Set(firstTools);
+  const selected = new Set([...firstTools,"read_attached_file","inspect_workstation"]);
   // The same research conversation can open from a holding, project, reader or draft.
   // Scope and provider eligibility were checked before this projection.
   selected.add("investigate_sources");
@@ -422,7 +422,7 @@ export function researchToolsForModel(step: ProviderStep, memberDevice: boolean,
   }
   // Keep discovery, execution and follow-up together when managing the Library.
   for (const group of [
-    [CATALOGUE_DISCOVERY_TOOL, START_CATALOGUING, CATALOGUING_STATUS],
+    [CATALOGUE_DISCOVERY_TOOL, START_CATALOGUING, CATALOGUING_STATUS, "read_cataloguing_details"],
     [LIBRARY_PDF_STATES_TOOL, START_LIBRARY_TEXT, READ_LIBRARY_TEXT],
   ]) {
     if (navigation.module === "library" || navigation.module === "catalogue" || group.some(name => selected.has(name))) {

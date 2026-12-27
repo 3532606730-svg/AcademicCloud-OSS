@@ -269,6 +269,7 @@ export const needsDeviceTemplateCheck = (modelId: string) => modelId === "Qwen3.
  * This rejection is a truthful capability boundary, not a silent conversion.
  */
 export function createAiAgentWire(input: {
+  answerOnly?:boolean;
   dialect: AiAgentDialect; modelId: string; nativeBody: string; stream?: boolean; allowedToolNames: readonly string[];
   maxOutputTokens: number; remainingTimeMs: number | null;
   /** The profile's ADR-056 thinking shape. Core adds it after the SDK body is validated; a serializer can never supply it. */
@@ -341,6 +342,12 @@ export function createAiAgentWire(input: {
       body.thinking = { type: "adaptive" };
       body.output_config = { ...(object(body.output_config) ? body.output_config : {}), effort: aiThinkingEffort(thinking) };
     } else deny();
+  }
+  // Keep prior calls matched to their validated definitions while requesting a final answer.
+  // This field comes from Core progress, never from model-supplied arguments.
+  if (input.answerOnly && allowed.size) {
+    if (input.dialect==="google_gemini") body.toolConfig={functionCallingConfig:{mode:"NONE"}};
+    else body.tool_choice=input.dialect==="anthropic" ? {type:"none"} : "none";
   }
   // Claude caches only what a request marks; the whole growing prefix of a tool loop is marked once at the top level.
   if (input.dialect === "anthropic" && /^claude-/u.test(input.modelId)) body.cache_control = { type: "ephemeral" };

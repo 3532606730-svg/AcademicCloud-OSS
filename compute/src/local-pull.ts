@@ -401,6 +401,7 @@ class ProcessLocalPullLeaseKeeper implements LocalPullLeaseKeeper {
     claim: LocalPullClaim,
     timeoutMilliseconds: number,
     testHeartbeatDelayMilliseconds?: number,
+    onSpawn?: () => void,
   ) {
     let resolveReady!: () => void;
     let rejectReady!: (error: unknown) => void;
@@ -465,7 +466,12 @@ class ProcessLocalPullLeaseKeeper implements LocalPullLeaseKeeper {
         this.#settleFailure();
       }
     });
-    this.#child.once("spawn", () => { this.#spawned = true; });
+    this.#child.once("spawn", () => {
+      this.#spawned = true;
+      // The next bounded pull can overlap child initialization. Processing
+      // this document still requires the ready message and an active probe.
+      onSpawn?.();
+    });
     this.#child.on("error", () => {
       if (this.#state === LEASE_KEEPER_STOPPED) return;
       if (!this.#spawned) {
@@ -673,6 +679,7 @@ async function runUnlockedLocalPullIteration(
         claim,
         networkTimeouts.heartbeatMilliseconds,
         options.testHeartbeatDelayMilliseconds,
+        options.claimed,
       )
     : new InlineLocalPullLeaseKeeper(
         config,
@@ -691,7 +698,7 @@ async function runUnlockedLocalPullIteration(
   try {
     await leaseKeeper.ready;
     await leaseKeeper.assertActive();
-    options.claimed?.();
+    if (leaseKeeperMode !== "process") options.claimed?.();
     const execute = (runtime?: ComputeWorkerRuntime): Promise<ComputeWorkerOutcome> => runComputeWorker({
       coreBaseUrl: config.coreBaseUrl,
       jobId: claim.job.id,

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
 import { libraryAccess } from "../library/access.js";
+import { workerObservation } from "../catalog-batch/phase-timing.js";
 import type { SelectedHolding } from "../drive/document-source.js";
 import type { CataloguingStatus } from "../catalog-batch/history.js";
 import { catalogueCompleteness } from "../library/holding-view.js";
@@ -13,8 +14,10 @@ import type { SuggestionService } from "./suggestion-service.js";
 
 export type CataloguingFilter = "uncatalogued" | "incomplete";
 const counts = {scanned:0,queued:0,retried:0,active:0,succeeded:0,reviewAvailable:0,skipped:0};
-export type CataloguingQueueResult = typeof counts & CataloguingStatus & {batchId:string;libraryId:string;filter:CataloguingFilter;state:"scanning"|"submitted"|"stopped";selectionDigest?:string;selectedCount?:number};
+export type CataloguingQueueResult = typeof counts & CataloguingStatus & {batchId:string;libraryId:string;filter:CataloguingFilter;state:"scanning"|"submitted"|"stopped";selectionDigest?:string;selectedCount?:number;
+  workerObservation?: ReturnType<typeof workerObservation> };
 export interface CataloguingQueuePort {
+  latestOwnBatch?(account:string,libraryId:string,selected?:readonly SelectedHolding[]):string|undefined|Promise<string|undefined>;
   resume?(account:string,libraryId:string,batchId:string):Promise<CataloguingQueueResult>;
   start(account:string,libraryId:string,filter:CataloguingFilter,requestId:string,selectedHoldings?:readonly SelectedHolding[]):Promise<CataloguingQueueResult>;
   status(account:string,libraryId:string,batchId:string):CataloguingQueueResult|Promise<CataloguingQueueResult>;
@@ -33,6 +36,21 @@ export class LibraryCataloguingQueue implements CataloguingQueuePort {
     const actor=repos.accounts.findById(account)!;
     return {id:actor.id,loginName:actor.loginName,role:actor.role};
   }
+  latestOwnBatch(account:string,libraryId:string,selected?:readonly SelectedHolding[]) {
+    return this.persistence.runInTransaction(() => {
+      this.manager(account,libraryId);
+      const selection = selectionJson(selected);
+      if (selection) selectedLibraryEditions(this.db,libraryId,selection);
+      // The status counters cover the whole batch. Never substitute a broader
+      // batch for a selection even when it contains every checked edition.
+      return this.db.prepare<[string,string,string|null,string|null],{id:string}>(`
+        SELECT b.batch_id AS id FROM catalog_history_batches b
+        JOIN library_cataloguing_requests r ON r.id=b.batch_id AND r.account_id=b.actor_id AND r.library_id=b.library_id
+        WHERE b.actor_id=? AND b.library_id=? AND (? IS NULL OR r.selection_json=?)
+        ORDER BY b.sequence DESC LIMIT 1
+      `).get(account,libraryId,selection,selection)?.id;
+    });
+  }
   private row(account:string,libraryId:string,batchId:string) {
     const row=this.db.prepare<[string,string,string],Row>("SELECT filter,cursor,submitted,counts_json,selection_json FROM library_cataloguing_requests WHERE id=? AND account_id=? AND library_id=?")
       .get(batchId,account,libraryId);
@@ -41,12 +59,14 @@ export class LibraryCataloguingQueue implements CataloguingQueuePort {
   }
   status(account:string,libraryId:string,batchId:string):CataloguingQueueResult {
     return this.persistence.runInTransaction(() => {
-      this.manager(account,libraryId);
+      const actor = this.manager(account,libraryId);
       const row=this.row(account,libraryId,batchId);
       const history = this.persistence.repositories.catalogBatchHistory;
-      const stopped = history.batch(account,libraryId,batchId)?.stoppedAt;
+      const batch = history.batch(account,libraryId,batchId);
+      const stopped = batch?.stoppedAt;
       const progress = history.progress(account,libraryId,[batchId]).get(batchId);
       return {batchId,libraryId,filter:row.filter,state:stopped ? "stopped" : row.submitted ? "submitted":"scanning",
+        ...(actor.role === "owner" && batch && progress?.progress && {workerObservation:workerObservation(this.db,batch.sequence)}),
         ...selectionReceipt(row.selection_json),...JSON.parse(row.counts_json) as typeof counts, ...progress};
     });
   }
@@ -83,8 +103,9 @@ export class LibraryCataloguingQueue implements CataloguingQueuePort {
         const row=this.row(account,libraryId,batchId);
         if (row.filter !== filter || row.selection_json !== selection) throw new SuggestionError("conflict");
         const history=this.persistence.repositories.catalogBatchHistory;
-        if (row.submitted || history.batch(account,libraryId,batchId)?.stoppedAt) return true;
-        history.open(account,libraryId,batchId,new Date().toISOString());
+        const batch=history.batch(account,libraryId,batchId);
+        if (row.submitted || batch?.stoppedAt) return true;
+        if (!batch) history.open(account,libraryId,batchId,new Date().toISOString());
         const {scanned,ids,nextCursor}=this.page(account,libraryId,filter,row.cursor,selection);
         const summary=JSON.parse(row.counts_json) as typeof counts & Pick<CataloguingStatus, 'previousOutcomes'>;
         summary.scanned+=scanned;
@@ -113,6 +134,7 @@ export class LibraryCataloguingQueue implements CataloguingQueuePort {
         return done;
       }).immediate();
       if (submitted) return this.status(account,libraryId,batchId);
+      create=false;
       await setImmediate();
     }
   }

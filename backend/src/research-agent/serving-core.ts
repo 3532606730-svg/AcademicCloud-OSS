@@ -1,3 +1,6 @@
+import { cataloguingDetailsTool } from "./cataloguing-details-tool.js";
+import { attachedFileTool } from "./attachment.js";
+import { workstationInfo } from "./workstation-info.js";
 import { withWordFontCheck, type DeviceFontCheck } from "./word-fonts.js";
 import { investigationMode, modelTools, researchToolLoader } from "./device-tool-selection.js";
 import { SharedProjects } from "../shared-projects/service.js";
@@ -96,6 +99,7 @@ export interface ResearchAgentCompositionOptions {
   deviceCataloguePage?: import("./catalogue-tool.js").CataloguePageReader;
   deviceLibraryTextStates?: import("./library-state-tool.js").LibraryTextStatesReader;
   deviceLibraryTextProcessing?: import("../retrieval/library-text-processing.js").LibraryTextProcessingPort;
+  deviceCataloguingDetails?: import("./cataloguing-details-tool.js").ReadCataloguingDetails;
   deviceCataloguingQueue?: import("../suggestions/cataloguing-queue.js").CataloguingQueuePort;
   deviceHoldingSearch?: import("./v1-workstation-tools.js").V1WorkstationAgentDeps["searchHoldings"];
   deviceTranscriptions?: DeviceTranscriptionAccess;
@@ -202,7 +206,7 @@ export function createResearchAgentCore(services: ResearchAgentCoreServices, opt
         ...(options.deviceProjectLinks && { deviceLinks: { read: options.deviceProjectLinks, permitted: mayReadDeviceSources } }) }
     : undefined;
   const v1Ops = createV1WorkstationOperations(services.v1Workstation ?? {});
-  const v2Ops = createScholarlyV2Operations(services.scholarlyV2 ?? {},options.deviceReview);
+  const v2Ops = createScholarlyV2Operations({...services.scholarlyV2,store},options.deviceReview);
   const operations = new ResearchAgentOperations(database,persistence,store,metadata,localOcr,projectScope,evidence,{ ...(workspaceWrite ? { workspaceWrite } : {}),
     ...(options.deviceProjectRead && {graphAccess:{read:options.deviceProjectRead,selectedModel}}),
     ...(options.devicePage?.cachedPdf && {cachedPdf:options.devicePage.cachedPdf}),
@@ -280,17 +284,20 @@ export function createResearchAgentCore(services: ResearchAgentCoreServices, opt
   const textProcessing = options.deviceLibraryTextProcessing ?? services.libraryTextProcessing;
   const cataloguingQueue = options.deviceCataloguingQueue ?? services.cataloguingQueue;
   const handlers = [
-    ...baseHandlers, namedDiscussionTool(store,discussionLookup), namedTaskTool(store,taskLookup),
+    ...baseHandlers, attachedFileTool(store), namedDiscussionTool(store,discussionLookup), namedTaskTool(store,taskLookup),
     ...workstationTools, ...translationRevision,
     ...(textProcessing ? libraryTextTools(store,textProcessing) : []),
-    ...(cataloguingQueue ? cataloguingQueueTools(store,cataloguingQueue) : []),
+    ...(cataloguingQueue ? [...cataloguingQueueTools(store,cataloguingQueue),cataloguingDetailsTool(store,database,persistence,options.deviceCataloguingDetails)] : []),
   ].map(tool => withWordFontCheck(withManuscriptPaging(tool), store, selectedModel, options.deviceFontCheck));
   handlers.push(investigationTool(() => tools,
     (context, questions) => provider.investigateSources(context, questions, tools)));
   const businessRegistry = { version: RESEARCH_TOOLS_REGISTRY, tools: handlers.map(handler => handler.definition) };
-  const loader = researchToolLoader(context => store.inRunTransaction(context, run =>
+  const availableTools = (context:import("./contracts.js").CoreExecutionContext) => store.inRunTransaction(context, run =>
     modelTools(advertisedResearchTools(businessRegistry, run.envelope, SCOPED_TOOLS_INSTRUCTION_ID),
-      run.envelope, researchMode(run), selectedModel(run)==="device", selectedSourcesOnly(run))));
+      run.envelope, researchMode(run), selectedModel(run)==="device", selectedSourcesOnly(run)));
+  handlers.push(workstationInfo(store,availableTools,!!options.deviceCataloguingQueue));
+  businessRegistry.tools=handlers.map(handler=>handler.definition);
+  const loader = researchToolLoader(availableTools);
   const tools: ResearchToolRegistry = new ResearchToolRegistry(database,store,RESEARCH_TOOLS_REGISTRY,[...handlers, loader],toolEvidence);
   const codecs = new ResearchServingCodecs(options.codecPolicies, options.codecRules, options.deviceModel);
   const drafts = new ResearchDraftStore();

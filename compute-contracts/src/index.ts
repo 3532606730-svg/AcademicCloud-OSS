@@ -1,6 +1,14 @@
 export const DERIVED_COMPUTE_JOB_KINDS = ["metadata_suggestion"] as const;
 export type DerivedComputeJobKind = (typeof DERIVED_COMPUTE_JOB_KINDS)[number];
 
+/** Optional local worker telemetry. Never include paths, prompts, IDs or arbitrary adapter names. */
+export const CATALOGUE_ENGINE_HEADER = "x-ac-catalogue-engine";
+export const CATALOGUE_ENGINE_REPORTS = ["nuextract3+paddleocr", "nuextract3+paddleocr-idle", "nuextract3+other"] as const;
+export type CatalogueEngineReport = (typeof CATALOGUE_ENGINE_REPORTS)[number];
+export function parseCatalogueEngineReport(value: unknown): CatalogueEngineReport | undefined {
+  return CATALOGUE_ENGINE_REPORTS.find(item => value === item);
+}
+
 /** Optional, local-pull-only hint. No private readings, corrections or raw page images. */
 export const CATALOGUE_WINDOW = Object.freeze({ firstPages: 15, lastPages: 5 });
 export function cataloguePageIndices(pageCount: number): number[] {

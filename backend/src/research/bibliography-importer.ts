@@ -1,3 +1,4 @@
+import { bibtexEntries, risEntries, jsonEntries, BIBLIOGRAPHY_PAGE_SIZE } from "../contracts/bibliography-batches.js";
 import { importedItemType, importedWorkKey } from "../bibliography/import-identity.js";
 import type { FilelessBibliographyInput } from "../contracts/manuscripts.js";
 import type { ResearchSourcesService } from "../research-sources/service.js";
@@ -27,15 +28,19 @@ export interface ImportedBibliographyRecord {
 
 function clean(value: unknown, max = 500): string | null {
   if (typeof value !== "string") return null;
-  const s = value.replace(/[{}]/gu, "").replace(/\s+/gu, " ").trim().normalize("NFC");
+  const s = value.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/gu, " ").replace(/[{}]/gu, "").replace(/\s+/gu, " ").trim().normalize("NFC");
   return s ? s.slice(0, max).trimEnd() : null;
 }
 
 function normalizeDoi(raw: unknown): string | null {
-  const s = clean(raw, 256);
+  const s = typeof raw === "string" ? raw.trim() : null;
   if (!s) return null;
   const stripped = s.replace(/^(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:\s*)/iu, "").toLowerCase();
   return /^10\.\d{4,9}\/\S+$/u.test(stripped) ? stripped : null;
+}
+
+function originalUrl(raw: unknown) {
+  return typeof raw === "string" ? raw.trim() || null : null;
 }
 
 function mapType(raw: string | undefined): ImportedMaterialType {
@@ -55,15 +60,27 @@ function withIdentity(record: ParsedRecord): ImportedBibliographyRecord {
   return { ...record, dedupKey: importedWorkKey(importedBibliography(record)) };
 }
 
+// URLs and DOI strings cannot safely be shortened. Keep each intact, and
+// report the original index if its record cannot fit the SQLite JSON column.
+function appendRecord(records: ImportedBibliographyRecord[], index: number, skipped: ((index: number) => void) | undefined, record: ParsedRecord) {
+  const links = (record.url ?? "") + (record.doi ?? "");
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/u.test(links) ||
+      (links.length && JSON.stringify(importedBibliography(record)).length > 65536)) {
+    skipped?.(index);
+    return;
+  }
+  records.push(withIdentity(record));
+}
+
 type SelectEntries = <T>(entries: T[]) => T[];
 const first500: SelectEntries = entries => entries.slice(0, 500);
 
-export function parseBibtexRecords(rawText: string, select: SelectEntries = first500): ImportedBibliographyRecord[] {
+export function parseBibtexRecords(rawText: string, select: SelectEntries = first500, skipped?: (index: number) => void): ImportedBibliographyRecord[] {
   const records: ImportedBibliographyRecord[] = [];
-  const entries = rawText.split(/(?=@[A-Za-z]+\s*\{)/u).filter((chunk) => chunk.trim().startsWith("@"));
-  for (const entry of select(entries)) {
+  const entries = bibtexEntries(rawText);
+  for (const [index, entry] of select(entries).entries()) {
     const typeMatch = entry.match(/^@([A-Za-z]+)\s*\{[^,]*,/u);
-    if (!typeMatch) continue;
+    if (!typeMatch) { skipped?.(index); continue; }
     const fields: Record<string, string> = {};
     const fieldRe = /([A-Za-z0-9_-]+)\s*=\s*(?:\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}|"([^"]*)"|([0-9]+))/gu;
     let m: RegExpExecArray | null;
@@ -71,7 +88,7 @@ export function parseBibtexRecords(rawText: string, select: SelectEntries = firs
       fields[m[1]!.toLowerCase()] = (m[2] ?? m[3] ?? m[4] ?? "").trim();
     }
     const title = clean(fields.title, 400);
-    if (!title) continue;
+    if (!title) { skipped?.(index); continue; }
     const authors = (fields.author ?? "")
       .split(/\s+and\s+/iu)
       .map((a) => clean(a, 160))
@@ -81,7 +98,7 @@ export function parseBibtexRecords(rawText: string, select: SelectEntries = firs
     const doi = normalizeDoi(fields.doi);
     const isbn = normalizeIsbn(fields.isbn);
     const tags = (fields.keywords ?? "").split(/[,;，；]/u).map((t) => clean(t, 64)).filter((t): t is string => t !== null).slice(0, 20);
-    records.push(withIdentity({
+    appendRecord(records,index,skipped,{
       sourceFormat: "bibtex",
       materialType: mapType(typeMatch[1]),
       title,
@@ -94,18 +111,17 @@ export function parseBibtexRecords(rawText: string, select: SelectEntries = firs
       pages: clean(fields.pages, 60),
       doi,
       isbn,
-      url: clean(fields.url, 1024),
+      url: originalUrl(fields.url),
       abstract: clean(fields.abstract, 4000),
       tags,
-    }));
+    });
   }
   return records;
 }
 
-export function parseRisRecords(rawText: string, select: SelectEntries = first500): ImportedBibliographyRecord[] {
+export function parseRisRecords(rawText: string, select: SelectEntries = first500, skipped?: (index: number) => void): ImportedBibliographyRecord[] {
   const records: ImportedBibliographyRecord[] = [];
-  const blocks = rawText.split(/\r?\nER\s*-\s*(?:\r?\n|$)/u);
-  for (const block of select(blocks.filter(block => block.trim()))) {
+  for (const [index, block] of select(risEntries(rawText)).entries()) {
     const lines = block.split(/\r?\n/u);
     let ty = "", title: string | null = null, container: string | null = null, publisher: string | null = null;
     let year: string | null = null, volume: string | null = null, issue: string | null = null, sp: string | null = null, ep: string | null = null;
@@ -115,7 +131,7 @@ export function parseRisRecords(rawText: string, select: SelectEntries = first50
       const m = line.match(/^([A-Z0-9]{2})\s*-\s*(.*)$/u);
       if (!m) continue;
       const [, tag, val] = m;
-      const v = clean(val, 2000);
+      const v = tag === "UR" || tag === "DO" ? val?.trim() : clean(val, 2000);
       if (!v) continue;
       if (tag === "TY") ty = v;
       else if ((tag === "TI" || tag === "T1") && !title) title = v.slice(0, 400);
@@ -129,13 +145,13 @@ export function parseRisRecords(rawText: string, select: SelectEntries = first50
       else if (tag === "EP") ep = v.slice(0, 24);
       else if (tag === "DO" && !doi) doi = normalizeDoi(v);
       else if (tag === "SN" && !isbn) isbn = normalizeIsbn(v);
-      else if (tag === "UR" && !url) url = v.slice(0, 1024);
+      else if (tag === "UR" && !url) url = v;
       else if (tag === "AB" && !abstract) abstract = v.slice(0, 4000);
       else if (tag === "KW") tags.push(v.slice(0, 64));
     }
-    if (!title) continue;
+    if (!title) { skipped?.(index); continue; }
     const pages = sp && ep ? `${sp}-${ep}` : sp;
-    records.push(withIdentity({
+    appendRecord(records,index,skipped,{
       sourceFormat: "ris",
       materialType: mapType(ty),
       title,
@@ -151,26 +167,22 @@ export function parseRisRecords(rawText: string, select: SelectEntries = first50
       url,
       abstract,
       tags: tags.slice(0, 20),
-    }));
+    });
   }
   return records;
 }
 
 /** Parses Zotero JSON export or CSL-JSON arrays/objects. */
-export function parseZoteroOrCslJson(rawJson: string, select: SelectEntries = first500): ImportedBibliographyRecord[] {
+export function parseZoteroOrCslJson(rawJson: string, select: SelectEntries = first500, skipped?: (index: number) => void): ImportedBibliographyRecord[] {
   let parsed: unknown;
   try { parsed = JSON.parse(rawJson); } catch { return []; }
-  const items = Array.isArray(parsed)
-    ? parsed
-    : (typeof parsed === "object" && parsed !== null && Array.isArray((parsed as { items?: unknown[] }).items))
-      ? (parsed as { items: unknown[] }).items
-      : [parsed];
+  const items = jsonEntries(parsed);
   const records: ImportedBibliographyRecord[] = [];
-  for (const raw of select(items)) {
-    if (typeof raw !== "object" || raw === null) continue;
+  for (const [index, raw] of select(items).entries()) {
+    if (typeof raw !== "object" || raw === null) { skipped?.(index); continue; }
     const item = raw as Record<string, unknown>;
     const title = clean(item.title, 400);
-    if (!title) continue;
+    if (!title) { skipped?.(index); continue; }
     const rawCreators = Array.isArray(item.author) ? item.author : Array.isArray(item.creators) ? item.creators : [];
     const authors = rawCreators
       .map((c) => {
@@ -192,7 +204,7 @@ export function parseZoteroOrCslJson(rawJson: string, select: SelectEntries = fi
       .filter((t): t is string => t !== null)
       .slice(0, 20);
     const isZotero = "itemType" in item || "creators" in item;
-    records.push(withIdentity({
+    appendRecord(records,index,skipped,{
       sourceFormat: isZotero ? "zotero_json" : "csl_json",
       materialType: mapType(String(item.itemType ?? item.type ?? "")),
       title,
@@ -205,27 +217,28 @@ export function parseZoteroOrCslJson(rawJson: string, select: SelectEntries = fi
       pages: clean(item.page ?? item.pages, 60),
       doi,
       isbn,
-      url: clean(item.URL ?? item.url, 1024),
+      url: originalUrl(item.URL ?? item.url),
       abstract: clean(item.abstract ?? item.abstractNote, 4000),
-      ...(typeof item.note === "string" && item.note.trim() ? { note: item.note.trim().slice(0, 1000) } : {}),
+      ...(typeof item.note === "string" && item.note.trim() ? { note: item.note.trim().replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/gu, " ").slice(0, 1000) } : {}),
       tags,
-    }));
+    });
   }
   return records;
 }
 
-export function autoParseBibliographyText(rawText: string, select: SelectEntries = first500): ImportedBibliographyRecord[] {
+export function autoParseBibliographyText(rawText: string, select: SelectEntries = first500, skipped?: (index: number) => void): ImportedBibliographyRecord[] {
   const trimmed = rawText.trim();
   if (!trimmed) return [];
-  if (trimmed.startsWith("[") || trimmed.startsWith("{")) return parseZoteroOrCslJson(trimmed, select);
-  if (/^@[A-Za-z]+\s*\{/mu.test(trimmed)) return parseBibtexRecords(trimmed, select);
-  if (/^TY\s*-\s*/mu.test(trimmed)) return parseRisRecords(trimmed, select);
+  if (trimmed.startsWith("[") || trimmed.startsWith("{")) return parseZoteroOrCslJson(trimmed, select, skipped);
+  if (/^@[A-Za-z]+\s*\{/mu.test(trimmed)) return parseBibtexRecords(trimmed, select, skipped);
+  if (/^TY\s*-\s*/mu.test(trimmed)) return parseRisRecords(trimmed, select, skipped);
   return [];
 }
 
 /** The cursor counts input entries, including those without a usable title. */
 export function parseBibliographyPage(rawText: string, offset: number) {
-  const limit = 100;
+  const limit = BIBLIOGRAPHY_PAGE_SIZE;
+  const skippedOffsets: number[] = [];
   let examined = 0;
   let nextOffset: number | null = null;
   const records = autoParseBibliographyText(rawText, entries => {
@@ -233,8 +246,8 @@ export function parseBibliographyPage(rawText: string, offset: number) {
     examined = page.length;
     if (offset + examined < entries.length) nextOffset = offset + examined;
     return page;
-  });
-  return { records, examined, nextOffset };
+  }, index => skippedOffsets.push(offset + index));
+  return { records, examined, nextOffset, skippedOffsets };
 }
 
 /** Resolves a DOI, ISBN, or public scholarly HTTPS URL into a normalized ImportedBibliographyRecord through ResearchSourcesService. */

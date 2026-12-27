@@ -1,3 +1,4 @@
+import { describeAttachment } from "./attachment.js";
 import { verifyNamedTask, type NamedTaskLookup } from "./named-task-tool.js";
 import { verifyDiscussion } from "./named-discussion-tool.js";
 import { createHash } from "node:crypto";
@@ -51,7 +52,7 @@ function deviceTextReceipt(receipt: SourceReadReceipt): DeviceTextReceipt | unde
   const { correctionRevision, truncated } = receipt.origin;
   return { ...(correctionRevision && { correctionRevision }), truncated, contentSha256: receipt.contentSha256, textUnits: receipt.location.end };
 }
-export interface ResearchTurnInput { requestId: string; expectedRevision: number; message: string; workspace: unknown; scope: ExplicitScope; profileId: string;
+export interface ResearchTurnInput { attachment?:import("./contracts.js").ResearchAttachment; requestId: string; expectedRevision: number; message: string; workspace: unknown; scope: ExplicitScope; profileId: string;
   /** Per-question thinking mode (ADR-073). Omitted uses the configured default. Explicit modes are admitted by the active provider contract. */
   thinkingMode?: AiThinkingMode | null;
   /** Q1: Core-enforced permission to call the account's enabled external research sources (off by default). */
@@ -70,6 +71,7 @@ function submissionDigest(conversationId: string, input: ResearchTurnInput, mess
       conversationId, expectedRevision: input.expectedRevision, message, workspace: input.workspace,
       scope: input.scope, profileId: input.profileId, thinkingMode: mode,
       ...(input.webEnabled ? { webEnabled: true } : {}),
+      ...(input.attachment ? {attachment:{...input.attachment,text:hash(input.attachment.text)}} : {}),
       ...(input.submissionReview ? {submissionReview:input.submissionReview} : {}),
       ...(input.desktopOcr ? { desktopOcr: input.desktopOcr } : {}),
       ...(input.retainedDesktopOcr ? { retainedDesktopOcr: input.retainedDesktopOcr } : {}),
@@ -152,6 +154,9 @@ export class ResearchSessionService {
         ...(navigation?.discussions.has(message.runId) ? { hasDiscussionPage: true as const } : {}) };
     }) };
   }
+  requireConversation(p: ResearchAgentPrincipal, conversationId: string): void {
+    this.deps.store.requireConversation(p, conversationId);
+  }
   getConversation(p: ResearchAgentPrincipal, conversationId: string): ConversationContext {
     return this.conversationView(p, this.deps.store.getConversation(p, conversationId));
   }
@@ -223,6 +228,9 @@ export class ResearchSessionService {
     const message = typeof input.message === "string" ? input.message.normalize("NFC").trim() : "";
     if (!message || message.length > RESEARCH_SESSION_LIMITS.messageChars || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(message)) fail("invalid_input");
     assertResearchScope(input.scope);
+    const attachment = input.attachment === undefined ? undefined : describeAttachment(input.attachment);
+    if (attachment && (input.submissionReview || input.desktopOcr || input.devicePageOcr || input.retainedDesktopOcr ||
+        !["auto","none","library","project","objects"].includes(input.scope.kind))) fail("invalid_input");
     let desktopOcr: DesktopOcrReport | undefined;
     if (input.desktopOcr !== undefined) {
       if (!desktopOcrScope(input.scope)) fail("invalid_input");
@@ -282,6 +290,8 @@ export class ResearchSessionService {
       if (input.scope.kind === "reader_selection" && !frozen.workspace.reader?.selections.length) fail("context_unavailable");
       if (automatic && input.scope.kind === "library" && frozen.workspace.navigation.libraryId !== input.scope.libraryId) fail("not_found_or_forbidden");
       const { provider, profile, thinkingControl } = this.binding(p, input.profileId);
+      if (input.attachment && (input.attachment.profileRevision!==provider.profileRevision ||
+        input.attachment.credentialRevision!==provider.credentialRevision)) fail("source_changed");
       if (review && (review.profileRevision!==provider.profileRevision || review.credentialRevision!==provider.credentialRevision)) fail("source_changed");
       if (retainedDesktopOcr && retainedDesktopOcr.profileRevision !== provider.profileRevision) fail("source_changed");
       if (devicePageOcr) {
@@ -292,7 +302,7 @@ export class ResearchSessionService {
       // The frozen mode must be one this model and wire can carry.
       if (this.deps.provider) {
         if (mode !== null && !isAiThinkingMode(mode)) fail("invalid_input");
-        const status = this.modelAvailability(p, provider, [mode], input.scope.kind === "none" && !webEnabled)[0]?.status;
+        const status = this.modelAvailability(p, provider, [mode], input.scope.kind === "none" && !webEnabled && !attachment)[0]?.status;
         if (status !== "ready") fail("capability_unavailable");
       } else this.admitThinkingMode(profile, mode);
       const nativeOutput = nativeStepOutputTokens(profile, thinkingModeShape(mode, thinkingControl));
@@ -325,12 +335,13 @@ export class ResearchSessionService {
       const registryVersion = this.deps.registryVersion;
       const run = this.deps.store.createRun(p, { contractVersion: 1, runId, requestId: input.requestId, turnId, conversationId, conversationRevision: saved.revision,
         accountId: p.accountId, referents: [], workspace: frozen.workspace, scope: input.scope, ...(webEnabled ? { webEnabled: true } : {}),
+        ...(attachment && {attachment}),
         ...(review && {submissionReview:true as const}),
         ...(desktopOcr ? { desktopOcr } : {}), ...(retainedDesktopOcr ? { retainedDesktopOcrId: retainedDesktopOcr.id } : {}),
         ...(devicePageOcr ? { devicePageOcr: { digest: hash(devicePageOcr.text), textBytes: Buffer.byteLength(devicePageOcr.text), truncated: devicePageOcr.truncated,
           ...(devicePageOcr.correctionRevision !== undefined && {correctionRevision:devicePageOcr.correctionRevision}) } } : {}),
         ...(desktopOcrCatalogue ? { desktopOcrCatalogue: true } : {}),
-        provider: bound, registryVersion, budget }, digest);
+        provider: bound, registryVersion, budget }, digest, input.attachment?.text);
       if (devicePageOcr) {
         const transient = this.deps.store.transientOcr;
         if (!transient || !this.deps.dispatcher?.available) return fail("capability_unavailable");

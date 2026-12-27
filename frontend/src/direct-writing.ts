@@ -13,9 +13,18 @@ export function isOwnWriting(decision: AgentDecision): boolean {
   if (decision.approvalState !== "pending" || decision.deviceOnly || decision.clientExecution || decision.directCatalogueCommit) return false;
   const after = decision.proposal.after;
   if (!after || typeof after !== "object" || Array.isArray(after)) return false;
-  const { action, toolName, wordReviewChange } = after as Record<string, unknown>;
+  const { action, toolName, wordReviewChange, edits, manuscriptId, sharedId, editionId } = after as Record<string, unknown>;
+  if (sharedId || editionId) return false;
+  if (wordReviewChange) {
+    // A signed annotation on a private draft is restored with its version.
+    // Decisions about imported revisions and existing discussions stay explicit.
+    return action === "patch_manuscript_text" && typeof manuscriptId === "string" && !!manuscriptId &&
+      Array.isArray(edits) && edits.length === 1 && ["comment", "reply"].includes(edits[0]?.op) &&
+      typeof wordReviewChange === "object" && "signedBy" in wordReviewChange &&
+      "kind" in wordReviewChange && wordReviewChange.kind === "comment";
+  }
   const name = action === "v1_workstation_write" || action === "scholarly_v2_write" ? toolName : action;
-  return typeof name === "string" && OWN_WRITING.has(name) && !wordReviewChange;
+  return typeof name === "string" && OWN_WRITING.has(name);
 }
 
 const key = (accountId: string) => `assistant-direct-writing:${accountId}`;

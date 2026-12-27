@@ -1,0 +1,137 @@
+import type { LibraryHolding } from "./api.ts";
+import { extractAttachment } from "./assistant-attachment.ts";
+
+const aliases = {
+  filename: "文件名 原文件名 原始文件名 文件名称 文件路径 PDF文件名 文件 filename file filepath pdf pdfname pdffilename originalfilename",
+  title: "题名 正题名 标题 书名 文献题名 文章标题 篇名 名称 title booktitle articletitle",
+  author: "作者 责任者 著者 编者 主要责任者 author authors creator",
+  year: "年份 出版年 出版年份 出版日期 年 日期 year publicationyear date publicationdate published",
+  publisher: "出版社 出版者 出版单位 publisher press publishinghouse",
+  kind: "类型 文献类型 资料类型 文献类别 类别 资源类型 kind type itemtype materialtype documenttype",
+};
+type Field = keyof typeof aliases;
+const fields = new Map<string, Field>();
+for (const key of Object.keys(aliases) as Field[]) {
+  for (const label of aliases[key].split(" ")) fields.set(label, key);
+}
+type Row = { resourceId: string; filename: string; title: string; row: number } &
+  Partial<Record<Exclude<Field, "filename" | "title">, string>>;
+
+function* records(text: string, delimiter: string) {
+  let cells: string[] = [], value = "", quoted = false, closed = false, invalid = false;
+  let row = 1, line = 1;
+  for (let i = 0; i <= text.length; i++) {
+    const c = text[i];
+    if (quoted && c !== undefined) {
+      if (c === '"') {
+        if (text[i + 1] === '"') { value += '"'; i++; }
+        else { quoted = false; closed = true; }
+      } else {
+        if (c === "\n" || c === "\r" && text[i + 1] !== "\n") line++;
+        value += c;
+      }
+    } else if (c === delimiter || c === "\n" || c === "\r" || c === undefined) {
+      cells.push(value.trim());
+      value = "";
+      closed = false;
+      if (c === delimiter) continue;
+      yield { cells, row, invalid: invalid || quoted };
+      if (c === "\r" && text[i + 1] === "\n") i++;
+      row = ++line;
+      cells = [];
+      invalid = false;
+    } else if (c === '"' && !value && !closed) quoted = true;
+    else {
+      if (closed && c.trim()) invalid = true;
+      value += c;
+    }
+  }
+}
+
+const norm = (s: string) => s.normalize("NFKC").trim().toLowerCase().replace(/\s+/gu, " ");
+
+export async function matchCatalogueTable(file: File, holdings: LibraryHolding[], signal: AbortSignal, zh: boolean):
+  Promise<{ rows: Row[]; notes: string[] }> {
+  signal.throwIfAborted();
+  if (!/\.(xlsx|csv|tsv)$/iu.test(file.name)) throw new Error("format");
+  const notes: string[] = [];
+  const { format, text } = await extractAttachment(file, signal, zh, undefined, list => notes.push(...list));
+  const excel = format === "xlsx";
+  const summary = excel && notes.length > 0;
+  const index = new Map<string, LibraryHolding["file"] | null>();
+  for (const { file: item } of holdings) {
+    const name = norm(item.displayName);
+    if (!name.endsWith(".pdf") && item.mediaType !== "application/pdf") continue;
+    const key = name.replace(/\.pdf$/u, "");
+    if (!index.has(key)) index.set(key, item);
+    else if (index.get(key)?.id !== item.id) index.set(key, null);
+  }
+  const matches = new Map<string, { row: Row; explicit: boolean; location: string }[]>();
+  let sheet = "", number = 0;
+  let columns: Partial<Record<Field, number>> | undefined;
+  for (const record of records(text, format === "tsv" ? "\t" : ",")) {
+    signal.throwIfAborted();
+    if (summary && record.row === 1) continue;
+    const { cells } = record;
+    if (excel && cells.length === 1 && /^\[(工作表|Sheet) .+\]$/u.test(cells[0]!)) {
+      sheet = cells[0]! + " ";
+      number = 0;
+      columns = undefined;
+      continue;
+    }
+    const row = excel ? ++number : record.row;
+    if (!cells.some(Boolean) && !record.invalid) continue;
+    const location = sheet + (zh ? "第 " + row + " 行" : "Row " + row);
+    const warn = (message: string) => notes.push(location + " · " + message);
+    if (record.invalid) { warn(zh ? "引号格式错误" : "Malformed quotes"); continue; }
+    if (!columns) {
+      const header: Partial<Record<Field, number>> = {};
+      let conflict = false;
+      cells.forEach((cell, i) => {
+        const field = fields.get(norm(cell).replace(/[\s_-]/gu, ""));
+        if (!field) return;
+        if (header[field] !== undefined) conflict = true;
+        header[field] = i;
+      });
+      if (conflict || header.title === undefined) {
+        warn(conflict ? (zh ? "列名重复，无法判断" : "Ambiguous column headings") :
+          (zh ? "缺少题名列，已跳过" : "Missing title column, skipped"));
+        continue;
+      }
+      columns = header;
+      continue;
+    }
+    const data: Partial<Record<Field, string>> = {};
+    for (const key of Object.keys(columns) as Field[]) {
+      const value = cells[columns[key]!];
+      if (value) data[key] = value;
+    }
+    if (Object.values(data).some(v => /^(【公式无缓存值】|【单元格无法读取】|\[Formula without cached value\]|\[Unreadable cell\])$/u.test(v))) {
+      warn(zh ? "存在无法读取的单元格" : "Unreadable cell");
+      continue;
+    }
+    const { filename, title, ...optional } = data;
+    if (!title) { warn(zh ? "缺少题名" : "Missing title"); continue; }
+    const label = filename ? filename.split(/[\\/]/u).at(-1)! : title;
+    const item = index.get(norm(label).replace(/\.pdf$/u, ""));
+    if (!item) {
+      warn((item === null ? (zh ? "匹配多个 PDF，已跳过" : "Ambiguous PDF match") :
+        (zh ? "未匹配 PDF" : "No matching PDF")) + " · " + label);
+      continue;
+    }
+    const group = matches.get(item.id) ?? [];
+    group.push({ row: { resourceId: item.id, filename: item.displayName, title, row, ...optional },
+      explicit: !!filename, location });
+    matches.set(item.id, group);
+  }
+  const rows: Row[] = [];
+  for (const group of matches.values()) {
+    const explicit = group.filter(m => m.explicit);
+    const preferred = explicit.length ? explicit : group;
+    for (const match of group) {
+      if (preferred.length === 1 && preferred[0] === match) rows.push(match.row);
+      else notes.push(match.location + " · " + (zh ? "多行指向同一 PDF，已跳过" : "Multiple rows for this PDF, skipped") + " · " + match.row.filename);
+    }
+  }
+  return { rows, notes };
+}

@@ -14,6 +14,7 @@ import { providerDigest, providerObject } from "./provider-model.js";
 // exceed the normal page target, but is bounded to 20,000 UTF-16 units by Core.
 const PAGE_BYTES = 48 * 1024;
 const encoded = (value: unknown) => Buffer.byteLength(JSON.stringify(value)) + 1;
+const bibliographyPattern = /^([a-f0-9]{16}):([1-9][0-9]{0,15}):bib:([0-9]{1,8})$/u;
 const cursorPattern = /^[a-f0-9]{16}:[1-9][0-9]{0,15}:[1-9][0-9]{0,4}:[1-9][0-9]{0,4}:[0-9]{1,9}:[0-9]{1,8}(?::h)?$/u;
 
 type ReadInput = { manuscriptId: string; headingsOnly?: boolean; startBlock?: number; endBlock?: number; cursor?: string; firstWords?: number; firstCharacters?: number; tableRow?:number; tableColumn?:number };
@@ -148,12 +149,12 @@ export function withManuscriptPaging(tool: RegisteredResearchTool): RegisteredRe
     ...tool,
     definition: {
       ...tool.definition, version: "4",
-      description: "Read a private draft with its numbered paragraphs, notes, tables and settings. For section titles or outline changes read and verify with headingsOnly=true. Read manuscript.revision, pageSettings and formatted blocks. Compare tables by reading each startBlock with tableRow=1. Follow nextTableCell and check revisions. Inspect footnotes and audit citations before updating; manual cells are protected. toc entries show only complete headings on this page. If partialEntries, follow cursors or read the requested headings to verify. For document settings, including custom header/footer content, explicitly request startBlock=1 and endBlock=1. To inspect a section break and its own running content set startBlock=endBlock to its index. Other ranges omit custom header/footer text. Read draft paragraphs with numbered notes. For the first N words use startBlock and firstWords=N. For N characters use startBlock and firstCharacters=N. Copy openingQuote.text exactly. For whole paragraphs use startBlock through endBlock inclusive. To continue a truncated range send only manuscriptId and cursor=nextCursor. Join fragments in order. A partial bibliography is a preview. A sourceStatus of not_checked only means that this reading did not ask the Library. audit_manuscript_citations asks it.",
+      description: "Read a private draft with its numbered paragraphs, notes, tables and settings. For section titles or outline changes read and verify with headingsOnly=true. Read manuscript.revision, pageSettings and formatted blocks. Compare tables by reading each startBlock with tableRow=1. Follow nextTableCell and check revisions. Inspect footnotes and audit citations before updating; manual cells are protected. toc entries show only complete headings on this page. If partialEntries, follow cursors or read the requested headings to verify. For document settings, including custom header/footer content, explicitly request startBlock=1 and endBlock=1. To inspect a section break and its own running content set startBlock=endBlock to its index. Other ranges omit custom header/footer text. Read draft paragraphs with numbered notes. For the first N words use startBlock and firstWords=N. For N characters use startBlock and firstCharacters=N. Copy openingQuote.text exactly. For whole paragraphs use startBlock through endBlock inclusive. To continue a truncated range send only manuscriptId and cursor=nextCursor. Join fragments in order. Follow renderedBibliography.nextCursor separately with manuscriptId and cursor to finish the rendered entries and citations. A sourceStatus of not_checked only means that this reading did not ask the Library. audit_manuscript_citations asks it.",
       inputSchema: { ...input, properties: { ...input.properties,
         headingsOnly: { type: "boolean", description: "Only structural headings with original block numbers and levels. Omits body, note contents and bibliography." },
         tableRow:{type:"integer",minimum:1,maximum:2000,description:"Read table cells from this row of startBlock, including statuses, manual flags and citation anchors."},
         tableColumn:{type:"integer",minimum:1,maximum:100},
-        cursor: { type: "string", pattern: cursorPattern.source },
+        cursor: { type: "string", pattern: `(?:${cursorPattern.source}|${bibliographyPattern.source})` },
         firstWords: { type: "integer", minimum: 1, maximum: 1000, description: "Number of opening words to quote from one block, excluding note markers." },
         firstCharacters: { type: "integer", minimum: 1, maximum: 1000, description: "Number of opening grapheme clusters, including punctuation." },
       } },
@@ -189,7 +190,7 @@ export function withManuscriptPaging(tool: RegisteredResearchTool): RegisteredRe
         return { ...input, endBlock: range.startBlock } as Json;
       }
       if (cursor === undefined) return parsed;
-      if (typeof cursor !== "string" || !cursorPattern.test(cursor) || range.startBlock !== undefined || range.endBlock !== undefined) {
+      if (typeof cursor !== "string" || (!cursorPattern.test(cursor) && !bibliographyPattern.test(cursor)) || range.startBlock !== undefined || range.endBlock !== undefined) {
         throw new ResearchToolError("invalid_input");
       }
       return { manuscriptId: input.manuscriptId as string, cursor };
@@ -216,6 +217,14 @@ export function readDraftWindow(ms: ManuscriptDetailView, input: ReadInput,
   const totalBlocks = ms.content.blocks.length;
   const headingsOnly = input.cursor ? input.cursor.endsWith(":h") : input.headingsOnly;
   const documentKey = providerDigest(headingsOnly ? "headings:" + ms.id : ms.id).slice(0, 16);
+  const bibPage = input.cursor && bibliographyPattern.exec(input.cursor);
+  if (bibPage) {
+    if (!bibliography || bibPage[1] !== documentKey || Number(bibPage[2]) !== ms.revision)
+      throw new ResearchToolError("source_changed");
+    return { observation: "account_manuscript_content", manuscript: {manuscriptId:ms.id,revision:ms.revision,title:ms.title},
+      blocks: [], footnotes: [], truncated: false,
+      renderedBibliography: bibliographyWindow(bibliography(), sourcesChecked, documentKey, ms.revision, Number(bibPage[3])) };
+  }
   const [key, revision, start, end, offset, noteIndex] = input.cursor
     ? decodePosition(input.cursor)
     : [documentKey, ms.revision, input.startBlock ?? 1, Math.min(totalBlocks, input.endBlock ?? totalBlocks), 0, 0] as const;
@@ -376,26 +385,34 @@ export function readDraftWindow(ms: ManuscriptDetailView, input: ReadInput,
   if (quote) {
     value.openingQuote = quote;
   } else if (!input.cursor && start === 1 && end === totalBlocks && bibliography) {
-    const bib = bibliography();
-    const entries: Json[] = [], citations: Json[] = [];
-    let available = pageBytes / 2;
-    for (const item of bib.bibliographyEntries) {
-      const row: Json = !sourcesChecked && item.displayTitle === UNAVAILABLE_SOURCE_TITLE
-        ? { sourceId: item.sourceId, sourceStatus: "not_checked" }
-        : { sourceId: item.sourceId, displayTitle: item.displayTitle, rendered: item.rendered };
-      available -= encoded(row);
-      if (available < 0) break;
-      entries.push(row);
-    }
-    for (const item of bib.footnotes) {
-      const row = { number: item.number, id: item.id, renderedCitation: item.renderedCitation ?? item.text,
-        sourceStatus: !sourcesChecked && item.sourceStatus === "unavailable" ? "not_checked" : item.sourceStatus };
-      available -= encoded(row);
-      if (available < 0) break;
-      citations.push(row);
-    }
-    value.renderedBibliography = { style: bib.style, entries, footnotes: citations,
-      partial: entries.length < bib.bibliographyEntries.length || citations.length < bib.footnotes.length };
+    value.renderedBibliography = bibliographyWindow(bibliography(), sourcesChecked, documentKey, ms.revision, 0);
   }
   return value;
+}
+
+function bibliographyWindow(bib: ManuscriptBibliographyResponse, sourcesChecked: boolean, key: string,
+  revision: number, start: number): Json {
+  const entries: Json[] = [], citations: Json[] = [];
+  const total = bib.bibliographyEntries.length + bib.footnotes.length;
+  if (start > total) throw new ResearchToolError("source_changed");
+  let available = start ? 9 * 1024 : 9 * 1024 / 2, at = start;
+  for (; at < total; at++) {
+    const entry = bib.bibliographyEntries[at];
+    let row: Json;
+    if (entry) {
+      row = !sourcesChecked && entry.displayTitle === UNAVAILABLE_SOURCE_TITLE
+        ? { sourceId: entry.sourceId, sourceStatus: "not_checked" }
+        : { sourceId: entry.sourceId, displayTitle: entry.displayTitle, rendered: entry.rendered };
+    } else {
+      const item = bib.footnotes[at - bib.bibliographyEntries.length]!;
+      row = { number: item.number, id: item.id, renderedCitation: item.renderedCitation ?? item.text,
+        sourceStatus: !sourcesChecked && item.sourceStatus === "unavailable" ? "not_checked" : item.sourceStatus };
+    }
+    available -= encoded(row);
+    // A single long citation must still advance the cursor.
+    if (available < 0 && at > start) break;
+    (entry ? entries : citations).push(row);
+  }
+  return { style: bib.style, entries, footnotes: citations, partial: at < total,
+    ...(at < total && { nextCursor: [key, revision, "bib", at].join(":") }) };
 }

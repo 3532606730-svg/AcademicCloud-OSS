@@ -1,3 +1,4 @@
+import { invalidEntriesLabel } from "./bibliography-notice.ts";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { desktopHost, type WatchedBibliographyFile } from "./desktop-host.ts";
 
@@ -10,6 +11,7 @@ function errorLabel(code:string, zh:boolean) {
     folder_unavailable:["无法读取所选文件夹。","The selected folder is unavailable."],
     no_entries:["未解析出有效书目。","No bibliography entries could be read."],
     invalid_encoding:["文件需要 UTF-8 编码。","UTF-8 encoding is required."],
+    import_unavailable:["导入中断，重试时会核对已保存的书目。","Import interrupted. A retry checks previously saved references."],
     receipt_unavailable:["处理回执未保存。重试时会核对已有来源。","The receipt could not be saved. A retry checks existing sources."],
     not_authorized:["账户或课题已不可用。","The account or project is unavailable."],
   };
@@ -62,17 +64,21 @@ export function WatchedBibliographyFolder({bridge,projectId,zh,onImport}:{bridge
   async function importSelected() {
     if (operation.current || !view?.folderId || !pending.length) return;
     operation.current=true;version.current++;setBusy(true);setReport("");setError("");
-    let added=0,duplicates=0;
+    let added=0,duplicates=0,skipped=0;
     const errors:string[]=[];
     try {
       for (const file of pending) {
         if (!mounted.current) break;
         const result=await bridge.run({projectId,action:"import",folderId:view.folderId,id:file.id,version:file.version,page:view.page ?? 0});
-        if (result.ok && "added" in result) {added+=result.added;duplicates+=result.duplicates;}
+        if (result.ok && "added" in result) {
+          added+=result.added;duplicates+=result.duplicates;skipped+=result.skipped ?? 0;
+          if (result.skippedEntries?.length) errors.push(file.name+" · "+invalidEntriesLabel(result.skippedEntries,zh));
+          if (result.oversizedEntries?.length) errors.push(file.name+" · "+(zh?"单条超过 8 MiB，请缩短摘要或附注后重试。条目 ":"Shorten notes or abstracts over 8 MiB. Entries ")+result.oversizedEntries.join(", "));
+        }
         else {const code=result.ok?"unavailable":result.code;errors.push(file.name+" — "+errorLabel(code,zh));if(code==="not_authorized") break;}
       }
       if (!mounted.current) return;
-      setReport(zh?`新增 ${added} 条书目，跳过 ${duplicates} 条重复书目。`:`Added ${added} entries. Skipped ${duplicates} duplicates.`);
+      setReport(zh?`新增 ${added} 条书目，重复 ${duplicates} 条，跳过无效条目 ${skipped} 条。`:`Added ${added} entries. Skipped ${duplicates} duplicates and ${skipped} invalid entries.`);
       if (added) await onImport(projectId);
     } catch {errors.push(errorLabel("unavailable",zh));}
     finally {
@@ -94,7 +100,7 @@ export function WatchedBibliographyFolder({bridge,projectId,zh,onImport}:{bridge
           <ul>{view.files.map(file=><li key={file.id}>
             {file.state==="pending"?<label><input type="checkbox" disabled={busy} checked={!skip.includes(file.id)}
               onChange={event=>setSkip(current=>event.target.checked?current.filter(id=>id!==file.id):[...current,file.id])}/> {file.name}</label>:
-              <>{file.name} · {file.state==="too_large"?(zh?"超过 4 MiB":"Over 4 MiB"):(zh?"已处理":"Processed")}</>}
+              <>{file.name} · {file.state==="too_large"?(zh?"此版客户端无法处理大文件，请更新或改用手动导入":"Update this client or import the large file manually"):(zh?"已处理":"Processed")}</>}
           </li>)}</ul>}
         {pageCount > 1 && <nav aria-label={zh?"书目文件分页":"Bibliography file pages"}>
           <button type="button" className="button button--quiet" disabled={busy || page === 0}

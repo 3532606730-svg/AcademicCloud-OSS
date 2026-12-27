@@ -33,7 +33,13 @@ test("Nginx terminates HTTPS, serves the SPA, and overwrites trusted proxy heade
   for (const path of ["/api/ai-gateway/ask-library/extra", "/api/ai-gateway/research/extra"]) assert.ok(!streamed.test(path), path);
   assert.match(actionRuns, /client_max_body_size 64k;/); assert.match(actionRuns, /proxy_buffering off;/); assert.match(actionRuns, /proxy_read_timeout 130s;/);
   assert.equal(config.match(/proxy_buffering off;/g)?.length, 1);
-  assert.equal(config.match(/^\s*include \/etc\/nginx\/snippets\/academiccloud-security-headers\.conf;/gm)?.length, 7);
+  const securityHeaders = /^\s*include \/etc\/nginx\/snippets\/academiccloud-security-headers\.conf;/m;
+  assert.match(config.split("    location = /index.html")[0]!, securityHeaders);
+  for (const route of ["= /index.html", "= /workstation/index.html", "^~ /workstation/assets/",
+    "= /downloads/AcademicCloud-Setup.exe", "@workstation_login", "^~ /downloads/", "/assets/", "= /api"]) {
+    const block = config.split("\n    location ").find(section => section.startsWith(route + " {"));
+    assert.match(block ?? "", securityHeaders, route);
+  }
   assert.match(config, /location \^~ \/downloads\/ \{[\s\S]*?autoindex off;[\s\S]*?try_files \$uri =404;/);
   assert.match(headers, /Cross-Origin-Resource-Policy "same-origin"/);
   assert.match(headers, /Content-Security-Policy/);

@@ -259,7 +259,7 @@ export function createCoreToolLoopSession(ports: CoreToolLoopPorts, claimed: Cor
       if (event.kind === 'text_delta') parts.push({ kind: 'text', text: event.text });
       if (event.kind === 'tool_call') { const call: Call = { kind: 'tool_call', callId: event.callId, name: event.name, input: event.input }; calls.push(call); parts.push(call); }
     }
-    if (envelope.scope.kind === 'none' && !envelope.webEnabled && calls.length) fail('tool_not_allowed');
+    if (envelope.scope.kind === 'none' && !envelope.webEnabled && !envelope.attachment && calls.length) fail('tool_not_allowed');
     if (await checkEvidence() !== inputEvidence) fail('source_changed');
     lastModelEvidence = inputEvidence;
     lastModelHadTools = calls.length > 0;
@@ -361,7 +361,7 @@ export function createCoreToolLoopSession(ports: CoreToolLoopPorts, claimed: Cor
         pauseAtBoundary();
         renewal = setInterval(() => { try { ports.store.renew(context, 60000); } catch (error) { controller.abort(error); } }, 10000);
         const capabilities = await ports.provider.capabilities(envelope.provider, context);
-        if (!(envelope.scope.kind === 'none' && !envelope.webEnabled ? (capabilities.directChat ?? capabilities.nativeTools) : capabilities.nativeTools)) fail('capability_unavailable');
+        if (!(envelope.scope.kind === 'none' && !envelope.webEnabled && !envelope.attachment ? (capabilities.directChat ?? capabilities.nativeTools) : capabilities.nativeTools)) fail('capability_unavailable');
         current();
         const pending = current().pendingApprovalIds;
         let closed = false;

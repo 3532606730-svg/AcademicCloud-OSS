@@ -321,7 +321,7 @@ export class DesktopOriginalCache {
     }
     if (!await this.offline.isCurrentBinding(binding.key)) { await result.body?.cancel(); return null; }
     if (!result.ok) {
-      await result.body?.cancel();
+      await result.body?.cancel().catch(() => {});
       if (coreAbsent(result.status)) return this.#offlineReader(authority,target);
       if (result.status === 401) await this.offline.revoke(binding.key);
       if (result.status === 403) await this.offline.observeAccountConnection();
@@ -329,7 +329,13 @@ export class DesktopOriginalCache {
       if (![401,403,404,409].includes(result.status)) throw new Error("source_unavailable");
       return null;
     }
-    const {readerAccountId,readerOriginal,...metadata} = await result.json();
+    let payload;
+    try { payload = await result.json(); }
+    catch (error) {
+      if (signal.aborted || !coreUnavailable(error)) throw error;
+      return this.#offlineReader(authority,target);
+    }
+    const {readerAccountId,readerOriginal,...metadata} = payload;
     if (readerAccountId !== undefined && readerAccountId !== accountId) { await this.offline.revoke(binding.key); return null; }
     if (readerAccountId === undefined) {
       // Older combined and Drive servers return the ordinary resource projection.

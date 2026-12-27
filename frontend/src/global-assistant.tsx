@@ -18,6 +18,7 @@ import { useLanguage } from "./i18n-react.tsx";
 import { ArrowLeftIcon, CloseIcon, GlobeIcon, PanelRightIcon, PlusIcon, SparklesIcon } from "./icons.tsx";
 import { ResearchTitle } from "./research-title.tsx";
 import type { AgentTurnInput } from "./agent-session.ts";
+import { useAssistantAttachment } from "./assistant-attachment-input.tsx";
 import { AgentConversation, useAgentSession } from "./agent-conversation.tsx";
 import { AgentConversationList } from "./agent-conversation-list.tsx";
 import { AgentToolTrace } from "./agent-turn-view.tsx";
@@ -211,7 +212,6 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
   const publicResearch = !!(api.researchSources?.readPublicWebpage || api.researchSources?.federatedSearch);
   const hasExternalSources = publicResearch || aiAllowedSources.length > 0;
   const effectiveWebEnabled = webEnabled && webScopeAllowed && hasExternalSources;
-  const toolFree = noDocument && !effectiveWebEnabled;
   const hasCatalogueStatus = !!(context.libraryId && context.resourceId && api.getLatestLibraryMetadataSuggestionJob);
   const current = catalog?.research;
   const profiles = settings?.profiles.filter((p) => p.enabled && !p.archivedAt) ?? [];
@@ -221,8 +221,6 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
   const reviewDestination=activeProfile && current?.profile?.modelId===activeProfile.modelId &&
     current.profile.origin===new URL(activeProfile.baseUrl).origin && activeProfile.execution===current.execution
     ? JSON.stringify([activeProfile.id,activeProfile.baseUrl,activeProfile.modelId,activeProfile.revision,activeProfile.credentialRevision,broker.settingsRevision]) : null;
-  const reviewBlocked=!!review && (!reviewDestination || !toolFree || review.grant.signal.aborted ||
-    (!reviewLocal && review.consent!==reviewDestination));
   const deviceModelReady = activeProfile && aiDialect(activeProfile.protocol) === "openai";
   const mode = modeChoice?.mode ?? agent.state?.run?.assistantMode ?? "auto";
   const running = agent.running || agent.busy;
@@ -243,6 +241,16 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
     }
   };
   const composerLocked = running || agent.recovery !== null;
+  const attachment = useAssistantAttachment({
+    zh, local: !!desktopHost()?.localCore, owner: accountId, request: broker.request?.id, notify: setNotice,
+    conversation: agent.state?.conversation.conversationId, destination: reviewDestination,
+    model: activeProfile ? `${activeProfile.label} (${new URL(activeProfile.baseUrl).origin})` : null,
+    allowed: !review && !savedSearch && ["auto","general","library","project","writingProject"].includes(scope),
+    locked: composerLocked || modelBusy || readingDeviceOcr, limit: composerLimit,
+  });
+  const toolFree = noDocument && !effectiveWebEnabled && !attachment.draft;
+  const reviewBlocked=!!review && (!reviewDestination || !toolFree || review.grant.signal.aborted ||
+    (!reviewLocal && review.consent!==reviewDestination));
   useLayoutEffect(() => {
     if (!dockOpen || historyOpen || composerLocked || readingDeviceOcr) setSkillsOpen(false);
   }, [dockOpen, historyOpen, composerLocked, readingDeviceOcr]);
@@ -264,7 +272,7 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; modelRequest.current?.abort(); modelRequest.current = null; diagnostic.current?.abort(); }; }, [api, accountId]);
   useLayoutEffect(() => () => { contextGeneration.current++; },
     [contextKey, wordKey, usingPosition, searchKey, context.pageReady, context.deviceOcrHandle, context.selection, excludeSelection, context.textReady, effectiveWebEnabled, presentation, thinkingRequest, thinkingMode, modelBusy, mode]);
-  useLayoutEffect(()=>{ contextGeneration.current++; },[review,reviewDestination]);
+  useLayoutEffect(()=>{ contextGeneration.current++; },[review,reviewDestination,attachment.draft]);
   useLayoutEffect(()=>{
     if(!review) return;
     const {signal}=review.grant;
@@ -503,7 +511,7 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
       return;
     }
     if (availability && !thinkingReady) { setPendingSend(null); return; }
-    if (canSendNow) {
+    if (canSendNow && !attachment.draft) {
       setPendingSend(null);
       void send();
     }
@@ -606,7 +614,7 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
   }
   async function send(message?: string) {
     const asked = (message ?? draft).trim();
-    if (historyOpen || reviewBlocked || checkingReview.current || (review && message!==undefined)) return;
+    if (historyOpen || reviewBlocked || checkingReview.current || (review && message!==undefined) || attachment.blocked) return;
     if (catalogIssue || wordPending || invalidRange || !asked || asked.length > RESEARCH_MESSAGE_CHARS || !agent.state || !agentProfileId || !thinkingReady || composerLocked ||
       modelBusy || modelRequest.current || readingDeviceReport.current || scopeChanged || pageNotReady || selectionUnavailable ||
       (retainedForTurn && !activeProfile) || (deviceForTurn && (!deviceModelReady || !!message || deviceReadInFlight.current))) return;
@@ -698,7 +706,7 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
     }
     const compute = !noDocument && scope!=="task" && scope!=="discussion" && !readerOnly ? desktopHost()?.compute : undefined;
     let deviceReport;
-    if (compute?.agentOcrReport) {
+    if (compute?.agentOcrReport && !attachment.contents) {
       if (readingDeviceReport.current) return;
       readingDeviceReport.current = true;
       try {
@@ -713,17 +721,21 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
     setNotice("");
     if (mode !== "auto") frozen.assistantMode = mode;
     const accepted = submitTurn({ message: asked, workspace: frozen, scope: explicit, profileId: agentProfileId, thinkingMode,
+      ...(attachment.contents && activeProfile ? { attachment: { ...attachment.contents,
+        profileRevision: activeProfile.revision, credentialRevision: activeProfile.credentialRevision } } : {}),
       ...(automatic ? { automatic } : {}), ...(effectiveWebEnabled ? { webEnabled: true } : {}),
       ...(review && activeProfile ? {submissionReview:{profileRevision:activeProfile.revision,credentialRevision:activeProfile.credentialRevision}} : {}),
       ...(deviceReport ? { desktopOcr: deviceReport } : {}),
       ...(retainedForTurn && activeProfile ? { retainedDesktopOcr: { id: retainedForTurn.id, profileRevision: activeProfile.revision } } : {}),
       ...(devicePageOcr ? { devicePageOcr } : {}) }, () => {
+      if (attachment.contents) attachment.clear();
       if (review) setReview(current=>current===review?null:current);
       else if (savedSearch) setSearchDraft(current => current.trim() === asked ? "" : current);
       else if (!deviceForTurn) clearCommittedDraft(asked);
       setPageOcr(current => current === retainedForTurn ? null : current);
     }, devicePageOcr ? () => temporaryViewGeneration.current === answerGeneration : undefined);
     if (accepted && devicePageOcr) clearPageOcr();
+    if (accepted && attachment.contents) attachment.revoke();
   }
   async function selectModel(profileId: string) {
     if (composerLocked || modelBusy || modelRequest.current || !researchBinding) return;
@@ -763,7 +775,7 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
     : toolFree ? t("这个模型暂时无法对话，请在模型设置里检查连接。", "This model can't chat right now. Check its connection in model settings.")
     : t("当前模型无法使用研究工具，请在模型设置里检查工具调用能力。",
       "Research tools are unavailable for this model. Check tool support in model settings.");
-  const canSend = !reviewBlocked && !!agent.state && !!agentProfileId && thinkingReady;
+  const canSend = !attachment.blocked && !reviewBlocked && !!agent.state && !!agentProfileId && thinkingReady;
   const canSendNow = canSend && !catalogIssue && !wordPending && !invalidRange && draft.trim().length <= RESEARCH_MESSAGE_CHARS && !composerLocked && !modelBusy && !scopeChanged && !pageNotReady && !selectionUnavailable && !!draft.trim();
   const selected = (scope === "auto" && !excludeSelection) || scope === "selection" || scope === "page" ? context.selection?.trim() ?? "" : "";
   const approvalVersion = agent.running ? agent.state?.run?.pendingApprovalIds.join(",") ?? "" : "";
@@ -788,7 +800,7 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
   const detailsOpen = !!task && openTaskId === task.runId;
   const stopInComposer = agent.running && !agent.recovery && (run?.status === "running" || run?.status === "queued");
   const activeMode = activeRunId && run?.runId === activeRunId ? run.assistantMode ?? "auto" : mode;
-  return <aside ref={panel} className={`global-assistant${expanded ? " global-assistant--expanded" : ""}`} data-mode={activeMode} data-busy={running || modelBusy ? "true" : "false"} hidden={presentation === "closed"} aria-label={t("研究助手", "Research assistant")}
+  return <aside ref={panel} onDragOver={attachment.events.onDragOver} onDrop={attachment.events.onDrop} className={`global-assistant${expanded ? " global-assistant--expanded" : ""}`} data-mode={activeMode} data-busy={running || modelBusy ? "true" : "false"} hidden={presentation === "closed"} aria-label={t("研究助手", "Research assistant")}
     onKeyDown={(event) => {
       if (event.key !== "Escape" || event.defaultPrevented || isImeKey(event.nativeEvent)) return;
       event.preventDefault();
@@ -953,11 +965,14 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
           : availability ? t("打开「范围与模型」查看模型状态。", "Open Scope & model to check model availability.")
           : t("正在核对模型可用性…", "Checking model availability…")}
       </small>}
-      <div className="ga-composer"><textarea dir="auto" ref={composer} aria-label={t("给研究助手的消息", "Message the research assistant")} rows={2} maxLength={composerLimit} placeholder={activeMode === "deep"
+      <div className="ga-composer">
+        {attachment.card}
+        <textarea onPaste={attachment.events.onPaste} dir="auto" ref={composer} aria-label={t("给研究助手的消息", "Message the research assistant")} rows={2} maxLength={composerLimit} placeholder={activeMode === "deep"
           ? t("输入研究问题、时间范围或待核对的观点…", "Enter a research question, period or claim to verify…")
           : t("询问文献、研究问题，或交给我一项任务…", "Ask about sources or your research…")} value={draft} readOnly={readingDeviceOcr} onChange={e => editDraft(e.target.value)}
         onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !isImeKey(e.nativeEvent)) { e.preventDefault(); void send(); } }} />
         <div className="ga-composer-controls">
+          {attachment.button}
           <details className="ga-composer-options" ref={options}>
             <summary title={t("资料范围、模型与思考强度", "Sources, model and thinking level")}>
               <span>{t("范围与模型", "Scope & model")}</span>

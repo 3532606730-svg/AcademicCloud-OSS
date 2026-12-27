@@ -10,7 +10,7 @@ export interface DerivedJobRepository {
   hasSucceeded(kind: "metadata_suggestion", scopeId: string, resourceId: string): boolean;
   findLatestMany(kind: "metadata_suggestion", scopeId: string, resourceIds: string[]): DerivedJobRecord[];
   listUndispatched(limit: number): DerivedJobRecord[];
-  listLocalPullCandidates(limit: number): DerivedJobRecord[];
+  listLocalPullCandidates(limit: number, checking?: readonly string[]): DerivedJobRecord[];
   listExpiredLocalPullLeases(now: Date, limit: number): DerivedJobRecord[];
   retry(jobId: string, expectedAttemptId: string, nextAttemptId: string, now: Date, deadlineAt: Date): DerivedJobRecord | null;
   recordDispatch(jobId: string, attemptId: string, provider: string, providerJobId: string, now: Date): DerivedJobRecord | null;

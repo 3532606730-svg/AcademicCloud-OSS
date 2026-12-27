@@ -1,6 +1,7 @@
 import { ApiError, type AcademicCloudApi, type LibraryHoldingsPage, type LibrarySummary } from "./api.ts";
 import type { LiteratureFile } from "./literature-files.ts";
 import { calculateFileMd5 } from "./md5.ts";
+import { enqueueChecked } from "./upload-job.ts";
 
 export type DriveUploadFile = LiteratureFile & { displayName?: string };
 export type DriveCheckProgress = { total: number; queued: number; duplicates: number; failed: number; pages: number };
@@ -61,35 +62,85 @@ export async function checkDriveBatch(files: DriveUploadFile[], options: Options
       progress({ ...state });
     }
 
-    for (let i = 0; i < candidates.length; i += 256) {
-      const group = candidates.slice(i, i + 256);
-      const pending = group.entries();
-      const digests: string[] = [];
-      async function hashNext() {
-        for (const [index, item] of pending) {
-          signal.throwIfAborted();
-          try { digests[index] = await calculateFileMd5(item.file, { signal }); }
-          catch { signal.throwIfAborted(); failed.push(item); }
-        }
-      }
-      await Promise.all(Array.from({ length: Math.min(4, group.length) }, hashNext));
-      signal.throwIfAborted();
-      const ready = group.filter((_, index) => digests[index]);
-      if (!ready.length) continue;
-      const bytes = ready.map(item => item.file.size);
-      const hashes = digests.filter(Boolean);
+    // Let completed reads cross batch boundaries. A slow file should only
+    // occupy one reader, while digest lookups remain serialized and bounded.
+    const pending = candidates.entries();
+    const submitted = new Set<number>();
+    const ready: { index: number; digest: string }[] = [];
+    const done = Promise.withResolvers<void>();
+    let readers = Math.min(4, candidates.length);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let active: Promise<void> | undefined;
+    let stopped = false;
+    let lookupFailed = false;
+    const cancel = () => done.reject(signal.reason);
+    async function flush() {
+      const group = ready.splice(0, 256).sort((a, b) => a.index - b.index);
+      const bytes = group.map(({ index }) => candidates[index]!.file.size);
+      const hashes = group.map(({ digest }) => digest);
       let matches: boolean[];
       try { matches = await read(signal, s => api.checkDriveIntake!(bytes, hashes, s)); }
       catch {
         signal.throwIfAborted();
-        const remaining = failed.concat(ready, candidates.slice(i + group.length));
-        return { failed: remaining, state: { ...state, failed: remaining.length } };
+        lookupFailed = true;
+        stopped = true;
+        done.resolve();
+        return;
       }
-      const fresh = ready.filter((_, index) => !matches[index]);
-      submit(fresh);
-      state.duplicates += ready.length - fresh.length;
+      signal.throwIfAborted();
+      const fresh = group.filter((_, index) => !matches[index]);
+      if (fresh.length) enqueueChecked(fresh.map(row => candidates[row.index]!), fresh.map(row => row.digest), enqueue);
+      for (const row of group) submitted.add(row.index);
+      state.queued += fresh.length;
+      state.duplicates += group.length - fresh.length;
       state.failed = failed.length;
       progress({ ...state });
+    }
+    function schedule(force = false) {
+      if (active || stopped || signal.aborted) return;
+      if (!ready.length) {
+        if (!readers) done.resolve();
+        return;
+      }
+      if (!force && readers && ready.length < 256) {
+        timer ??= setTimeout(() => schedule(true), 200);
+        return;
+      }
+      clearTimeout(timer);
+      timer = undefined;
+      active = flush().then(() => { active = undefined; schedule(); }, done.reject);
+    }
+    async function hashNext() {
+      for (const [index, item] of pending) {
+        while (!stopped && !signal.aborted && active && ready.length >= 256) await active;
+        if (stopped || signal.aborted) return;
+        try {
+          const digest = await calculateFileMd5(item.file, { signal });
+          ready.push({ index, digest });
+          schedule();
+        } catch {
+          if (signal.aborted) return;
+          failed.push(item);
+        }
+      }
+      readers--;
+      schedule();
+    }
+    signal.throwIfAborted();
+    signal.addEventListener("abort", cancel);
+    try {
+      for (let i = 0; i < readers; i++) void hashNext().catch(done.reject);
+      schedule();
+      await done.promise;
+      signal.throwIfAborted();
+    } finally {
+      stopped = true;
+      clearTimeout(timer);
+      signal.removeEventListener("abort", cancel);
+    }
+    if (lookupFailed) {
+      const remaining = candidates.filter((_, index) => !submitted.has(index));
+      return { failed: remaining, state: { ...state, failed: remaining.length } };
     }
     state.failed = failed.length;
     return { failed, state };
@@ -141,6 +192,23 @@ export async function checkDriveBatch(files: DriveUploadFile[], options: Options
 
   const failed: DriveUploadFile[] = [];
   const remaining = candidates.values();
+  const batch: DriveUploadFile[] = [], checksums: string[] = [];
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  function flush() {
+    clearTimeout(timer);
+    timer = undefined;
+    signal.throwIfAborted();
+    if (!batch.length) return;
+    const entries = batch.splice(0);
+    try {
+      enqueueChecked(entries, checksums.splice(0), enqueue);
+      state.queued += entries.length;
+    } catch {
+      failed.push(...entries);
+      state.failed = failed.length;
+      stop = true;
+    }
+  }
   let lastProgress = performance.now();
   let stop = false;
   async function worker() {
@@ -156,7 +224,16 @@ export async function checkDriveBatch(files: DriveUploadFile[], options: Options
           : sizes.get(item.file.size)?.has(checksum);
         signal.throwIfAborted();
         if (duplicate) state.duplicates++;
-        else { enqueue([item]); state.queued++; }
+        else {
+          batch.push(item);
+          checksums.push(checksum);
+          if (!state.queued || batch.length >= 128) flush();
+          else timer ??= setTimeout(() => {
+            if (signal.aborted) return;
+            flush();
+            progress({ ...state });
+          }, 200);
+        }
       } catch (error) {
         signal.throwIfAborted();
         failed.push(item);
@@ -166,12 +243,15 @@ export async function checkDriveBatch(files: DriveUploadFile[], options: Options
             (error instanceof DOMException && error.name === "TimeoutError")) stop = true;
       }
       if (performance.now() - lastProgress >= 200) {
+        flush();
         lastProgress = performance.now();
         progress({ ...state });
       }
     }
   }
-  await Promise.all(Array.from({ length: Math.min(4, candidates.length) }, worker));
+  try { await Promise.all(Array.from({ length: Math.min(4, candidates.length) }, worker)); }
+  finally { clearTimeout(timer); }
+  flush();
   for (const item of remaining) failed.push(item);
   state.failed = failed.length;
   progress({ ...state });

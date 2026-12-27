@@ -484,7 +484,7 @@ export class DesktopLocalCoreHost {
             return projectGrants(library,verified,input,authorizeModel);
           }
           if (kind === "library_text_start" || kind === "library_text_status") return requestLibraryTextProcessing(kind,input,connection);
-          if (kind === "library_cataloguing_start" || kind === "library_cataloguing_status") return requestLibraryCataloguing(kind,input,connection);
+          if (kind === "library_cataloguing_start" || kind === "library_cataloguing_status" || kind === "library_cataloguing_details") return requestLibraryCataloguing(kind,input,connection);
           if (kind === "source_locator") {
             if (!validId(input?.resourceId) || !validId(input?.sourceId) || input?.physicalPage !== undefined) return null;
             const local = await this.deviceLibrary?.()?.agentEvidence(verified, "source", input,connection);
@@ -983,8 +983,9 @@ export class DesktopLocalCoreHost {
         const draft = /^\/api\/(?:projects\/[A-Za-z0-9_-]{1,128}\/manuscripts|manuscripts\/[A-Za-z0-9_-]{1,128})$/u.test(route);
         const importing = payload?.method === "POST" && /^\/api\/projects\/[A-Za-z0-9_-]{1,128}\/manuscripts\/import-docx$/u.test(route);
         const cloudOcrPage = payload?.method === "POST" && route === "/api/reader/local-ocr/requests";
+        const turnFile = payload?.method === "POST" && /^\/api\/research-agent\/conversations\/[A-Za-z0-9_-]{1,128}\/turns$/u.test(route) && !!payload.body?.attachment;
         const bibliography = payload?.method === "POST" && route === "/api/research/bibliography/import";
-        if (!payload || typeof payload !== "object" || Buffer.byteLength(JSON.stringify(payload)) > (importing ? 24 : draft ? 9 : bibliography ? 8 : route === "/api/ai-gateway/ocr-review" ? 6 : cloudOcrPage ? 4 : 1) * 1024 * 1024 + 8192) {
+        if (!payload || typeof payload !== "object" || Buffer.byteLength(JSON.stringify(payload)) > (turnFile ? 17 : importing ? 24 : draft ? 9 : bibliography ? 8 : route === "/api/ai-gateway/ocr-review" ? 6 : cloudOcrPage ? 4 : 1) * 1024 * 1024 + 8192) {
           return Promise.resolve({ ok: false, code: "invalid_request" });
         }
       } catch { return Promise.resolve({ ok: false, code: "invalid_request" }); }

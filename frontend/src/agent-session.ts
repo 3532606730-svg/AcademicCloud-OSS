@@ -30,6 +30,7 @@ export interface AgentRunSnapshot { modelReasoningSteps?: number; modelActivityS
   events: RunEvent[]; temporaryUntil?: string; verifiedReaderPage?: VerifiedReaderPage; readerAnswerIssue?: ReaderAnswerIssue; failureDetail?: RunFailureDetail }
 export interface AgentHistoricalEvidence { runId: string; receiptId: string; status: HistoricalEvidenceStatus }
 export interface AgentTurnInput { message: string; workspace: WorkspaceContext; scope: ExplicitScope; profileId: string;
+  attachment?: import("../../backend/src/research-agent/contracts.ts").ResearchAttachment;
   /** ADR-073: a per-question thinking mode. Omitted or null means the profile's saved shape; an unapproved mode is refused by Core. */
   thinkingMode?: ResearchThinkingAvailability["mode"];
   /** Q1: explicitly allow configured AI-permitted external academic sources for this turn. Defaults off. */
@@ -75,6 +76,48 @@ export interface AgentSessionApi {
   revokeDecision(proposalId: string, digest: string): Promise<unknown>;
   historicalEvidence(conversationId: string, signal?: AbortSignal): Promise<AgentHistoricalEvidence[]>;
 }
+const ATTACHMENT_PART_CHARS = 128 * 1024;
+
+async function uploadTurnAttachment(write: ReturnType<typeof createJsonWriter>, path: string,
+  input: AgentTurnSubmission, signal?: AbortSignal) {
+  const { attachment, ...turn } = input;
+  if (!attachment || attachment.text.length <= ATTACHMENT_PART_CHARS) return input;
+  const { text, ...meta } = attachment;
+  if (!text.isWellFormed()) throw new ApiError(400, "attachment_invalid");
+  signal?.throwIfAborted();
+  // Keep the original input intact. Retrying a lost response must use the same
+  // request and the same exact UTF-8 content, even after a partial upload.
+  let digest: string;
+  try {
+    const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+    digest = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (error instanceof RangeError || error instanceof DOMException && error.name === "QuotaExceededError")
+      throw new ApiError(507, "attachment_resource_unavailable");
+    throw new ApiError(400, "attachment_part_unconfirmed");
+  }
+  let parts = 0;
+  for (let start = 0; start < text.length; parts++) {
+    signal?.throwIfAborted();
+    let end = Math.min(start + ATTACHMENT_PART_CHARS, text.length);
+    const last = text.charCodeAt(end - 1);
+    if (last >= 0xd800 && last <= 0xdbff) end--;
+    try {
+      const response = await write<{ received: boolean }>(path + "/attachment-parts", "POST",
+        { requestId: turn.requestId, index: parts, text: text.slice(start, end) }, signal);
+      if (response?.received !== true) throw new ApiError(400, "attachment_part_unconfirmed");
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (error instanceof ApiError && error.status === 507) throw new ApiError(507, "attachment_resource_unavailable");
+      if (isAmbiguousTurnFailure(error)) throw new ApiError(400, "attachment_part_unconfirmed");
+      throw error;
+    }
+    start = end;
+  }
+  return { ...turn, attachment: { ...meta, parts, digest } };
+}
+
 export function createAgentSessionApi(request: ApiRequest): AgentSessionApi {
   const root = "/api/research-agent", enc = encodeURIComponent, read = (signal?: AbortSignal) => (signal ? { signal } : {});
   const write = createJsonWriter(request, root);
@@ -88,7 +131,12 @@ export function createAgentSessionApi(request: ApiRequest): AgentSessionApi {
     getConversation: (id, signal) => request<{ conversation: ConversationContext }>(`${root}/conversations/${enc(id)}`, read(signal)).then((value) => value.conversation),
     thinkingAvailability: (id, signal, noDocument) => request<{ modes: ResearchThinkingAvailability[] }>(`${root}/models/${enc(id)}/thinking${noDocument ? "?scope=none" : ""}`,
       { ...read(signal), cache: "no-store" }).then((value) => value.modes),
-    startTurn: (id, input, signal) => write<AgentTurnResult>(`/conversations/${enc(id)}/turns`, "POST", input, signal),
+    async startTurn(id, input, signal) {
+      const path = "/conversations/" + enc(id);
+      const body = await uploadTurnAttachment(write, path, input, signal);
+      signal?.throwIfAborted();
+      return write<AgentTurnResult>(path + "/turns", "POST", body, signal);
+    },
     getTurn: (id, requestId, signal) => request<AgentTurnResult>(`${root}/conversations/${enc(id)}/turns/${enc(requestId)}`,
       { ...read(signal), cache: "no-store" }),
     runSnapshot: (id, after, signal, temporary) => request<AgentRunSnapshot>(`${root}/runs/${enc(id)}?after=${after}${temporary ? "&temporary=true" : ""}`,
@@ -181,6 +229,7 @@ const missing = (error: unknown) => error instanceof ApiError && error.status ==
 const requestId = () => globalThis.crypto.randomUUID();
 
 export function isAmbiguousTurnFailure(error: unknown): boolean {
+  if (error instanceof ApiError && error.code === "attachment_resource_unavailable") return false;
   if (error && typeof error === "object" && "status" in error && typeof error.status === "number") {
     return error.status === 408 || (error.status >= 500 && error.status < 600);
   }

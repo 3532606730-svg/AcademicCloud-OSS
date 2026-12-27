@@ -1,5 +1,6 @@
 import { catalogSnapshot, catalogSnapshotVersion, recordCatalogChange } from "./change-record.js";
 import { libraryAccess } from "../library/access.js";
+import type { CatalogTableRow, CatalogTablePreview } from "../contracts/catalogue.js";
 import type { CatalogFieldDiff, CatalogPreviewCategory, CatalogCollisionStatus, CatalogRenameStatus, CatalogPreviewItem, CatalogPreview, CatalogApplySelection, CatalogApplyResult } from "../contracts/catalogue.js";
 export type { CatalogPreviewCategory, CatalogCollisionStatus, CatalogRenameStatus, CatalogPreviewWarning, CatalogPreviewItem, CatalogPreview, CatalogApplySelection, CatalogApplyResult } from "../contracts/catalogue.js";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
@@ -85,6 +86,7 @@ interface PlannedItem {
   nextMetadata: CatalogMetadataDraft | null;
   nextBibliography: BibliographicProfileInput | null;
   snapshotVersion?: string;
+  tableSourceId?: string;
   suggestion?: { runId: string; sourceId: string; status: "ready" | "ambiguous" };
 }
 
@@ -369,6 +371,69 @@ export class CatalogBatchService {
     return this.#storePlan(actor, libraryId, batchId, sha256(canonicalCatalogJson(plans.map(item => item.public.previewVersion))), plans);
   }
 
+  previewTable(actor: AuthenticatedAccount, libraryId: string, rows: CatalogTableRow[]): CatalogTablePreview {
+    this.#requireOwnerManager(actor, libraryId, this.#persistence.repositories);
+    if (!Array.isArray(rows) || !rows.length || rows.length > MAX_CATALOG_BATCH_RESOURCES ||
+      rows.some(item => !Number.isSafeInteger(item?.row) || item.row < 1)) throw new CatalogBatchError("invalid_input");
+    const skipped: CatalogTablePreview["skipped"] = [];
+    const batchId = this.#createId();
+    const plans: PlannedItem[] = [];
+    const seen = new Set<string>();
+    this.#persistence.runInTransaction(repositories => {
+      const library = this.#requireOwnerManager(actor, libraryId, repositories);
+      const domain = library.ownerDomainId;
+      for (const entry of rows) {
+        const { row, resourceId, filename, sourceId, title, author, publisher, year, materialType } = entry;
+        if (Object.keys(entry).some(key => !["row","resourceId","filename","sourceId","title","author","publisher","year","kind","materialType"].includes(key))
+          || typeof resourceId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/u.test(resourceId) || seen.has(resourceId)
+          || typeof filename !== "string" || !filename || typeof title !== "string" || !title.trim()
+          || (sourceId !== null && typeof sourceId !== "string") || !MATERIAL_TYPES.includes(materialType)
+          || [author, publisher, year, entry.kind].some(value => value !== undefined && typeof value !== "string")) {
+          skipped.push({ row, reason: "invalid" });
+          continue;
+        }
+        const holding = repositories.libraries.findHoldingByFile(libraryId, resourceId);
+        const file = holding && repositories.files.findByDomainId(domain, resourceId);
+        const source = file && repositories.files.findCurrentDocumentSource(resourceId);
+        if (!holding || file?.state !== "active" || file.displayName !== filename || !sourceId ||
+          source?.sourceId !== sourceId || !sourceMatchesFile(source, file)) {
+          skipped.push({ row, reason: "stale" });
+          continue;
+        }
+        if (repositories.metadata.findMetadata(domain, holding.recordId) ||
+          repositories.bibliography.findProfile(domain, holding.recordId) ||
+          repositories.bibliography.listFieldAuthorities(domain, holding.recordId).some(field => field.source === "human")) {
+          skipped.push({ row, reason: "recorded" });
+          continue;
+        }
+        const set = { canonicalTitle: title.trim(), materialType,
+          ...(author?.trim() ? { contributors: [{ label: author.trim(), role: "author" }] } : {}),
+          ...(publisher?.trim() ? { "publication.publisher": publisher.trim() } : {}),
+          ...(year?.trim() ? { dateStatement: year.trim(), "publication.publicationDate": year.trim() } : {}) };
+        let bibliographic;
+        try { bibliographic = patchBibliography({ set, clear: [], filenameStyle: "preserve_original" }); }
+        catch (error) {
+          if (!(error instanceof CatalogContractError)) throw error;
+          skipped.push({ row, reason: "invalid" });
+          continue;
+        }
+        const sourceIdentity = catalogSourceIdentity(file);
+        const plan = this.#planItem(actor, libraryId, { batchId }, {
+          resourceId, sourceIdentity, disposition: "review", confidence: 0, notes: null, bibliographic,
+        }, repositories, { sourceIdentity, currentFilename: filename, pageCount: null });
+        if (plan.public.category !== "review") {
+          skipped.push({ row, reason: "invalid" });
+          continue;
+        }
+        plan.tableSourceId = sourceId;
+        seen.add(resourceId);
+        plans.push(plan);
+      }
+    });
+    return { skipped, preview: plans.length ? this.#storePlan(actor, libraryId, batchId,
+      sha256(canonicalCatalogJson(plans.map(item => item.public.previewVersion))), plans) : null };
+  }
+
   #storePlan(actor: AuthenticatedAccount, libraryId: string, batchId: string, documentDigest: string, plans: PlannedItem[]): CatalogPreview {
     const now = this.#now();
     this.#prunePlans(now);
@@ -457,6 +522,11 @@ export class CatalogBatchService {
           }
           if (!planned.file || !planned.holding || !planned.library || !planned.nextMetadata || !planned.nextBibliography) {
             throw new CatalogBatchError("stale");
+          }
+          if (planned.tableSourceId) {
+            const source = repositories.files.findCurrentDocumentSource(item.resourceId);
+            if (source?.sourceId !== planned.tableSourceId || !sourceMatchesFile(source, file)
+              || file.displayName !== item.currentFilename) throw new CatalogBatchError("stale");
           }
           const suggestion = planned.suggestion;
           if (suggestion) {

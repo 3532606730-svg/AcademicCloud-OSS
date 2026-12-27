@@ -1,4 +1,5 @@
 import type { SelectedHolding } from "../drive/document-source.js";
+import type { CatalogTableRow } from "../contracts/catalogue.js";
 import { MATERIAL_TYPES } from "../metadata/metadata.js";
 import { selectedHoldingsSchema } from "../library/holding-selection.js";
 import { requireJson } from "../platform/http-request.js";
@@ -101,6 +102,25 @@ export async function registerCatalogBatchHttp(app: FastifyInstance, service: Ca
       } catch (error: unknown) {
         return sendError(reply, error);
       }
+    },
+  );
+
+  app.post<{ Params: LibraryParams; Body: { rows: CatalogTableRow[] } }>(
+    "/api/libraries/:libraryId/catalog-batches/table",
+    {
+      preHandler: app.authenticate, preValidation: requireJson, bodyLimit: MAX_CATALOG_RESULTS_BYTES,
+      schema: {
+        params: { type: "object", required: ["libraryId"], properties: { libraryId: idSchema } },
+        querystring: emptyQuerySchema,
+        body: { type: "object", additionalProperties: false, required: ["rows"],
+          properties: { rows: { type: "array", minItems: 1, maxItems: MAX_CATALOG_BATCH_RESOURCES,
+            items: { type: "object", required: ["row"], properties: {
+              row: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+            } } } } },
+      },
+    }, async (request, reply) => {
+      try { return service.previewTable(requireActor(request.authAccount), request.params.libraryId, request.body.rows); }
+      catch (error) { return sendError(reply, error); }
     },
   );
 

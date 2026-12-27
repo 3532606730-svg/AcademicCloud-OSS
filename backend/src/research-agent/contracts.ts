@@ -13,7 +13,14 @@ export type Json = null | boolean | number | string | Json[] | { [key: string]: 
 /** Receipts one tool call may record: the read-call ledger's bound (migration 056); a search pages through more with offset. */
 export const TOOL_CALL_RECEIPTS = 32;
 export const RESEARCH_MESSAGE_CHARS = 120_000;
-export const AGENT_BIBLIOGRAPHY_IMPORT_LIMIT = 100;
+export const INLINE_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+export const RESEARCH_ATTACHMENT_FORMATS = ["csv","tsv","txt","xlsx","bib","ris","json","md","docx","pdf"] as const;
+export interface ResearchAttachment {
+  format: typeof RESEARCH_ATTACHMENT_FORMATS[number];
+  text: string;
+  profileRevision: number;
+  credentialRevision: number;
+}
 export const DEVICE_PAGE_OCR_TEXT_BYTES = 12_000;
 export const DEVICE_PAGE_OCR_ANSWER_MS = 120_000;
 /**
@@ -215,6 +222,7 @@ export interface RunEnvelope {
   desktopOcr?: import("./desktop-ocr.js").DesktopOcrReport;
   /** Explicit use of one retained OCR record for this Reader-page turn only. */
   submissionReview?: true;
+  attachment?: { digest: string; format: ResearchAttachment["format"]; bytes: number; records: number };
   retainedDesktopOcrId?: Id;
   /** Content of this authorized device page exists only in the active process. */
   devicePageOcr?: { digest: string; textBytes: number; truncated: boolean; correctionRevision?:number };

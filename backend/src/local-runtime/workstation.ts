@@ -60,7 +60,8 @@ export function validDeviceRequest(value: unknown,nativeOcr = false): value is D
   const route = path.split("?")[0]!;
   if (method === "POST" && route === localCloudOcrRequestPath
     && (typeof body.deviceId !== "string" || !body.deviceId.startsWith("cloud-ds-"))) return false;
-  const limit = manuscriptImportPath.test(route) ? 24 : manuscriptDocumentPath.test(route) ? 9 : route === localCloudOcrRequestPath ? 4
+  const turn = method === "POST" && /^\/api\/research-agent\/conversations\/[A-Za-z0-9_-]{1,128}\/turns$/u.test(route) && !!body.attachment;
+  const limit = turn ? 17 : manuscriptImportPath.test(route) ? 24 : manuscriptDocumentPath.test(route) ? 9 : route === localCloudOcrRequestPath ? 4
     : route === "/api/research/bibliography/import" ? 8 : 1;
   return Buffer.byteLength(JSON.stringify(body)) <= limit * 1024 * 1024;
 }
@@ -309,7 +310,28 @@ export async function openLocalWorkstation(options: { databasePath: string; data
         }
         return result;
       },
+      deviceCataloguingDetails:async(id,libraryId,input)=>{
+        if (id!==accountId) throw new ResearchToolError("not_found_or_forbidden");
+        const result=await host.deviceEvidence?.(id,"library_cataloguing_details",{libraryId,...input}) as
+          {statusCode:number;body?:import("../suggestions/cataloguing-details.js").DetailsPage & {error?:string}}|undefined;
+        if (result?.body?.error==="server_upgrade_required") throw new ResearchToolError("server_upgrade_required");
+        if (result && [401,403,404].includes(result.statusCode)) throw new ResearchToolError("not_found_or_forbidden");
+        if (!result?.body || result.statusCode!==200) throw new ResearchToolError("context_unavailable");
+        return result.body;
+      },
       deviceCataloguingQueue:{
+        latestOwnBatch:async(id,libraryId,selectedHoldings)=>{
+          if (id!==accountId) throw new ResearchToolError("not_found_or_forbidden");
+          const result=await host.deviceEvidence?.(id,"library_cataloguing_status",{libraryId,latest:true,...(selectedHoldings && {selectedHoldings})}) as
+            {statusCode:number;body?:{libraryId?:string;batchId?:string|null;error?:string}}|undefined;
+          if (result?.body?.error==="server_upgrade_required") throw new ResearchToolError("server_upgrade_required");
+          if (result && [401,403,404].includes(result.statusCode)) throw new ResearchToolError("not_found_or_forbidden");
+          if (result?.statusCode!==200 || result.body?.libraryId!==libraryId) throw new ResearchToolError("context_unavailable");
+          const batchId=result.body.batchId;
+          if (batchId===null) return undefined;
+          if (typeof batchId!=="string" || !/^[a-f0-9]{64}$/u.test(batchId)) throw new ResearchToolError("context_unavailable");
+          return batchId;
+        },
         start:async(id,libraryId,filter,requestId,selectedHoldings)=>{
           try {return await libraryQueue(id,"library_cataloguing_start",{libraryId,filter,requestId,...(selectedHoldings && {selectedHoldings})});}
           catch(error){

@@ -57,6 +57,13 @@ export async function researchDialogue(store: ResearchAgentStore, principal: Res
       const previous = store.load(principal, answer.runId);
       if (previous.envelope.submissionReview || previous.envelope.scope.kind === "shared_page" || previous.envelope.scope.kind === "shared_task" || previous.envelope.retainedDesktopOcrId || previous.envelope.devicePageOcr || !ENDED.has(previous.status) || previous.envelope.turnId !== answer.turnId
         || previous.envelope.conversationId !== envelope.conversationId) return false;
+      // Only the answer can follow the file into conversation history. It may quote
+      // private rows, so keep it within the original model and credential binding.
+      if (previous.envelope.attachment) {
+        const a = previous.envelope.provider, b = envelope.provider;
+        if (a.profileId !== b.profileId || a.profileRevision !== b.profileRevision || a.credentialRevision !== b.credentialRevision
+          || a.dialect !== b.dialect || a.model !== b.model) return false;
+      }
       // Narrow scopes must also exclude broader turns which saw search hits but took no receipts.
       const priorScope = previous.envelope.scope;
       if (previous.envelope.workspace.navigation.savedSearchId !== savedSearchId) return false;

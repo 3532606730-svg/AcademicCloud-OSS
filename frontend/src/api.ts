@@ -1,3 +1,4 @@
+import type { CatalogTableRow, CatalogTablePreview } from "../../backend/src/contracts/catalogue.ts";
 import { WORKSTATION_PROTOCOL_HEADER, type RecycledAttachment } from "../../backend/src/contracts/errors.ts";
 import type { SelectedHolding } from "../../backend/src/drive/document-source.ts";
 import { createJsonWriter, jsonRequest } from "./api-request.ts";
@@ -934,13 +935,14 @@ export interface AcademicCloudApi {
   removeLibraryMember(libraryId: string, accountId: string): Promise<void>;
   listLibraryHoldings(libraryId: string, signal?: AbortSignal): Promise<LibraryHolding[]>;
   listLibraryHoldingsSorted?(libraryId: string, sort: LibraryHoldingSort, cursor: string | null, signal?: AbortSignal): Promise<LibraryHoldingsPage>;
-  discoverLibraryCatalogue?(libraryId: string, filter: "all" | "uncatalogued" | "incomplete", cursor: string | null, signal?: AbortSignal): Promise<CatalogueDiscoveryPage>;
+  discoverLibraryCatalogue?(libraryId: string, filter: "all" | "uncatalogued" | "incomplete", cursor: string | null, signal?: AbortSignal, limit?: number): Promise<CatalogueDiscoveryPage>;
   previewLibraryBatchNaming?(libraryId: string, fileIds: string[], signal?: AbortSignal): Promise<BatchNamingPreview>;
   applyLibraryBatchNaming?(libraryId: string, items: BatchNamingItemInput[]): Promise<{ results: BatchNamingResultItem[] }>;
   createCatalogBatchExportRequest?(libraryId: string, fileIds: string[]): Promise<CatalogExportRequest>;
   catalogBatchHistory?(libraryId: string, cursor?: number, signal?: AbortSignal): Promise<CatalogBatchHistoryPage>;
   catalogBatchHistoryRows?(libraryId: string, batchId: string, signal?: AbortSignal): Promise<{ items: CatalogBatchHistoryRow[] }>;
   undoCatalogBatch?(libraryId: string, batchId: string): Promise<{ results: CatalogUndoResult[] }>;
+  previewCatalogueTable?(libraryId: string, rows: CatalogTableRow[], signal?: AbortSignal): Promise<CatalogTablePreview>;
   previewCatalogSuggestions?(libraryId: string, selectedHoldings: SelectedHolding[], signal?: AbortSignal): Promise<CatalogPreview>;
   previewCatalogBatchResults?(libraryId: string, document: unknown): Promise<CatalogPreview>;
   applyCatalogBatchResults?(
@@ -1124,7 +1126,7 @@ export class DriveClient implements AcademicCloudApi {
       if (safeRequestId(requestId) && !response.headers.get(WORKSTATION_PROTOCOL_HEADER)) {
         const [route, query] = path.split("?");
         if ((response.status === 400 && code === "invalid_request" && route?.endsWith("/holdings/search") && new URLSearchParams(query).get("mode") === "exact") ||
-            (response.status === 404 && code === "not_found" && route?.endsWith("/metadata/cataloguing-queue/selected")))
+            (response.status === 404 && code === "not_found" && (route?.endsWith("/metadata/cataloguing-queue/selected") || route?.endsWith("/catalog-batches/table"))))
           code = "server_upgrade_required";
       }
       const automaticMembership = response.status === 409 && code === "invalid_state" &&
@@ -1439,8 +1441,8 @@ export class DriveClient implements AcademicCloudApi {
   }
 
   discoverLibraryCatalogue(libraryId: string, filter: "all" | "uncatalogued" | "incomplete", cursor: string | null,
-    signal?: AbortSignal): Promise<CatalogueDiscoveryPage> {
-    const params = new URLSearchParams({ filter, limit: "50" });
+    signal?: AbortSignal, limit = 50): Promise<CatalogueDiscoveryPage> {
+    const params = new URLSearchParams({ filter, limit: String(limit) });
     if (cursor) params.set("cursor", cursor);
     return this.request<CatalogueDiscoveryPage>(`/api/libraries/${encodeURIComponent(libraryId)}/catalogue-discovery?${params}`, {
       ...(signal ? { signal } : {}), cache: "no-store",
@@ -1483,6 +1485,11 @@ export class DriveClient implements AcademicCloudApi {
   }
   undoCatalogBatch(libraryId: string, batchId: string): Promise<{ results: CatalogUndoResult[] }> {
     return this.#jsonBody(`/api/libraries/${encodeURIComponent(libraryId)}/catalog-batches/history/${encodeURIComponent(batchId)}/undo`, "POST", {});
+  }
+
+  previewCatalogueTable(libraryId: string, rows: CatalogTableRow[], signal?: AbortSignal) {
+    return this.#jsonBody<CatalogTablePreview>(
+      `/api/libraries/${encodeURIComponent(libraryId)}/catalog-batches/table`, "POST", { rows }, signal);
   }
 
   previewCatalogSuggestions(libraryId: string, selectedHoldings: SelectedHolding[], signal?: AbortSignal): Promise<CatalogPreview> {

@@ -1,4 +1,6 @@
 export const TOOL_LABELS: Record<string, [string, string]> = {
+  inspect_workstation: ["查看工作站功能和当前可用工具", "Inspect workstation capabilities and available tools"],
+  read_attached_file: ["读取本轮附件", "Read this turn’s attachment"],
   list_global_academic_databases: ["查看学术数据库","Find academic databases"],
   search_database_directory: ["查找数据库入口","Look up database entries"],
   federated_academic_search: ["联合检索学术数据库","Search academic databases"],
@@ -11,6 +13,7 @@ export const TOOL_LABELS: Record<string, [string, string]> = {
   read_library_provenance: ["核查文献版本", "Inspect source versions"],
   discover_uncatalogued_library_pdfs: ["查找未编目的 PDF", "Find uncatalogued PDFs"],
   start_library_cataloguing: ["提交编目请求", "Submit cataloguing request"],
+  read_cataloguing_details: ["查看编目明细", "Read cataloguing details"],
   read_library_cataloguing_status: ["查看编目进度", "Check cataloguing progress"],
   start_library_ocr: ["提交文字识别请求", "Submit OCR request"],
   read_library_ocr_status: ["查看文字识别进度", "Check OCR progress"],

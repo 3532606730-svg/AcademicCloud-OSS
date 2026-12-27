@@ -45,7 +45,7 @@ export class ResearchToolError extends Error {
 function fail(code: AgentErrorCode): never { throw new ResearchToolError(code); }
 const failure = (code: AgentErrorCode, reason?: RefusalReason): ToolResult<Json> => ({ok:false,error:{code,retry:code === "outcome_unknown" ? "same_idempotency_key" : "never",messageKey:refusalKey(code,reason)}});
 /** Tools that read Library-wide state (the catalogue and the shared text pipeline) rather than chosen sources. */
-const LIBRARY_WIDE_TOOLS: ReadonlySet<string> = new Set([CATALOGUE_DISCOVERY_TOOL, LIBRARY_PDF_STATES_TOOL,"start_library_ocr","read_library_ocr_status","start_library_cataloguing","read_library_cataloguing_status"]);
+const LIBRARY_WIDE_TOOLS: ReadonlySet<string> = new Set(["read_cataloguing_details",CATALOGUE_DISCOVERY_TOOL, LIBRARY_PDF_STATES_TOOL,"start_library_ocr","read_library_ocr_status","start_library_cataloguing","read_library_cataloguing_status"]);
 function scopeAllows(version: string, scope: ExplicitScope, definition: ToolDefinition, workspace?: WorkspaceContext, webEnabled = false, desktopOcr = false): boolean {
   if(scope.kind==="shared_task" || definition.name==="check_named_task_status")return scope.kind==="shared_task" && definition.name==="check_named_task_status";
   if (scope.kind === "shared_page" || definition.name === "locate_named_discussion") return scope.kind === "shared_page" && definition.name === "locate_named_discussion";
@@ -92,7 +92,7 @@ export const NO_DOCUMENT_INSTRUCTION_ID = "research_no_document_v1";
 export const EXTERNAL_ONLY_INSTRUCTION_ID = "research_external_only_v1";
 
 type ToolContext = Pick<RunEnvelope, "scope"> & Partial<Pick<RunEnvelope,
-  "workspace" | "referents" | "webEnabled" | "desktopOcr" | "devicePageOcr" | "desktopOcrCatalogue">>;
+  "workspace" | "referents" | "attachment" | "webEnabled" | "desktopOcr" | "devicePageOcr" | "desktopOcrCatalogue">>;
 
 /** A confirmed writing project can supply a required projectId. Never infer it from a collection or automatic context. */
 function boundProject({scope,workspace}:ToolContext, tool:ToolDefinition) {
@@ -105,6 +105,8 @@ function boundProject({scope,workspace}:ToolContext, tool:ToolDefinition) {
 
 function availableForRun(version:string, context:ToolContext, tool:ToolDefinition):boolean {
   const {scope, workspace, desktopOcrCatalogue, devicePageOcr}=context;
+  if (tool.name==="read_attached_file") return !!context.attachment && ["auto","none","library","project","objects"].includes(scope.kind);
+  if (tool.name==="inspect_workstation") return ["auto","library","project","objects"].includes(scope.kind);
   if (scope.kind==="objects" && (tool.name==="read_classical_transcriptions" || tool.name==="read_document_page_mappings" ||
       tool.name==="inspect_document_text_coverage" || tool.name==="global_hybrid_search") &&
       !selectedWholeSource({scope,referents:context.referents??[]})) return false;

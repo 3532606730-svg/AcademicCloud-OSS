@@ -46,6 +46,24 @@ export interface PlatformCapabilityEntry {
  * suitable platform feature MUST be evaluated and recorded here before release.
  */
 export const ACADEMICCLOUD_CAPABILITY_REGISTRY: readonly PlatformCapabilityEntry[] = Object.freeze([
+  {
+    id:"cap.workspace.turn_attachment",domain:"collections_and_workspace",title:"Read and search the file attached to this question",
+    coreService:"ResearchAgentStore.attachmentForRun",httpRoutes:["POST /api/research-agent/conversations/:id/attachment-parts","POST /api/research-agent/conversations/:id/turns"],
+    agentExposure:"exposed_read",agentTools:["read_attached_file"],approvalPolicy:"read_only",
+    rationale:"The selected model can read bounded portions of this turn's account-private file until the run ends.",
+  },
+  {
+    id:"cap.workspace.inspect_workstation",domain:"collections_and_workspace",title:"Discover product features and current research tools",
+    coreService:"ResearchAgentStore.inRunTransaction",httpRoutes:["POST /api/research-agent/conversations/:id/turns"],
+    agentExposure:"exposed_read",agentTools:["inspect_workstation"],approvalPolicy:"read_only",
+    rationale:"Use the capability registry and the current scoped tool projection without revealing credentials or private documents.",
+  },
+  {
+    id:"cap.library.cataloguing_details",domain:"library_catalogue",title:"Inspect catalogue suggestions and failed items",
+    coreService:"catalogueDetails",httpRoutes:["POST /api/libraries/:libraryId/metadata/cataloguing-details"],
+    agentExposure:"exposed_read",agentTools:["read_cataloguing_details"],approvalPolicy:"read_only",
+    rationale:"Only the Owner's authorized batch and active selected versions are visible. No metadata edits.",
+  },
   // --- 1. Library & Catalogue ---
   {
     id:"cap.library.cataloguing_queue",domain:"library_catalogue",title:"Queue whole-Library cataloguing",coreService:"LibraryCataloguingQueue.start",
@@ -54,7 +72,7 @@ export const ACADEMICCLOUD_CAPABILITY_REGISTRY: readonly PlatformCapabilityEntry
   },
   {
     id:"cap.library.cataloguing_receipt",domain:"library_catalogue",title:"Library cataloguing submission receipt",coreService:"LibraryCataloguingQueue.status",
-    httpRoutes:["GET /api/libraries/:libraryId/metadata/cataloguing-queue/:batchId"],agentExposure:"exposed_read",agentTools:["read_library_cataloguing_status"],
+    httpRoutes:["GET /api/libraries/:libraryId/metadata/cataloguing-queue/:batchId","POST /api/libraries/:libraryId/metadata/cataloguing-queue/latest"],agentExposure:"exposed_read",agentTools:["read_library_cataloguing_status"],
     approvalPolicy:"read_only",rationale:"Returns the manager's submitted job counts or traversal checkpoint.",
   },
   {

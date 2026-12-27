@@ -245,7 +245,10 @@ export function useAgentSession(api: AcademicCloudApi, accountId: string | null,
         else {
           pendingTurn.current = null;
           if (accountId !== null) forgetAgentSubmission(browserSessionStorage(), accountId, turn);
-          setError(code(caught));
+          const failure = code(caught);
+          setError(input.attachment && caught instanceof ApiError && caught.status === 413 ? "attachment_too_large" :
+            input.attachment && failure === "invalid_input" ? "attachment_invalid" :
+            input.attachment && failure === "capability_unavailable" ? "attachment_tools" : failure);
         }
         return;
       }

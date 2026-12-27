@@ -160,6 +160,7 @@ export class PdfRangeTransport extends PDFDataRangeTransport {
   private sourceFailed = false;
   private activeReads = 0;
   private readonly waitingReads: Array<() => void> = [];
+  private readonly adjacent: Array<{ begin: number; end: number }> = [];
   private readonly maximumRequests: number;
   private readonly sourceController = new AbortController();
   private readonly abortFromParent = (): void => this.sourceController.abort();
@@ -242,22 +243,64 @@ export class PdfRangeTransport extends PDFDataRangeTransport {
     }
     this.reservedRequests += chunks;
     this.reservedBytes += size;
+    if (this.inspection?.parallel && this.limits.rangeChunkBytes === 1024 * 1024) {
+      // PDF.js requests neighbouring chunks through independent range readers.
+      // Keep the initial prefix and sparse requests unchanged. Only combine
+      // bytes the parser has already requested, up to the 2 MiB HTTP limit.
+      if (!this.adjacent.length) setImmediate(() => this.flushAdjacent());
+      this.adjacent.push({ begin, end: boundedEnd });
+      return;
+    }
+    this.deliverSpan(begin, boundedEnd, this.limits.rangeChunkBytes);
+  }
+
+  private flushAdjacent(): void {
+    if (this.closed || this.sourceController.signal.aborted) return;
+    // Parallel PDF.js readers may interleave distant pages. Group contiguous
+    // offsets even when the requests arrived out of order in this turn.
+    const spans = this.adjacent.splice(0).sort((a, b) => a.begin - b.begin);
+    const maximum = 2 * this.limits.rangeChunkBytes;
+    for (let i = 0; i < spans.length; i++) {
+      const first = spans[i]!;
+      const second = spans[i + 1];
+      if (second && first.end === second.begin && second.end - first.begin <= maximum) {
+        this.deliverSpan(first.begin, second.end, maximum, second.begin);
+        i++;
+      } else {
+        this.deliverSpan(first.begin, first.end, maximum);
+      }
+    }
+  }
+
+  private deliverSpan(begin: number, boundedEnd: number, chunkSize: number, split?: number): void {
+    const size = boundedEnd - begin;
     void (async () => {
       // PDF.js can combine several chunks into one range reader. Deliver its
       // complete span once, while keeping each provider read bounded.
+      if (size <= chunkSize) {
+        const bytes = await this.readChunk(begin, boundedEnd);
+        if (!bytes) return;
+        // PDF.js can transfer and detach each backing buffer on receipt.
+        if (split === undefined) this.onDataRange(begin, new Uint8Array(bytes));
+        else {
+          this.onDataRange(begin, new Uint8Array(bytes.subarray(0, split - begin)));
+          this.onDataRange(split, new Uint8Array(bytes.subarray(split - begin)));
+        }
+        return;
+      }
       const response = new Uint8Array(size);
       let cursor = begin;
       const readSpan = async () => {
         while (cursor < boundedEnd) {
           if (this.closed || this.sourceController.signal.aborted) return;
           const offset = cursor;
-          cursor = Math.min(cursor + this.limits.rangeChunkBytes, boundedEnd);
+          cursor = Math.min(cursor + chunkSize, boundedEnd);
           const bytes = await this.readChunk(offset, cursor);
           if (!bytes) return;
           response.set(bytes, offset - begin);
         }
       };
-      if (this.inspection?.parallel && chunks > 1) await Promise.all([readSpan(), readSpan()]);
+      if (this.inspection?.parallel && size > chunkSize) await Promise.all([readSpan(), readSpan()]);
       else await readSpan();
       if (this.closed || this.sourceController.signal.aborted) return;
       this.onDataRange(begin, response);
@@ -605,6 +648,7 @@ async function inspectPdf(options: {
   const inspectDeadline = startedAt + limits.maxInspectionMilliseconds;
   const loadDeadline = Math.min(startedAt + loadBudget, inspectDeadline);
   let releaseOcrRequest: (() => void) | undefined;
+  let pendingRender: Promise<{ pageIndex: number; imageBytes: Uint8Array; scale: number }> | undefined;
   try {
     const initialData = source
       ? await atInspectionStage("initial_range", async () => {
@@ -663,26 +707,18 @@ async function inspectPdf(options: {
     const inspectedPages: Array<{ pageIndex: number; nativeText: string }> = [];
     let decodedTextCharacters = 0;
     let complete = true;
-    for (const pageIndex of pageIndices) {
+    const readNative = async (pageIndex: number, remainingText: number) => {
       throwIfAborted(signal);
       let page: PDFPageProxy | undefined;
       try {
         const cached = cachedPages.get(pageIndex);
-        if (cached?.evidenceOrigin === "native_text" && decodedTextCharacters + cached.text.length <= limits.maxTotalTextCharacters) {
-          inspectedPages.push({ pageIndex, nativeText: cached.text });
-          decodedTextCharacters += cached.text.length;
-          continue;
-        }
+        if (cached?.evidenceOrigin === "native_text" && cached.text.length <= remainingText)
+          return { pageIndex, nativeText: cached.text };
         page = await atInspectionStage("page_load", () => withTimeout(
           document.getPage(pageIndex),
           operationBudget(parseDeadline, limits.timeoutMilliseconds),
           signal,
         ));
-        const remainingText = limits.maxTotalTextCharacters - decodedTextCharacters;
-        if (remainingText <= 0) {
-          complete = false;
-          break;
-        }
         const nativeText = await atInspectionStage("page_text", () => readBoundedPageText(
           page!,
           Math.min(limits.maxPageTextCharacters, remainingText),
@@ -691,20 +727,37 @@ async function inspectPdf(options: {
           signal,
           pageIndex === 1 && page!.rotate === 0 ? firstPageLayout : undefined,
         ));
-        decodedTextCharacters += nativeText.length;
-        inspectedPages.push({ pageIndex, nativeText });
-      } catch (error: unknown) {
-        if (error instanceof PdfTextInspectionError && ["aborted", "timeout", "limit_exceeded"].includes(error.code)) {
-          if (error.code === "aborted" || error.code === "timeout") throw error;
-          complete = false;
-          break;
-        }
-        complete = false;
+        return { pageIndex, nativeText };
       } finally {
         try {
           page?.cleanup();
         } catch {
           // The document-level destroy remains the final cleanup boundary.
+        }
+      }
+    };
+    // Two local readers can overlap range waits. Reserve both complete
+    // page budgets before starting them and commit results in reading order.
+    nativeWindow: for (let i = 0; i < pageIndices.length;) {
+      throwIfAborted(signal);
+      const remaining = limits.maxTotalTextCharacters - decodedTextCharacters;
+      if (remaining <= 0) { complete = false; break; }
+      const width = options.localPull && source && remaining >= 2 * limits.maxPageTextCharacters ? 2 : 1;
+      const batch = pageIndices.slice(i, i + width);
+      i += batch.length;
+      const reads = await Promise.allSettled(batch.map(index => readNative(index, remaining)));
+      throwIfAborted(signal);
+      for (const read of reads) {
+        if (read.status === "fulfilled") {
+          inspectedPages.push(read.value);
+          decodedTextCharacters += read.value.nativeText.length;
+          continue;
+        }
+        complete = false;
+        const error: unknown = read.reason;
+        if (error instanceof PdfTextInspectionError) {
+          if (error.code === "aborted" || error.code === "timeout") throw error;
+          if (error.code === "limit_exceeded") break nativeWindow;
         }
       }
     }
@@ -740,10 +793,55 @@ async function inspectPdf(options: {
     let ocrPageCount = 0;
     let ocrStopped = false;
 
+    const nativePages = new Set(inspectedPages.filter(row => isUsableNativeText(row.nativeText)).map(row => row.pageIndex));
+    const scanPages = options.localPull && ocr ? inspectedPages
+      .filter(({ pageIndex }) => !nativePages.has(pageIndex) && cachedPages.get(pageIndex)?.evidenceOrigin !== "ocr")
+      .map(({ pageIndex }) => pageIndex) : [];
+    async function renderPage(pageIndex: number, deadline: number) {
+      const page = await atInspectionStage("ocr_page_load", () => {
+        const budget = operationBudget(deadline, limits.timeoutMilliseconds);
+        return withTimeout(document.getPage(pageIndex), budget, signal);
+      });
+      try {
+        const dimensions = renderedDimensions(page, limits);
+        const { createCanvas } = await import("@napi-rs/canvas");
+        throwIfAborted(signal);
+        const canvas = createCanvas(dimensions.width, dimensions.height);
+        try {
+          let task: ReturnType<typeof page.render> | undefined;
+          try {
+            await atInspectionStage("render", () => {
+              const budget = operationBudget(deadline, limits.timeoutMilliseconds);
+              task = page.render({
+                canvas: canvas as never,
+                canvasContext: canvas.getContext("2d") as never,
+                viewport: dimensions.viewport as never,
+              });
+              return withTimeout(task.promise, budget, signal);
+            });
+          } catch (error: unknown) {
+            task?.cancel();
+            if (error instanceof PdfTextInspectionError) throw error;
+            throw new PdfTextInspectionError("render_failure");
+          }
+          // Offload PNG encoding so OCR responses and lease timers remain responsive.
+          const imageBytes = options.localPull ? await canvas.encode("png") : canvas.toBuffer("image/png");
+          throwIfAborted(signal);
+          if (imageBytes.byteLength > limits.maxEncodedPageImageBytes) throw new PdfTextInspectionError("limit_exceeded");
+          return { pageIndex, imageBytes, scale: dimensions.scale };
+        } finally {
+          canvas.width = 1;
+          canvas.height = 1;
+        }
+      } finally {
+        try { page.cleanup(); } catch { /* The document destroy remains the final cleanup boundary. */ }
+      }
+    }
+
     for (const { pageIndex, nativeText } of inspectedPages) {
       throwIfAborted(signal);
       // The native pass already finished, including pages after a timed-out scan.
-      if (isUsableNativeText(nativeText)) {
+      if (nativePages.has(pageIndex)) {
         nativePageCount += 1;
         pages.push({ pageIndex, text: nativeText, evidenceOrigin: "native_text", ocrEngine: null, ocrConfidence: null,
           ...(pageIndex === 1 && firstPageLayout.length ? { nativeLayout: firstPageLayout } : {}) });
@@ -777,79 +875,47 @@ async function inspectPdf(options: {
         releaseOcrRequest = release;
       }
       if (limits.maxConcurrentPageOcrJobs !== 1) throw new PdfTextInspectionError("limit_exceeded");
-      // The native text pass has ended. Loading and rendering an OCR page each get a parser timeout, within the overall
-      // ceiling for the first page and the remaining extraction window for subsequent pages.
-      const pageDeadline = ocrDeadline ?? inspectDeadline;
-      let page: PDFPageProxy | undefined;
       try {
-        page = await atInspectionStage("ocr_page_load", () => {
-          const budget = operationBudget(pageDeadline, limits.timeoutMilliseconds);
-          return withTimeout(document.getPage(pageIndex), budget, signal);
+        const prepared = pendingRender;
+        pendingRender = undefined;
+        const frame = await (prepared ?? renderPage(pageIndex, ocrDeadline ?? inspectDeadline));
+        throwIfAborted(signal);
+        if (frame.pageIndex !== pageIndex) throw new PdfTextInspectionError("render_failure");
+        ocrPageCount++;
+        ocrDeadline ??= Math.min(Date.now() + limits.totalRequestTimeoutMilliseconds, inspectDeadline);
+        const deadline = ocrDeadline;
+        const recognition = atInspectionStage("ocr", () => recognizeWithDeadline({
+          ocr, imageBytes: frame.imageBytes, pageIndex, deadline, limits, signal,
+        }));
+        // Only the image preparation overlaps recognition. A second recognizer
+        // never runs, and the next image is consumed strictly in physical order.
+        const next = scanPages.find(index => index > pageIndex);
+        if (next !== undefined && !signal.aborted && Date.now() < deadline) {
+          pendingRender = renderPage(next, deadline);
+          // Observe immediately but surface errors only when this page is due.
+          void pendingRender.catch(() => {});
+        }
+        const recognized = await recognition;
+        const boundedRecognition = recognized.status === "recognized"
+          ? asBoundedText(recognized.text, limits.maxOcrOutputCharactersPerPage)
+          : "";
+        // Paddle/Tesseract confidence describes glyph recognition only. A
+        // separate script-neutral gate decides whether the result may enter
+        // bibliography extraction or Qwen reasoning as usable evidence.
+        const text = isUsableBibliographicEvidence(
+          boundedRecognition,
+          "ocr",
+          { ocrConfidence: recognized.confidence },
+        ) ? boundedRecognition : "";
+        countOcrText(text);
+        pages.push({
+          pageIndex,
+          text,
+          evidenceOrigin: "ocr",
+          ocrEngine: recognized.engine,
+          ocrConfidence: recognized.confidence,
+          ocrRenderScale: frame.scale,
         });
-        const dimensions = renderedDimensions(page, limits);
-        // Native canvas is an OCR-only dependency. Native-text PDFs never
-        // load its backing runtime into the clean worker process.
-        const { createCanvas } = await import("@napi-rs/canvas");
-        const canvas = createCanvas(dimensions.width, dimensions.height);
-        const context = canvas.getContext("2d");
-        let renderTask: ReturnType<typeof page.render> | undefined;
-        try {
-          await atInspectionStage("render", () => {
-            const budget = operationBudget(pageDeadline, limits.timeoutMilliseconds);
-            renderTask = page!.render({
-              canvas: canvas as never,
-              canvasContext: context as never,
-              viewport: dimensions.viewport as never,
-            });
-            return withTimeout(renderTask.promise, budget, signal);
-          });
-        } catch (error: unknown) {
-          renderTask?.cancel();
-          if (error instanceof PdfTextInspectionError) throw error;
-          throw new PdfTextInspectionError("render_failure");
-        }
-        try {
-          // Buffer is already a Uint8Array. Passing it directly avoids the
-          // former full encoded-image copy.
-          const imageBytes: Uint8Array = canvas.toBuffer("image/png");
-          if (imageBytes.byteLength > limits.maxEncodedPageImageBytes) throw new PdfTextInspectionError("limit_exceeded");
-          ocrPageCount += 1;
-          ocrDeadline ??= Math.min(Date.now() + limits.totalRequestTimeoutMilliseconds, inspectDeadline);
-          const ocrWindow = ocrDeadline;
-          const recognized = await atInspectionStage("ocr", () => recognizeWithDeadline({
-            ocr,
-            imageBytes,
-            pageIndex,
-            deadline: ocrWindow,
-            limits,
-            ...(signal === undefined ? {} : { signal }),
-          }));
-          const boundedRecognition = recognized.status === "recognized"
-            ? asBoundedText(recognized.text, limits.maxOcrOutputCharactersPerPage)
-            : "";
-          // Paddle/Tesseract confidence describes glyph recognition only. A
-          // separate script-neutral gate decides whether the result may enter
-          // bibliography extraction or Qwen reasoning as usable evidence.
-          const text = isUsableBibliographicEvidence(
-            boundedRecognition,
-            "ocr",
-            { ocrConfidence: recognized.confidence },
-          ) ? boundedRecognition : "";
-          countOcrText(text);
-          pages.push({
-            pageIndex,
-            text,
-            evidenceOrigin: "ocr",
-            ocrEngine: recognized.engine,
-            ocrConfidence: recognized.confidence,
-            ocrRenderScale: dimensions.scale,
-          });
-        } finally {
-          // @napi-rs/canvas has no explicit dispose method. Resizing drops the
-          // backing surface deterministically before the next page.
-          canvas.width = 1;
-          canvas.height = 1;
-        }
       } catch (error: unknown) {
         // Preserve the existing partial-window contract. A recognition timeout
         // may also end optional OCR when we already have usable native evidence.
@@ -864,12 +930,6 @@ async function inspectPdf(options: {
           continue;
         }
         throw error;
-      } finally {
-        try {
-          page?.cleanup();
-        } catch {
-          // The document-level destroy remains the final cleanup boundary.
-        }
       }
     }
     return {
@@ -904,6 +964,10 @@ async function inspectPdf(options: {
     if (message.includes("password") || message.includes("encrypted")) throw new PdfTextInspectionError("encrypted_pdf");
     throw new PdfTextInspectionError("invalid_pdf");
   } finally {
+    if (pendingRender) {
+      failed.abort();
+      await pendingRender.catch(() => {});
+    }
     releaseOcrRequest?.();
     rangeTransport?.dispose();
     if (loadingTask && !loadingTask.destroyed) {

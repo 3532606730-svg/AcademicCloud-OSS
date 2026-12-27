@@ -6,7 +6,7 @@ import { selectedHoldingsSchema, SELECTION_BODY_BYTES } from "../library/holding
 import { LibraryError } from "../library/library-service.js";
 import { registerCataloguingStatesHttp } from "./cataloguing-states-http.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { parseDerivedComputeResult } from "@academiccloud/compute-contracts";
+import { CATALOGUE_ENGINE_HEADER, parseDerivedComputeResult } from "@academiccloud/compute-contracts";
 
 import type { AuthenticatedAccount } from "../auth/auth-service.js";
 import { secureSecretEquals } from "../compute/github-actions-dispatcher.js";
@@ -127,6 +127,17 @@ export async function registerSuggestionHttp(
       try {const result=await queue.start(requireActor(request.authAccount).id,request.params.libraryId,request.body.filter,request.body.requestId ?? randomUUID(),request.body.selectedHoldings);
         return reply.code(202).send(result);}
       catch(error){return sendSuggestionError(reply,error);}
+    });
+    if (queue.latestOwnBatch) app.post<{Params:LibraryParams;Body:{selectedHoldings?:SelectedHolding[]}}>(route+"/latest",{
+      preHandler:app.authenticate, preValidation:requireJson, bodyLimit:SELECTION_BODY_BYTES,
+      schema:{params:libraryParams,querystring:emptyQuerySchema,body:{type:"object",additionalProperties:false,
+        properties:{selectedHoldings:selectedHoldingsSchema}}},
+    },async(request,reply)=>{
+      try {
+        const {libraryId}=request.params;
+        const batchId=await queue.latestOwnBatch!(requireActor(request.authAccount).id,libraryId,request.body.selectedHoldings);
+        return reply.header("cache-control","private, no-store").send({libraryId,batchId:batchId ?? null});
+      } catch(error){return sendSuggestionError(reply,error);}
     });
     if (queue.resume) app.post<{Params:LibraryParams & {batchId:string}}>(route+"/:batchId/resume",{
       preHandler:app.authenticate,preValidation:requireJson,
@@ -561,11 +572,9 @@ export async function registerSuggestionHttp(
       if (result.jobId !== request.params.jobId) return reply.code(409).send({ error: "compute_identity_mismatch" });
       try {
         const start=performance.now();
-        const job=await service.applyComputeResult(result, capability);
-        if (job.state==="succeeded") {
-          try { options.recordTiming?.(result.jobId,result.attemptId,request.headers["x-ac-catalogue-ms"],performance.now()-start); }
-          catch { /* Optional diagnostics cannot change a committed result. */ }
-        }
+        const job=await service.applyComputeResult(result, capability, () =>
+          options.recordTiming?.(result.jobId,result.attemptId,request.headers["x-ac-catalogue-ms"],performance.now()-start,
+            request.headers[CATALOGUE_ENGINE_HEADER]));
         return {job};
       } catch (error: unknown) {
         if (error instanceof SuggestionError) return sendSuggestionError(reply, error);

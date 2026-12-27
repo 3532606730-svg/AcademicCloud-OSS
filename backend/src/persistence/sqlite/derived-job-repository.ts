@@ -174,14 +174,15 @@ export class SqliteDerivedJobRepository implements DerivedJobRepository {
     `).all(limit).map(map);
   }
 
-  listLocalPullCandidates(limit: number): DerivedJobRecord[] {
+  listLocalPullCandidates(limit: number, checking: readonly string[] = []): DerivedJobRecord[] {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error("invalid derived job limit");
-    return this.database.prepare<[number], JobRow>(`
+    return this.database.prepare<[string, number], JobRow>(`
       ${SELECT}
       WHERE state = 'queued' AND provider = 'local_pull' AND provider_job_id IS NOT NULL
+        AND id NOT IN (SELECT value FROM json_each(?))
       ORDER BY queue_priority ASC, created_at ASC, id ASC
       LIMIT ?
-    `).all(limit).map(map);
+    `).all(JSON.stringify(checking), limit).map(map);
   }
 
   listExpiredLocalPullLeases(now: Date, limit: number): DerivedJobRecord[] {

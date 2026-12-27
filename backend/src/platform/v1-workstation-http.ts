@@ -1,3 +1,4 @@
+import { BIBLIOGRAPHY_IMPORT_BYTES } from "../contracts/bibliography-batches.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { ProjectMemoryService, ProjectMemoryKind, EpistemicStatus } from "../manuscripts/project-memory-service.js";
 import { ProjectMemoryError } from "../manuscripts/project-memory-service.js";
@@ -14,7 +15,6 @@ import type { AcademicSubscriptionsService, SubscriptionKind, SubscriptionTriage
 import type { TaskCenterService, UnifiedTaskKind } from "../tasks/task-center-service.js";
 
 /** An export of a whole reference library arrives in one request and is written in batches. */
-const BIBLIOGRAPHY_IMPORT_BYTES = 8 * 1024 * 1024;
 
 export interface V1WorkstationHttpDeps {
   readonly projectMemory: ProjectMemoryService;
@@ -123,7 +123,7 @@ export async function registerV1WorkstationHttp(app: FastifyInstance, deps: V1Wo
         });
       }
       return { parsedCount: records.length, importedCount: importedSourceIds.length, importedSourceIds, records,
-        duplicateCount, skippedCount: examined - records.length, nextOffset: page?.nextOffset ?? null };
+        duplicateCount, skippedCount: examined - records.length, ...(page && { skippedOffsets: page.skippedOffsets }), nextOffset: page?.nextOffset ?? null };
     } catch (e) { return handleError(reply, e); }
   });
 

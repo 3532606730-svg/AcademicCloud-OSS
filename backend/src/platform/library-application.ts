@@ -15,6 +15,7 @@ import { ScholarlyExportService } from "../citation/scholarly-export-service.js"
 import { CatalogBatchService } from "../catalog-batch/catalog-batch-service.js";
 import { SuggestionService } from "../suggestions/suggestion-service.js";
 import { cataloguePages } from "../retrieval/catalogue-pages.js";
+import { catalogueDetails } from "../suggestions/cataloguing-details.js";
 import { LibraryCataloguingQueue } from "../suggestions/cataloguing-queue.js";
 import { LibraryResourceRelationService } from "../library/resource-relations.js";
 import { SqliteLibraryResourceRelationRepository } from "../persistence/sqlite/library-resource-relations.js";
@@ -69,7 +70,7 @@ export function composeLibraryOperations(database: SqliteDatabase, persistence: 
       ...(!deviceOnly && { contributions: new OcrContributions(database,persistence,localOcrService,documentTextRepository) }),
       retention: new DesktopOcrRetention(database, persistence, localOcrService) },
     metadata: { service: canonicalMetadataService },
-    suggestions: { recordTiming:recordPhaseTiming.bind(null,database), service: suggestionService, queue:cataloguingQueue, bootstrapSecret: computeRuntime.bootstrapSecret },
+    suggestions: { details:catalogueDetails(database,persistence), recordTiming:recordPhaseTiming.bind(null,database), service: suggestionService, queue:cataloguingQueue, bootstrapSecret: computeRuntime.bootstrapSecret },
     documentText: { service: new DocumentTextService(documentTextRepository, storage), bootstrapSecret: computeRuntime.bootstrapSecret },
     documentSearch: { service: documentSearchService, processing: libraryTextProcessing },
     sharedReaderText: { service: sharedReaderTextService },

@@ -296,7 +296,8 @@ export function parseIntelligentCanonicalBibliography(value: unknown): Intellige
 }
 
 function parseFields(value: unknown, contributorCount: number): IntelligentFieldEvidence[] {
-  if (!Array.isArray(value) || value.length > 128) throw new TypeError("bibliography.fields is invalid");
+  // Each contributor may have a label, role and printed role label in addition to scalar facts.
+  if (!Array.isArray(value) || value.length > INTELLIGENT_BIBLIOGRAPHIC_FIELD_NAMES.length + 3 * contributorCount) throw new TypeError("bibliography.fields is invalid");
   const unique = new Set<string>();
   return value.map((entry, index): IntelligentFieldEvidence => {
     const field = record(entry, `bibliography.fields[${index}]`);

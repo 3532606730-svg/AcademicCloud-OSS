@@ -3,7 +3,7 @@ import { providerDigest } from "./provider-model.js";
 
 /** Calls in a row without anything new, after which the model is asked for its answer. Working through a list of titles may rightly
  * bring many empty searches. */
-const CONCLUDE = { failures: 12, empty: 24, unchanged: 4 };
+const CONCLUDE = { unchanged: 4 };
 /** Model steps left to write that answer. A run is ended without one only when they pass too. */
 const CONCLUDING_STEPS = 2;
 
@@ -29,10 +29,10 @@ export class ReadProgress {
     // version or source fields. New data at a previously polled URL is progress.
     const { observedAt, ...stable } = fields ?? {};
     const empty = result.ok && !result.receiptIds.length && !!fields &&
-      (fields.total === 0 || Array.isArray(fields.unavailable) || Object.values(fields).some(Array.isArray) &&
-        Object.values(fields).every(v => !Array.isArray(v) || !v.length) &&
-        Object.keys(fields).some(k => ["hits","documents","transcriptions","results","items","translations","matches"].includes(k)
-          && Array.isArray(fields[k])));
+      !fields.next && !fields.nextCursor && !(typeof fields.matchingRows === "number" && fields.matchingRows > 0) &&
+      !Object.entries(fields).some(([key,v]) => key !== "unavailable" && Array.isArray(v) && v.length) &&
+      (fields.total === 0 || ["hits","documents","transcriptions","results","items","translations","matches","pages"]
+        .some(key => Array.isArray(fields[key]) && !fields[key].length));
     const key = [name, providerDigest(input), result.ok ? providerDigest(fields ? stable : value) : result.error.code].join(":");
     const repeats = (this.seen.get(key) ?? 0) + 1;
     this.seen.set(key, repeats);
@@ -43,8 +43,10 @@ export class ReadProgress {
   /** Call this before each model step. */
   beginStep() { this.concluding = this.conclude ? this.concluding + 1 : 0; }
   private get conclude() {
-    return this.failures >= CONCLUDE.failures || this.empty >= CONCLUDE.empty || this.unchanged >= CONCLUDE.unchanged;
+    return this.unchanged >= CONCLUDE.unchanged;
   }
+  // If the model ignored the first request to conclude, leave one answer-only step.
+  get answerOnly() { return this.conclude && this.concluding > 0; }
   get stopped() { return this.conclude && this.concluding >= CONCLUDING_STEPS; }
   /** What the model should know before its next step. */
   get advice() {

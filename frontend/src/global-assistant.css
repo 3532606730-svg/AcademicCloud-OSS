@@ -176,6 +176,10 @@ body:has(.pdf-reader__more-popover) .ga-launcher { visibility: hidden; }
 html .global-assistant .ga-composer textarea { display: block; width: 100%; min-height: 50px; max-height: 176px; border: 0; outline: none; box-shadow: none; resize: none; padding: 0 2px; background: transparent; color: var(--wb-text); font: inherit; font-size: 14px; line-height: 1.75; }
 .ga-composer textarea::placeholder { color: var(--wb-text-2); }
 .ga-composer-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
+.ga-attachment { padding: 8px; margin-bottom: 6px; font-size: 12px; line-height: 1.5; background: var(--wb-subtle); border-radius: 8px; overflow-wrap: anywhere; }
+.ga-attachment > button { float: right; padding: 2px 8px; }
+.ga-attachment pre { max-height: 8em; overflow: auto; white-space: pre-wrap; }
+.ga-attachment summary { cursor: pointer; }
 .ga-composer-controls select { min-width: 0; max-width: 100%; border: 0; background: var(--wb-subtle); padding: 6px 8px; border-radius: 8px; font-size: 12px; }
 .ga-composer-options { position: relative; min-width: 0; max-width: calc(100% - 220px); }
 .ga-composer-options > summary { list-style: none; display: flex; gap: 6px; align-items: center; padding: 4px 8px; border-radius: 8px; cursor: pointer; font-size: 12px; background: transparent; }

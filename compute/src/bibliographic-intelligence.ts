@@ -1362,8 +1362,16 @@ async function reviewedPages(
   reasoner: BibliographicReasoner,
   signal?: AbortSignal,
 ): Promise<PdfTextInspection["pages"]> {
-  if (!reasoner.classifyPages || pages.length === 0 || pages.some(page => articleHeader(page))) return pages;
+  if (pages.length === 0 || pages.some(page => articleHeader(page))) return pages;
   const printed = pages.map(({ nativeLayout: _layout, ...page }, index) => ({ ...page, text: printedText(pages[index]!) }));
+  // An unavailable or malformed classification need not discard exact facts from
+  // the opening pages. These pages provide review candidates only.
+  const unclassified = () => {
+    const firstTitle=pages.findIndex(page=>sourceTypeOf(page)==="title_page");
+    return pages.map((page,i)=>i<OPENING_PAGES && (firstTitle<0 || i<firstTitle) && !sourceTypeOf(page)
+      ? {...printed[i]!,reviewedClass:pageClassOf(page),openingPage:true} : page);
+  };
+  if (!reasoner.classifyPages) return unclassified();
   let named: Map<number, PageClass>;
   try {
     signal?.throwIfAborted();
@@ -1372,10 +1380,10 @@ async function reviewedPages(
     named = new Map([...proposal].reverse().map(entry => [entry.page, entry.pageClass]));
   } catch (error: unknown) {
     signal?.throwIfAborted();
-    if (error instanceof BibliographicIntelligenceError && error.code === "invalid_result") return pages;
+    if (error instanceof BibliographicIntelligenceError && error.code === "invalid_result") return unclassified();
     throw error;
   }
-  if (!printed.some(page => named.has(page.pageIndex))) return pages;
+  if (!printed.some(page => named.has(page.pageIndex))) return unclassified();
   const reviewed = printed.map(page => ({ ...page, reviewedClass: named.get(page.pageIndex) ?? "unknown" as const }));
   if (reviewed.some(page => sourceTypeFor(page.reviewedClass) === "title_page")) return reviewed;
   // A document without a title page prints its title where it begins. Let the
@@ -1843,7 +1851,7 @@ function evidenceContainsAnyValue(evidenceText: string, values: Array<string | n
 
 function positivelySupportsClassSignal(
   signal: MaterialClassSupportSignal,
-  evidence: ValidatedEvidenceExcerpt,
+  evidence: Pick<ValidatedEvidenceExcerpt, "pageClass" | "evidenceText">,
   canonical: IntelligentCanonicalBibliography,
 ): boolean {
   if (NARRATIVE_CLASS_SIGNALS.has(signal)) {
@@ -1879,6 +1887,20 @@ function positivelySupportsClassSignal(
     ]);
   }
   return true;
+}
+
+// The model can only cite supplied chunks. If even the union of all chunks
+// cannot support any class, no subset returned by the model can do so.
+// This test never grants a class or replaces authoritativeEvidence().
+function canSupportMaterialClass(
+  candidates: readonly MaterialClassEvidenceCandidate[],
+  canonical: IntelligentCanonicalBibliography,
+): boolean {
+  return Object.values(MATERIAL_CLASS_REQUIREMENTS).some(required =>
+    required.length > 0 && required.every(signal =>
+      candidates.some(candidate => positivelySupportsClassSignal(signal, {
+        pageClass: candidate.pageClass, evidenceText: candidate.text,
+      }, canonical))));
 }
 
 function resolveMaterialClass(
@@ -2394,7 +2416,8 @@ function deriveIntelligentBibliographyFromModel(
   }
   if (candidate.status === "no_bibliography") return candidate;
   const warnings = [...new Set([...candidate.warnings, ...deterministicWarnings(candidate)])];
-  const statusAllowsPromotion = requestedStatus === "auto_apply";
+  const statusAllowsPromotion = requestedStatus === "auto_apply" && !candidate.fields.some(field=>
+    inspection.pages.some(page=>page.openingPage && page.pageIndex===field.sourcePageIndex));
   try {
     return parseIntelligentBibliographyResult({
       ...candidate,
@@ -2515,8 +2538,6 @@ export async function deriveIntelligentBibliography(
   if (candidates.length === 0) return result;
   try {
     signal?.throwIfAborted();
-    const classProposal = await reasoner.classifyMaterial(classificationPromptFor(candidates, result.canonical), signal);
-    signal?.throwIfAborted();
     const selected = new Set(result.provenance.selectedPages);
     for (const candidate of candidates) selected.add(candidate.sourcePageIndex);
     const provenance = {
@@ -2524,6 +2545,9 @@ export async function deriveIntelligentBibliography(
       selectedPages: [...selected].sort((a, b) => a - b),
       ocr: { ...result.provenance.ocr, used: result.provenance.ocr.used || candidates.some(c => c.evidenceOrigin === "ocr") },
     };
+    if (!canSupportMaterialClass(candidates, result.canonical)) return { ...result, provenance };
+    const classProposal = await reasoner.classifyMaterial(classificationPromptFor(candidates, result.canonical), signal);
+    signal?.throwIfAborted();
     return applyClassOnlyProposal({ ...result, provenance }, classProposal, candidates, classification);
   } catch (error: unknown) {
     // The reasoner can report both its local timeout and parent cancellation

@@ -7,7 +7,7 @@ import { describeError } from "./i18n.ts";
 import { useLanguage } from "./i18n-react.tsx";
 import type { calculateFileMd5 } from "./md5.ts";
 import { isSameRecoveredFile } from "./recovery-identity.ts";
-import { uploadName, type UploadJob } from "./upload-job.ts";
+import { checkedUploadDigest, uploadName, type UploadJob } from "./upload-job.ts";
 import { displayFileBytes, UploadProgressTracker } from "./upload-metrics.ts";
 import { UserFacingError } from "./user-facing-error.ts";
 
@@ -60,6 +60,7 @@ export function useUploadManager({ api, checksumFile, directUpload, directPartUp
   // so XHR progress and slot turnover never wait for a large list to render.
   const [queue] = useState(() => ({
     items: new Map<string, UploadJob>(),
+    checked: new Map<string, string>(),
     waiting: [] as string[], head: 0,
     running: new Map<string, Promise<void>>(),
     abandoning: new Set<string>(),
@@ -336,7 +337,9 @@ export function useUploadManager({ api, checksumFile, directUpload, directPartUp
       const file = job.file;
       const existing = job.existing;
       patchJob(job.id, { phase: "checksum", progress: 0, speedBytesPerSecond: null, etaSeconds: null });
-      const checksum = await checksumFile(file, {
+      const digest = queue.checked.get(job.id);
+      queue.checked.delete(job.id);
+      const checksum = digest ?? await checksumFile(file, {
         signal: controller.signal,
         onProgress: (fraction) => patchJob(job.id, { progress: fraction * 0.15 }),
       });
@@ -502,9 +505,13 @@ export function useUploadManager({ api, checksumFile, directUpload, directPartUp
     if (queue.closed || !entries.length) return entries.map(() => undefined);
     const ids: (string | undefined)[] = [];
     let empty = false;
-    for (const { file, handle, displayName } of entries) {
+    for (const entry of entries) {
+      const { file, handle, displayName } = entry;
       if (!file.size) { empty = true; ids.push(undefined); continue; }
-      ids.push(addJob(file, undefined, targetFolderId, handle, destination, displayName));
+      const id = addJob(file, undefined, targetFolderId, handle, destination, displayName);
+      const digest = checkedUploadDigest(entry);
+      if (id && digest) queue.checked.set(id, digest);
+      ids.push(id);
     }
     setError(empty ? new UserFacingError(t("upload.emptyFile")) : null);
     pump();
@@ -778,6 +785,7 @@ export function useUploadManager({ api, checksumFile, directUpload, directPartUp
   function dismissJob(id: string) {
     if (queue.running.has(id) && !queue.abandoning.has(id)) return;
     queue.items.delete(id);
+    queue.checked.delete(id);
     queue.completed.delete(id);
     publish(true);
   }
@@ -791,6 +799,7 @@ export function useUploadManager({ api, checksumFile, directUpload, directPartUp
     queue.waiting.length = 0;
     for (const id of queue.running.keys()) queue.items.get(id)?.controller.abort();
     queue.items.clear();
+    queue.checked.clear();
     queue.completed.clear();
   }
 

@@ -3,6 +3,11 @@ import { TERMINAL_AGENT_STATES, type AgentRunView } from "./agent-session.ts";
 import type { RunFailureDetail, lastToolFailure } from "../../backend/src/research-agent/contracts.ts";
 
 export const FAILURE: Record<string, [string, string]> = {
+  attachment_resource_unavailable: ["当前可用内存或存储空间不足，附件未发出。请关闭闲置程序或释放空间后重试。", "Not enough memory or storage. Free space or close unused apps and retry."],
+  attachment_part_unconfirmed: ["附件有部分未传到，尚未提交给模型。请检查连接和工作站版本，重新发送。", "The file transfer is incomplete. Check your connection and workstation version, then resend."],
+  attachment_too_large: ["附件超过服务端接收上限，请分批发送。", "The server rejected the file size. Split it into smaller files."],
+  attachment_invalid: ["未能提交附件。请核对文件格式、内容和对话范围，或更新工作站。", "Attachment rejected. Check the format, contents and scope, or update the workstation."],
+  attachment_tools: ["读取附件需要支持工具调用的模型，请在「范围与模型」中切换。", "Choose a model with tool support under Scope & model to read files."],
   egress_denied: ["这一步未通过发送前检查，系统已拦截本次模型请求。请核对本轮资料和已完成的操作。", "The local check blocked this model request. Review the sources and any actions already completed."],
   tool_not_allowed: ["此操作在当前资料范围内不可用。", "This action is unavailable within the selected scope."],
   not_found_or_forbidden: ["当前账户无法访问这份资料。", "This account cannot access the requested source."],

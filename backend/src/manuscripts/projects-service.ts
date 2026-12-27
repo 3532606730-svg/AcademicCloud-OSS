@@ -5,7 +5,7 @@ import { collectionImageLocator, matchesCollectionImage, type CollectionImage } 
 import { createHash, randomUUID } from "node:crypto";
 
 import type { AuthenticatedAccount } from "../auth/auth-service.js";
-import type { SqliteDatabase } from "../persistence/sqlite/database.js";
+import { cachedPrepare, type SqliteDatabase } from "../persistence/sqlite/database.js";
 import type { CanonicalMetadataService } from "../metadata/metadata-service.js";
 import type { WorkspaceRepository, WorkspaceResource } from "../workspace/model.js";
 import type {
@@ -177,8 +177,18 @@ export class ResearchProjectsService {
     return mapProjectRow(row);
   }
 
+  // Authorization needs the project row, not a fresh count of every source,
+  // evidence card and manuscript for each item in a batch.
+  private projectAccess(actor: AuthenticatedAccount, projectId: string) {
+    const row = cachedPrepare(this.db)<[string, string], {status:ResearchProjectStatus;archivedAt:string|null}>(
+      "SELECT status, archived_at AS archivedAt FROM research_projects WHERE id = ? AND account_id = ?",
+    ).get(projectId, actor.id);
+    if (!row) throw new ManuscriptError("not_found");
+    return row;
+  }
+
   requireActiveProject(actor: AuthenticatedAccount, projectId: string): void {
-    const project = this.getProject(actor, projectId);
+    const project = this.projectAccess(actor, projectId);
     if (project.archivedAt || project.status === "archived") throw new ManuscriptError("not_found");
   }
 
@@ -245,7 +255,7 @@ export class ResearchProjectsService {
   }
 
   listProjectSourceRows(actor: AuthenticatedAccount, projectId: string): ProjectSourceLookupRow[] {
-    this.getProject(actor, projectId);
+    this.projectAccess(actor, projectId);
     const rows = this.db
       .prepare<[string, string], SourceRow>(
         `SELECT * FROM research_project_sources
@@ -304,23 +314,60 @@ export class ResearchProjectsService {
   }
 
   existingFilelessWorkKeys(actor: AuthenticatedAccount, projectId: string, candidates: ReadonlySet<string>): Set<string> {
-    this.requireActiveProject(actor, projectId);
-    const matches = new Set<string>();
-    const rows = this.db.prepare<[string, string], { bibliography_json: string }>(
-      `SELECT bibliography_json FROM research_project_sources
-       WHERE project_id = ? AND account_id = ? AND kind = 'fileless_bibliography'
-         AND archived_at IS NULL AND bibliography_json IS NOT NULL`,
-    ).iterate(projectId, actor.id);
-    for (const row of rows) {
-      const key = importedWorkKey(JSON.parse(row.bibliography_json) as FilelessBibliographyInput);
-      if (candidates.has(key)) matches.add(key);
-      if (matches.size === candidates.size) break;
-    }
-    return matches;
+    return this.db.transaction(() => {
+      this.requireActiveProject(actor, projectId);
+      if (!candidates.size) return new Set<string>();
+      const sql = cachedPrepare(this.db);
+      // A connection-local index of digests for the last project only. Keep its
+      // cursor in the same transaction as the data, including savepoint rollbacks.
+      this.db.exec(`
+        CREATE TEMP TABLE IF NOT EXISTS import_cursor(account TEXT, project TEXT, version INTEGER);
+        CREATE TEMP TABLE IF NOT EXISTS import_keys(id TEXT PRIMARY KEY, digest TEXT NOT NULL) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS temp.import_digest ON import_keys(digest);
+      `);
+      const prior = sql<[], {account:string;project:string;version:number}>("SELECT * FROM temp.import_cursor").get();
+      const same = prior?.account === actor.id && prior.project === projectId;
+      const top = sql<[string],{version:number}>(
+        "SELECT COALESCE(MAX(version),0) version FROM workstation_sync_versions WHERE account_id=?",
+      ).get(actor.id)!.version;
+      const digest = (key: string) => createHash("sha256").update(key).digest("hex");
+      if (!same || top !== prior.version) {
+        const update = sql("INSERT OR REPLACE INTO temp.import_keys(id,digest) VALUES(?,?)");
+        const remove = sql("DELETE FROM temp.import_keys WHERE id=?");
+        const rebuild = !same || top < prior.version;
+        if (rebuild) sql("DELETE FROM temp.import_keys").run();
+        // Sync heads include pre-existing records and tombstones. Read a bounded
+        // page before updating the index: SQLite cannot write during iteration.
+        const changes = sql<[string,number,string],{id:string;version:number;body:string|null}>(`
+          SELECT v.entity_id AS id, v.version, s.bibliography_json AS body
+          FROM workstation_sync_versions v LEFT JOIN research_project_sources s
+            ON s.account_id=v.account_id AND s.project_id=v.project_id AND s.id=v.entity_id
+            AND s.kind='fileless_bibliography' AND s.archived_at IS NULL
+          WHERE v.account_id=? AND v.version>? AND v.project_id=? AND v.kind='project_source'
+          ORDER BY v.version LIMIT 256
+        `);
+        let after = rebuild ? 0 : prior.version;
+        while (after < top) {
+          const rows = changes.all(actor.id,after,projectId);
+          if (!rows.length) break;
+          for (const row of rows) {
+            if (row.body === null) remove.run(row.id);
+            else update.run(row.id,digest(importedWorkKey(JSON.parse(row.body))));
+            after = row.version;
+          }
+        }
+        sql("DELETE FROM temp.import_cursor").run();
+        sql("INSERT INTO temp.import_cursor VALUES(?,?,?)").run(actor.id,projectId,top);
+      }
+      const found = sql<[string],{n:number}>("SELECT 1 n FROM temp.import_keys WHERE digest=? LIMIT 1");
+      const matches = new Set<string>();
+      for (const key of candidates) if (found.get(digest(key))) matches.add(key);
+      return matches;
+    })();
   }
 
   listSources(actor: AuthenticatedAccount, projectId: string): ProjectSourceView[] {
-    this.getProject(actor, projectId);
+    this.projectAccess(actor, projectId);
     const rows = this.db
       .prepare<[string, string], SourceRow>(
         `SELECT * FROM research_project_sources
@@ -338,7 +385,7 @@ export class ResearchProjectsService {
     id: string = randomUUID(),
   ): ProjectSourceView {
     return this.db.transaction(() => {
-      this.getProject(actor, projectId);
+      this.projectAccess(actor, projectId);
       const libraryId = normalizeShortText(input.libraryId, 128, true);
       const fileId = normalizeShortText(input.fileId, 128, true);
       const note = normalizeLongText(input.note ?? "", 8000);
@@ -409,25 +456,20 @@ export class ResearchProjectsService {
     input: { bibliography: unknown; note?: unknown },
     id: string = randomUUID(),
   ): ProjectSourceView {
-    this.getProject(actor, projectId);
+    this.projectAccess(actor, projectId);
     const bib = normalizeFilelessBibliography(input.bibliography);
     const note = normalizeLongText(input.note ?? "", 8000);
     const now = new Date().toISOString();
-    this.db
-      .prepare(
-        `INSERT INTO research_project_sources
-          (id, project_id, account_id, kind, library_id, file_id, source_id, bibliography_json, note, created_at, updated_at, archived_at)
-         VALUES (?, ?, ?, 'fileless_bibliography', NULL, NULL, NULL, ?, ?, ?, ?, NULL)`,
-      )
-      .run(id, projectId, actor.id, JSON.stringify(bib), note, now, now);
-    const row = this.db
-      .prepare<[string, string], SourceRow>(`SELECT * FROM research_project_sources WHERE id = ? AND account_id = ?`)
-      .get(id, actor.id)!;
+    const row = cachedPrepare(this.db)<[string,string,string,string,string,string,string], SourceRow>(
+      `INSERT INTO research_project_sources
+        (id, project_id, account_id, kind, library_id, file_id, source_id, bibliography_json, note, created_at, updated_at, archived_at)
+       VALUES (?, ?, ?, 'fileless_bibliography', NULL, NULL, NULL, ?, ?, ?, ?, NULL) RETURNING *`,
+    ).get(id, projectId, actor.id, JSON.stringify(bib), note, now, now)!;
     return this.mapSourceRow(actor, row);
   }
 
   archiveSource(actor: AuthenticatedAccount, projectId: string, sourceId: string): { archived: true } {
-    this.getProject(actor, projectId);
+    this.projectAccess(actor, projectId);
     const now = new Date().toISOString();
     const res = this.db
       .prepare(
@@ -503,7 +545,7 @@ export class ResearchProjectsService {
   }
 
   listEvidence(actor: AuthenticatedAccount, projectId: string): EvidenceCardView[] {
-    this.getProject(actor, projectId);
+    this.projectAccess(actor, projectId);
     const rows = this.db
       .prepare<[string, string], EvidenceRow>(
         `SELECT e.*, m.numbering_style, m.printed_start_number, m.physical_start, m.citation_prefix
@@ -533,7 +575,7 @@ export class ResearchProjectsService {
   ): EvidenceCardView[] {
     if (inputs.length < 2 || inputs.length > 16) throw new ManuscriptError("invalid_input");
     return this.db.transaction(() => {
-      const project = this.getProject(actor, projectId);
+      const project = this.projectAccess(actor, projectId);
       if (project.archivedAt || project.status === "archived") throw new ManuscriptError("conflict");
       const comparisonId = randomUUID();
       return inputs.map(({ evidence, textBasis }, index) => this.writeEvidence(actor, projectId, evidence,
@@ -546,7 +588,7 @@ export class ResearchProjectsService {
     comparison?: { id: string; textBasis: ComparisonTextBasis }, stableId?: string, image?: CollectionImage,
     verifiedPage?: import("../research-agent/contracts.js").SourceReadReceipt,
   ): EvidenceCardView {
-    const project = this.getProject(actor, projectId);
+    const project = this.projectAccess(actor, projectId);
     const evidenceKind = input.evidenceKind !== undefined ? normalizeEvidenceKind(input.evidenceKind) : "primary_quote";
     const originalText = normalizeLongText(input.originalText ?? "", 40_000);
     const translationText = normalizeLongText(input.translationText ?? "", 40_000);

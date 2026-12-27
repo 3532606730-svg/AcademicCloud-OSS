@@ -53,7 +53,7 @@ const routes: Record<DeviceMethod, string[]> = {
     "/research-agent/skills", "/research-agent/mcp-servers", "/research-agent/mcp-servers/:id/discover", "/research-agent/mcp-servers/:id/call",
     "/research-agent/deep-research", "/research-agent/deep-research/:id/control",
     "/subscriptions", "/subscriptions/:id/check", "/subscriptions/items/:id/triage", "/research-agent/conversations", "/research-agent/runs/:id/cancel", "/research-agent/runs/:id/pause",
-    "/research-agent/proposals/:id/page-retry", "/research-agent/proposals/:id/revoke", "/research-agent/proposals/:id/confirm", "/research-agent/conversations/:id/turns", "/research-agent/runs/:id/resume",
+    "/research-agent/proposals/:id/page-retry", "/research-agent/proposals/:id/revoke", "/research-agent/proposals/:id/confirm", "/research-agent/conversations/:id/attachment-parts", "/research-agent/conversations/:id/turns", "/research-agent/runs/:id/resume",
     "/ocr-services", "/ocr-services/:id/remove", "/ocr-services/:id/test",
     "/ai-gateway/providers", "/ai-gateway/providers/:id/discover", "/ai-gateway/providers/:id/models", "/ai-gateway/providers/:id/models/import",
     "/ai-gateway/providers/:id/credential/revoke", "/ai-gateway/providers/:id/archive", "/ai-gateway/providers/:id/restore",

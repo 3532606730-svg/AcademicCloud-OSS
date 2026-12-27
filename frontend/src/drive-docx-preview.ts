@@ -52,8 +52,8 @@ function crc32(bytes: Uint8Array): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-async function documentXml(archive: Uint8Array<ArrayBuffer>, signal: AbortSignal): Promise<string> {
-  if (archive.byteLength > MAX_DOCX_PREVIEW_BYTES) throw new Error("preview_too_large");
+export async function readOfficeXml(archive: Uint8Array<ArrayBuffer>, signal: AbortSignal, path: string,
+  maxBytes = MAX_DOCUMENT_XML_BYTES, optional = false): Promise<string> {
   const view = new DataView(archive.buffer, archive.byteOffset, archive.byteLength);
   let end = -1;
   for (let index = archive.byteLength - 22; index >= Math.max(0, archive.byteLength - 65557); index--) {
@@ -75,26 +75,27 @@ async function documentXml(archive: Uint8Array<ArrayBuffer>, signal: AbortSignal
     const next = cursor + 46 + nameLength + extraLength + commentLength;
     if (next > end) invalid();
     const name = new TextDecoder("utf-8", { fatal: true }).decode(archive.subarray(cursor + 46, cursor + 46 + nameLength));
-    if (name === "word/document.xml") {
+    if (name === path) {
       if (found || view.getUint16(cursor + 8, true) & 1 || view.getUint16(cursor + 34, true) !== 0) invalid();
       found = { offset: view.getUint32(cursor + 42, true), compressedSize: view.getUint32(cursor + 20, true), size: view.getUint32(cursor + 24, true), method: view.getUint16(cursor + 10, true), crc: view.getUint32(cursor + 16, true) };
     }
     cursor = next;
   }
-  if (cursor !== end || !found || found.size < 1 || found.size > MAX_DOCUMENT_XML_BYTES) invalid();
+  if (cursor === end && !found && optional) return "";
+  if (cursor !== end || !found || found.size < 1 || found.size > maxBytes) invalid();
   if (found.offset + 30 > directoryStart || view.getUint32(found.offset, true) !== 0x04034b50) invalid();
   if (view.getUint16(found.offset + 6, true) & 1 || view.getUint16(found.offset + 8, true) !== found.method) invalid();
   const localNameLength = view.getUint16(found.offset + 26, true);
   const start = found.offset + 30 + localNameLength + view.getUint16(found.offset + 28, true);
   if (start + found.compressedSize > directoryStart) invalid();
   const localName = new TextDecoder("utf-8", { fatal: true }).decode(archive.subarray(found.offset + 30, found.offset + 30 + localNameLength));
-  if (localName !== "word/document.xml") invalid();
+  if (localName !== path) invalid();
   const compressed = archive.slice(start, start + found.compressedSize);
   let bytes: Uint8Array<ArrayBuffer>;
   if (found.method === 0) bytes = compressed;
   else if (found.method === 8 && typeof DecompressionStream !== "undefined") {
     const body = new ReadableStream<Uint8Array<ArrayBuffer>>({ start(controller) { controller.enqueue(compressed); controller.close(); } }).pipeThrough(new DecompressionStream("deflate-raw"));
-    bytes = await readBoundedPreviewBody(new Response(body), MAX_DOCUMENT_XML_BYTES, signal);
+    bytes = await readBoundedPreviewBody(new Response(body), found.size, signal);
   } else invalid();
   if (bytes.byteLength !== found.size || crc32(bytes) !== found.crc) invalid();
   return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
@@ -133,7 +134,8 @@ function paragraph(element: Element): WordPreviewParagraph {
 }
 
 export async function parseDocxPreview(archive: Uint8Array<ArrayBuffer>, signal: AbortSignal): Promise<WordPreviewBlock[]> {
-  const xml = await documentXml(archive, signal);
+  if (archive.byteLength > MAX_DOCX_PREVIEW_BYTES) throw new Error("preview_too_large");
+  const xml = await readOfficeXml(archive, signal, "word/document.xml");
   signal.throwIfAborted();
   if (/<!DOCTYPE|<!ENTITY/i.test(xml)) invalid();
   const document = new DOMParser().parseFromString(xml, "application/xml");

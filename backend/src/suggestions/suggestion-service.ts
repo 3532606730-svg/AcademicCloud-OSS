@@ -186,8 +186,8 @@ function resolveHolding(
   libraryId: string,
   fileId: string,
   repositories: RepositorySet,
+  access = libraryAccess(repositories, libraryId, actor),
 ): HoldingContext {
-  const access = libraryAccess(repositories, libraryId, actor);
   if (!access) throw new SuggestionError("not_found");
   const { library, canCatalogue } = access;
   const holding = repositories.libraries.findHoldingByFile(libraryId, fileId);
@@ -600,6 +600,12 @@ export class SuggestionService {
    * during that ambiguous interval.
    */
   readonly #dispatchingJobs = new Set<string>();
+  // Sibling pulls can overlap storage I/O before a durable lease is issued.
+  // This hint never replaces the database claim or the live access recheck.
+  readonly #checkingLocalSources = new Set<string>();
+  // Retry transient storage failures after the other queued jobs have had a
+  // chance. No lease, job, or failed status is created by this scheduling hint.
+  readonly #deferredLocalSources = new Set<string>();
 
   constructor(options: {
     persistence: Persistence;
@@ -895,16 +901,15 @@ export class SuggestionService {
       || fileIds.some((id) => typeof id !== "string" || !SAFE_FILE_ID.test(id)) || new Set(fileIds).size !== fileIds.length) {
       throw new SuggestionError("invalid_input");
     }
-    // Authorize the complete selection before considering outcomes or writes.
-    const contexts = fileIds.map((fileId) => {
-      const context = resolveHolding(actor, libraryId, fileId, repositories);
-      if (!context.canCatalogue) throw new SuggestionError("not_found");
-      return context;
-    });
+    // All holdings on this page share a synchronous transaction. Recheck the
+    // actor on each page, and resolve each holding against its active file.
+    const access = libraryAccess(repositories, libraryId, actor);
+    if (!access?.canCatalogue) throw new SuggestionError("not_found");
+    const contexts = fileIds.map(fileId => resolveHolding(actor, libraryId, fileId, repositories, access));
     const jobs = new Map(repositories.derivedJobs.findLatestMany("metadata_suggestion", libraryId, fileIds)
       .map((job) => [job.resourceId, job]));
     const reviewEvidenceFiles = new Set(repositories.suggestions.findFilesWithReviewEvidenceMany(
-      contexts[0]!.library.ownerDomainId, libraryId, fileIds,
+      access.library.ownerDomainId, libraryId, fileIds,
     ));
     return contexts.map((context) => {
       const fileId = context.file.id;
@@ -960,6 +965,9 @@ export class SuggestionService {
     return this.#persistence.runInTransaction((repositories) => {
       const snapshots = this.#recoverySnapshots(repositories, actor, libraryId, fileIds);
       const now = this.#now();
+      // The whole-library caller already opened its batch in the parent
+      // transaction. Manual recovery creates one only on the first write.
+      let needsBatch = reviewed !== undefined;
       return snapshots.map((snapshot, index): MetadataRecoveryResultItem => {
         const expected = reviewed?.[index];
         const { fileId, job, status, sourceVersion } = snapshot;
@@ -977,7 +985,10 @@ export class SuggestionService {
           deadlineAt, origin: "backfill", queuePriority: 100,
         });
         if (!queued?.activeAttemptId) throw new SuggestionError("concurrent_change");
-        repositories.catalogBatchHistory.open(actor.id,libraryId,batchId,now.toISOString());
+        if (needsBatch) {
+          repositories.catalogBatchHistory.open(actor.id,libraryId,batchId,now.toISOString());
+          needsBatch = false;
+        }
         repositories.catalogBatchHistory.attachJob(actor.id,libraryId,batchId,queued.id,queued.activeAttemptId);
         if (!reviewed) {
           const receipt = localPullReceipt(queued.id,queued.activeAttemptId);
@@ -1171,10 +1182,16 @@ export class SuggestionService {
     const now = this.#now();
     const candidates = this.#persistence.runInTransaction((repositories) => {
       repositories.derivedJobs.expireDue(now);
-      return repositories.derivedJobs.listLocalPullCandidates(10);
+      const checking = [...this.#checkingLocalSources];
+      const ready = repositories.derivedJobs.listLocalPullCandidates(10, checking.concat([...this.#deferredLocalSources]));
+      if (ready.length || !this.#deferredLocalSources.size) return ready;
+      this.#deferredLocalSources.clear();
+      return repositories.derivedJobs.listLocalPullCandidates(10, checking);
     });
+    let storageFailure: unknown;
     for (const candidate of candidates) {
-      if (!candidate.activeAttemptId) continue;
+      if (!candidate.activeAttemptId || this.#checkingLocalSources.has(candidate.id)
+        || this.#deferredLocalSources.has(candidate.id)) continue;
       let snapshot: { job: DerivedJobRecord; context: HoldingContext } | null;
       try {
         snapshot = this.#persistence.runInTransaction((repositories) => {
@@ -1199,66 +1216,82 @@ export class SuggestionService {
         continue;
       }
       if (!snapshot) continue;
-      const metadata = await this.#storage.statObject(snapshot.context.file.objectKey);
-      if (!objectMatchesFile(metadata, snapshot.context.file)) {
-        this.#persistence.runInTransaction((repositories) => repositories.derivedJobs.fail(
-          snapshot!.job.id,
-          snapshot!.job.activeAttemptId!,
-          "compute_source_stale",
-          this.#now(),
-        ));
-        continue;
+      this.#checkingLocalSources.add(candidate.id);
+      try {
+        let metadata, download;
+        try {
+          metadata = await this.#storage.statObject(snapshot.context.file.objectKey);
+          if (objectMatchesFile(metadata, snapshot.context.file)) {
+            download = await this.#storage.createDownloadAuthorization({
+              objectKey: snapshot.context.file.objectKey,
+              downloadFilename: "academiccloud-compute-source.pdf",
+              disposition: "inline",
+              expiresInSeconds: 15 * 60,
+            });
+          }
+        } catch (error) {
+          // Leave inaccessible objects queued and try the other candidates.
+          this.#deferredLocalSources.add(candidate.id);
+          storageFailure = error;
+          continue;
+        }
+        if (!download) {
+          this.#persistence.runInTransaction((repositories) => {
+            // A second Core may have claimed this attempt while stat was pending.
+            const latest = repositories.derivedJobs.findById(candidate.id);
+            if (latest?.state === "queued" && latest.activeAttemptId === candidate.activeAttemptId)
+              repositories.derivedJobs.fail(candidate.id, candidate.activeAttemptId!, "compute_source_stale", this.#now());
+          });
+          continue;
+        }
+        const token = this.#createToken();
+        const claimNow = this.#now();
+        const deadline = new Date(claimNow.getTime() + JOB_DEADLINE_MILLISECONDS);
+        const capabilityExpiresAt = new Date(claimNow.getTime() + LOCAL_PULL_CAPABILITY_MILLISECONDS);
+        const leaseExpiresAt = new Date(claimNow.getTime() + LOCAL_PULL_LEASE_MILLISECONDS);
+        const claimed = this.#persistence.runInTransaction((repositories) => {
+          const job = repositories.derivedJobs.findById(snapshot!.job.id);
+          if (!job || job.state !== "queued" || job.activeAttemptId !== snapshot!.job.activeAttemptId) return null;
+          const actor = jobActor(job, repositories);
+          if (!actor) return null;
+          const context = resolveHolding(actor, job.scopeId, job.resourceId, repositories);
+          if (!context.canCatalogue || sourceFingerprint(context.file).value !== job.inputVersion) return null;
+          const claimed = repositories.derivedJobs.claimLocal(
+            job.id,
+            job.activeAttemptId!,
+            workerId,
+            tokenDigest(token),
+            capabilityExpiresAt,
+            leaseExpiresAt,
+            claimNow,
+            deadline,
+          );
+          if (!claimed) return null;
+          return { job: claimed, cachedPages: this.#cataloguePages?.(context.file) };
+        });
+        if (!claimed) continue;
+        return {
+          job: { id: claimed.job.id, attemptId: claimed.job.activeAttemptId!, kind: "metadata_suggestion" },
+          capability: { token, expiresAt: capabilityExpiresAt.toISOString() },
+          source: {
+            ...(claimed.cachedPages && { cachedPages: claimed.cachedPages }),
+            method: "GET",
+            url: download.url,
+            sizeBytes: metadata!.sizeBytes,
+            mediaType: "application/pdf",
+            expiresAt: download.expiresAt.toISOString(),
+          },
+          callbackUrl: `${this.#coreBaseUrl}/api/internal/compute/jobs/${encodeURIComponent(claimed.job.id)}/result`,
+          lease: {
+            expiresAt: leaseExpiresAt.toISOString(),
+            heartbeatAfterMilliseconds: LOCAL_PULL_HEARTBEAT_MILLISECONDS,
+          },
+        };
+      } finally {
+        this.#checkingLocalSources.delete(candidate.id);
       }
-      const download = await this.#storage.createDownloadAuthorization({
-        objectKey: snapshot.context.file.objectKey,
-        downloadFilename: "academiccloud-compute-source.pdf",
-        disposition: "inline",
-        expiresInSeconds: 15 * 60,
-      });
-      const token = this.#createToken();
-      const claimNow = this.#now();
-      const deadline = new Date(claimNow.getTime() + JOB_DEADLINE_MILLISECONDS);
-      const capabilityExpiresAt = new Date(claimNow.getTime() + LOCAL_PULL_CAPABILITY_MILLISECONDS);
-      const leaseExpiresAt = new Date(claimNow.getTime() + LOCAL_PULL_LEASE_MILLISECONDS);
-      const claimed = this.#persistence.runInTransaction((repositories) => {
-        const job = repositories.derivedJobs.findById(snapshot!.job.id);
-        if (!job || job.state !== "queued" || job.activeAttemptId !== snapshot!.job.activeAttemptId) return null;
-        const actor = jobActor(job, repositories);
-        if (!actor) return null;
-        const context = resolveHolding(actor, job.scopeId, job.resourceId, repositories);
-        if (!context.canCatalogue || sourceFingerprint(context.file).value !== job.inputVersion) return null;
-        const claimed = repositories.derivedJobs.claimLocal(
-          job.id,
-          job.activeAttemptId!,
-          workerId,
-          tokenDigest(token),
-          capabilityExpiresAt,
-          leaseExpiresAt,
-          claimNow,
-          deadline,
-        );
-        if (!claimed) return null;
-        return { job: claimed, cachedPages: this.#cataloguePages?.(context.file) };
-      });
-      if (!claimed) continue;
-      return {
-        job: { id: claimed.job.id, attemptId: claimed.job.activeAttemptId!, kind: "metadata_suggestion" },
-        capability: { token, expiresAt: capabilityExpiresAt.toISOString() },
-        source: {
-          ...(claimed.cachedPages && { cachedPages: claimed.cachedPages }),
-          method: "GET",
-          url: download.url,
-          sizeBytes: metadata!.sizeBytes,
-          mediaType: "application/pdf",
-          expiresAt: download.expiresAt.toISOString(),
-        },
-        callbackUrl: `${this.#coreBaseUrl}/api/internal/compute/jobs/${encodeURIComponent(claimed.job.id)}/result`,
-        lease: {
-          expiresAt: leaseExpiresAt.toISOString(),
-          heartbeatAfterMilliseconds: LOCAL_PULL_HEARTBEAT_MILLISECONDS,
-        },
-      };
     }
+    if (storageFailure !== undefined) throw storageFailure;
     return null;
   }
 
@@ -1396,7 +1429,7 @@ export class SuggestionService {
     };
   }
 
-  async applyComputeResult(result: DerivedComputeResult, capabilityToken: string): Promise<DerivedJobSummary> {
+  async applyComputeResult(result: DerivedComputeResult, capabilityToken: string, onCommitted?: () => void): Promise<DerivedJobSummary> {
     const now = this.#now();
     const snapshot = this.#persistence.runInTransaction((repositories) => {
       repositories.derivedJobs.expireDue(now);
@@ -1540,6 +1573,9 @@ export class SuggestionService {
       if (!succeeded) throw new SuggestionError("concurrent_change");
       return succeeded;
     });
+    if (completed.state === "succeeded") {
+      try { onCommitted?.(); } catch { /* Diagnostics cannot invalidate a durable completion. */ }
+    }
     return publicDerivedJob(completed);
   }
 
