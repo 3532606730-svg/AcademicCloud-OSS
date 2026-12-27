@@ -1,3 +1,4 @@
+import { setTimeout as wait } from "node:timers/promises";
 import type {
   DerivedComputeErrorCode,
   DerivedComputeResult,
@@ -226,13 +227,18 @@ export class HttpPdfRangeSource implements PdfRangeSource {
     const requestSignal = boundedNetworkSignal(signal, this.#requestTimeoutMilliseconds);
     for (let attempt = 0; attempt < 2; attempt += 1) {
       this.#rangeRequests += 1;
+      requestSignal.throwIfAborted();
       let response: Response;
+      let buffer: ArrayBuffer | undefined;
+      const requestedUrl = this.#url;
       try {
-        response = await this.#fetch(this.#url, {
+        response = await this.#fetch(requestedUrl, {
           method: "GET",
           headers: { range: `bytes=${begin}-${end - 1}` },
           signal: requestSignal,
         });
+        if (response.status === 206) buffer = await response.arrayBuffer();
+        else await response.body?.cancel().catch(() => undefined);
       } catch (error: unknown) {
         if (signal?.aborted) throw cancelledBy(signal);
         if (requestSignal.aborted) throw requestSignal.reason ?? error;
@@ -240,11 +246,22 @@ export class HttpPdfRangeSource implements PdfRangeSource {
         throw error;
       }
       if ([401, 403].includes(response.status) && attempt === 0 && this.#renew) {
-        await this.#ensureAuthorization(signal, true);
+        if (requestedUrl === this.#url) await this.#ensureAuthorization(requestSignal, true);
         continue;
       }
-      if (response.status !== 206) throw new Error("compute source range unavailable");
-      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (attempt === 0 && [408, 429, 500, 502, 503, 504].includes(response.status)) {
+        // A single bounded retry shares the original range deadline. Do not
+        // ignore long Retry-After instructions or retry an unsolicited 429.
+        const after = response.headers.get("retry-after");
+        const delay = after === null ? (response.status === 429 ? Infinity : 250)
+          : /^\d+$/u.test(after) ? Number(after) * 1000 : Date.parse(after) - Date.now();
+        if (Number.isFinite(delay) && delay <= 2000) {
+          await wait(Math.max(100, delay), undefined, { signal: requestSignal });
+          continue;
+        }
+      }
+      if (!buffer) throw new Error("compute source range unavailable");
+      const bytes = new Uint8Array(buffer);
       if (bytes.byteLength !== end - begin) throw new Error("compute source range length mismatch");
       this.#rangeBytes += bytes.byteLength;
       return bytes;

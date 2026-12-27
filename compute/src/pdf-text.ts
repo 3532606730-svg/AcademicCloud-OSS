@@ -158,6 +158,8 @@ export class PdfRangeTransport extends PDFDataRangeTransport {
   private reservedRequests: number;
   private closed = false;
   private sourceFailed = false;
+  private activeReads = 0;
+  private readonly waitingReads: Array<() => void> = [];
   private readonly maximumRequests: number;
   private readonly sourceController = new AbortController();
   private readonly abortFromParent = (): void => this.sourceController.abort();
@@ -167,6 +169,7 @@ export class PdfRangeTransport extends PDFDataRangeTransport {
     private readonly limits: Readonly<SuggestionLimits>,
     private readonly signal?: AbortSignal,
     initialData?: Uint8Array,
+    private readonly inspection?: { failed: AbortController; parallel: boolean },
   ) {
     // The prefix is deliberately the only progressive data. Marking the
     // progressive stream done forces PDF.js to satisfy later page/xref reads
@@ -188,6 +191,37 @@ export class PdfRangeTransport extends PDFDataRangeTransport {
 
   get hasSourceFailure(): boolean {
     return this.sourceFailed;
+  }
+
+  // Bound parallelism across all merged PDF.js spans for this document.
+  private async readChunk(begin: number, end: number): Promise<Uint8Array | undefined> {
+    const parallel = this.inspection?.parallel;
+    if (parallel && this.activeReads >= 2) {
+      await new Promise<void>(resume => this.waitingReads.push(resume));
+    } else {
+      this.activeReads++;
+    }
+    try {
+      if (this.closed || this.sourceController.signal.aborted) return;
+      this.requests++;
+      const bytes = await this.source.read(begin, end, this.sourceController.signal);
+      if (this.closed || this.sourceController.signal.aborted) return;
+      if (bytes.byteLength !== end - begin) throw new Error("PDF range length mismatch");
+      this.fetchedBytes += bytes.byteLength;
+      return bytes;
+    } catch (error) {
+      if (!this.closed && !this.sourceController.signal.aborted && this.inspection) {
+        this.sourceFailed = true;
+        // Empty chunks do not reliably unblock PDF.js' loading promise.
+        this.inspection.failed.abort();
+        this.sourceController.abort();
+      }
+      throw error;
+    } finally {
+      const next = this.waitingReads.shift();
+      if (next) next();
+      else this.activeReads--;
+    }
   }
 
   override requestDataRange(begin: number, end: number): void {
@@ -212,16 +246,20 @@ export class PdfRangeTransport extends PDFDataRangeTransport {
       // PDF.js can combine several chunks into one range reader. Deliver its
       // complete span once, while keeping each provider read bounded.
       const response = new Uint8Array(size);
-      for (let offset = begin; offset < boundedEnd; offset += this.limits.rangeChunkBytes) {
-        if (this.closed || this.sourceController.signal.aborted) return;
-        const chunkEnd = Math.min(offset + this.limits.rangeChunkBytes, boundedEnd);
-        this.requests += 1;
-        const bytes = await this.source.read(offset, chunkEnd, this.sourceController.signal);
-        if (this.closed || this.sourceController.signal.aborted) return;
-        if (bytes.byteLength !== chunkEnd - offset) throw new Error("PDF range length mismatch");
-        this.fetchedBytes += bytes.byteLength;
-        response.set(bytes, offset - begin);
-      }
+      let cursor = begin;
+      const readSpan = async () => {
+        while (cursor < boundedEnd) {
+          if (this.closed || this.sourceController.signal.aborted) return;
+          const offset = cursor;
+          cursor = Math.min(cursor + this.limits.rangeChunkBytes, boundedEnd);
+          const bytes = await this.readChunk(offset, cursor);
+          if (!bytes) return;
+          response.set(bytes, offset - begin);
+        }
+      };
+      if (this.inspection?.parallel && chunks > 1) await Promise.all([readSpan(), readSpan()]);
+      else await readSpan();
+      if (this.closed || this.sourceController.signal.aborted) return;
       this.onDataRange(begin, response);
     })().catch(() => {
       if (this.closed || this.sourceController.signal.aborted) return;
@@ -533,9 +571,11 @@ async function inspectPdf(options: {
   signal?: AbortSignal;
   ocr?: OcrAdapter;
   gate?: OcrRequestGate;
-  queueOcr?: boolean;
+  localPull?: boolean;
 }): Promise<PdfTextInspection> {
-  const { bytes, source, file, limits, signal, ocr } = options;
+  const { bytes, source, file, limits, ocr } = options;
+  const failed = new AbortController();
+  const signal = options.signal ? AbortSignal.any([options.signal, failed.signal]) : failed.signal;
   throwIfAborted(signal);
   if ([bytes, source, file].filter((value) => value !== undefined).length !== 1) {
     throw new PdfTextInspectionError("invalid_pdf");
@@ -583,7 +623,9 @@ async function inspectPdf(options: {
         }
       })
       : undefined;
-    rangeTransport = source ? new PdfRangeTransport(source, limits, signal, initialData) : undefined;
+    rangeTransport = source ? new PdfRangeTransport(source, limits, signal, initialData, {
+      failed, parallel: options.localPull === true,
+    }) : undefined;
     loadingTask = getDocument({
       ...await localPdfAssetOptions(),
       ...(bytes
@@ -728,7 +770,7 @@ async function inspectPdf(options: {
       }
       if (releaseOcrRequest === undefined) {
         const gate=options.gate ?? DEFAULT_OCR_REQUEST_GATE;
-        const release = options.queueOcr
+        const release = options.localPull
           ? await gate.acquire(limits.maxConcurrentOcrRequests,inspectDeadline,signal)
           : gate.tryAcquire(limits.maxConcurrentOcrRequests);
         if (!release) throw new PdfTextInspectionError("ocr_capacity");
@@ -848,7 +890,7 @@ async function inspectPdf(options: {
   } catch (error: unknown) {
     if (error instanceof PdfTextInspectionError) {
       const metrics = rangeTransport?.metrics;
-      const code = error.code !== "aborted" && rangeTransport?.hasSourceFailure
+      const code = !options.signal?.aborted && rangeTransport?.hasSourceFailure
         ? "source_unavailable"
         : error.code;
       throw new PdfTextInspectionError(
@@ -924,7 +966,7 @@ export class PdfJsTextInspector implements BoundedPdfTextSource {
 export class PdfJsFrontMatterInspector implements BoundedPdfTextSource {
   readonly #ocr: OcrAdapter;
 
-  constructor(ocr: OcrAdapter = new TesseractCliOcrAdapter(), private readonly queueOcr=false) {
+  constructor(ocr: OcrAdapter = new TesseractCliOcrAdapter(), private readonly localPull=false) {
     this.#ocr = ocr;
   }
 
@@ -933,7 +975,7 @@ export class PdfJsFrontMatterInspector implements BoundedPdfTextSource {
   }
 
   inspectRange(source: PdfRangeSource, limits: Readonly<SuggestionLimits>, signal?: AbortSignal): Promise<PdfTextInspection> {
-    return inspectPdf({source,ocr:this.#ocr,limits,queueOcr:this.queueOcr,...(signal && {signal})});
+    return inspectPdf({source,ocr:this.#ocr,limits,localPull:this.localPull,...(signal && {signal})});
   }
 
   inspectFile(path: string, length: number, limits: Readonly<SuggestionLimits>, signal?: AbortSignal): Promise<PdfTextInspection> {
