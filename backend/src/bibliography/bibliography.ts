@@ -291,7 +291,7 @@ export function normalizeBibliographicProfileInput(value: unknown): Bibliographi
     }
     return compact({
       id: contributor.id as string | undefined,
-      label: text(contributor.label, 255),
+      label: text(contributor.label, 8192),
       role: enumValue(contributor.role, CONTRIBUTOR_ROLES),
       roleLabel: optionalText(contributor.roleLabel, 64),
       authorityId: contributor.authorityId as string | undefined,

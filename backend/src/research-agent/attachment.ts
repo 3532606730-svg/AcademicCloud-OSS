@@ -110,7 +110,15 @@ export function attachedFileTool(store:ResearchAgentStore):RegisteredResearchToo
     parse(input){return parseBoundedToolObject(input,schema);},
     execute(ctx,input){return {ok:true,value:read(ctx,input),operationReceiptId:null,receiptIds:[]};},
     revalidate(ctx,input,result,phase){
-      if(result.ok && phase!=="fresh" && providerDigest(read(ctx,input))!==providerDigest(result.value)) throw new ResearchToolError("source_changed");
+      if(!result.ok || phase==="fresh") return;
+      const upload=phase==="review" && store.reviewedAttachment(ctx);
+      if(upload) {
+        const value=result.value;
+        if(!value || typeof value!=="object" || Array.isArray(value) || value.format!==upload.format ||
+          value.rows!==upload.records) throw new ResearchToolError("source_changed");
+        return;
+      }
+      if(providerDigest(read(ctx,input))!==providerDigest(result.value)) throw new ResearchToolError("source_changed");
     }
   };
 }

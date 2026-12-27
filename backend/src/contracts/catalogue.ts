@@ -10,6 +10,17 @@ export interface CatalogTableRow {
   year?: string;
   publisher?: string;
   kind?: string;
+  translator?: string;
+  collator?: string;
+  journal?: string;
+  volume?: string;
+  issue?: string;
+  pages?: string;
+  originalIssue?: string;
+  doi?: string;
+  reviewNote?: string;
+  expectedBytes?: number;
+  sha256?: string;
   row: number;
   sourceId: string | null;
   materialType: MaterialType;

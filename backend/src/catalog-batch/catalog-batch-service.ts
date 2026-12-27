@@ -1,3 +1,4 @@
+import { linkTableJournal } from "./table-journal.js";
 import { catalogSnapshot, catalogSnapshotVersion, recordCatalogChange } from "./change-record.js";
 import { libraryAccess } from "../library/access.js";
 import type { CatalogTableRow, CatalogTablePreview } from "../contracts/catalogue.js";
@@ -87,6 +88,7 @@ interface PlannedItem {
   nextBibliography: BibliographicProfileInput | null;
   snapshotVersion?: string;
   tableSourceId?: string;
+  tableJournal?: string;
   suggestion?: { runId: string; sourceId: string; status: "ready" | "ambiguous" };
 }
 
@@ -384,11 +386,17 @@ export class CatalogBatchService {
       const domain = library.ownerDomainId;
       for (const entry of rows) {
         const { row, resourceId, filename, sourceId, title, author, publisher, year, materialType } = entry;
-        if (Object.keys(entry).some(key => !["row","resourceId","filename","sourceId","title","author","publisher","year","kind","materialType"].includes(key))
+        if (Object.keys(entry).some(key => !["row","resourceId","filename","sourceId","title","author","publisher","year","kind","materialType",
+          "translator","collator","journal","volume","issue","pages","originalIssue","doi","reviewNote","expectedBytes","sha256"].includes(key))
           || typeof resourceId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/u.test(resourceId) || seen.has(resourceId)
           || typeof filename !== "string" || !filename || typeof title !== "string" || !title.trim()
           || (sourceId !== null && typeof sourceId !== "string") || !MATERIAL_TYPES.includes(materialType)
-          || [author, publisher, year, entry.kind].some(value => value !== undefined && typeof value !== "string")) {
+          || [author, publisher, year, entry.kind, entry.translator, entry.collator, entry.journal, entry.volume,
+            entry.issue, entry.pages, entry.originalIssue, entry.doi, entry.reviewNote].some(value => value !== undefined &&
+              (typeof value !== "string" || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(value)))
+          || (entry.journal?.length ?? 0) > 255 || (entry.issue?.length ?? 0) > 64 || (entry.pages?.length ?? 0) > 128
+          || (entry.sha256 !== undefined && (typeof entry.sha256 !== "string" || !/^[0-9a-f]{64}$/iu.test(entry.sha256)))
+          || (entry.expectedBytes !== undefined && !Number.isSafeInteger(entry.expectedBytes))) {
           skipped.push({ row, reason: "invalid" });
           continue;
         }
@@ -396,7 +404,10 @@ export class CatalogBatchService {
         const file = holding && repositories.files.findByDomainId(domain, resourceId);
         const source = file && repositories.files.findCurrentDocumentSource(resourceId);
         if (!holding || file?.state !== "active" || file.displayName !== filename || !sourceId ||
-          source?.sourceId !== sourceId || !sourceMatchesFile(source, file)) {
+          source?.sourceId !== sourceId || !sourceMatchesFile(source, file)
+          || (entry.expectedBytes !== undefined && entry.expectedBytes !== file.sizeBytes)
+          || (entry.sha256 && file.checksum && file.checksumAlgorithm?.toLowerCase().replace("-", "") === "sha256"
+            && (file.checksum.length === 64 ? file.checksum.toLowerCase() : Buffer.from(file.checksum, "base64").toString("hex")) !== entry.sha256.toLowerCase())) {
           skipped.push({ row, reason: "stale" });
           continue;
         }
@@ -406,8 +417,13 @@ export class CatalogBatchService {
           skipped.push({ row, reason: "recorded" });
           continue;
         }
+        const contributors = (["author", "translator", "collator"] as const).flatMap(role =>
+          (entry[role] ?? "").split(/[、;；]/u).map(label => label.trim()).filter(Boolean).map(label => ({ label, role })));
         const set = { canonicalTitle: title.trim(), materialType,
-          ...(author?.trim() ? { contributors: [{ label: author.trim(), role: "author" }] } : {}),
+          ...(entry.journal?.trim() && materialType === "article" ? { materialClass: "journal_article" } : {}),
+          ...(entry.volume?.trim() ? { volume: entry.volume.trim() } : {}),
+          ...(entry.doi?.trim() ? { identifiers: [{ scheme: "doi", value: entry.doi.trim().replace(/^https?:\/\/(?:dx\.)?doi\.org\//iu, "") }] } : {}),
+          ...(contributors.length ? { contributors } : {}),
           ...(publisher?.trim() ? { "publication.publisher": publisher.trim() } : {}),
           ...(year?.trim() ? { dateStatement: year.trim(), "publication.publicationDate": year.trim() } : {}) };
         let bibliographic;
@@ -419,8 +435,9 @@ export class CatalogBatchService {
         }
         const sourceIdentity = catalogSourceIdentity(file);
         const plan = this.#planItem(actor, libraryId, { batchId }, {
-          resourceId, sourceIdentity, disposition: "review", confidence: 0, notes: null, bibliographic,
-        }, repositories, { sourceIdentity, currentFilename: filename, pageCount: null });
+          resourceId, sourceIdentity, disposition: "review", confidence: 0,
+          notes: [entry.originalIssue, entry.reviewNote].filter(Boolean).join(" · ") || null, bibliographic,
+        }, repositories, { sourceIdentity, currentFilename: filename, pageCount: null }, entry);
         if (plan.public.category !== "review") {
           skipped.push({ row, reason: "invalid" });
           continue;
@@ -722,6 +739,7 @@ export class CatalogBatchService {
     result: ImportedCatalogResult,
     repositories: RepositorySet,
     manifestResource: Pick<CatalogBatchManifest["resources"][number], "currentFilename" | "sourceIdentity" | "pageCount">,
+    table?: CatalogTableRow,
   ): PlannedItem {
     const library = this.#requireOwnerManager(actor, libraryId, repositories);
     const evidence = result.evidence ?? { executionState: "unknown" as const, state: "unverified" as const, pages: [], notes: result.notes };
@@ -805,6 +823,25 @@ export class CatalogBatchService {
       library, holding, file, currentMetadata, currentBibliography, nextMetadata: null, nextBibliography: null, snapshotVersion,
     };
     const { metadata: nextMetadata, bibliography: nextBibliography, filename, fields } = compiled;
+    const tableJournal = table?.journal?.trim().normalize("NFC");
+    if (table && !currentMetadata) {
+      const propose = (key: string, proposedValue: unknown) => {
+        const field = fields.find(item => item.field === key)!;
+        field.proposedValue = proposedValue;
+        field.proposedAuthority = "human";
+        field.operation = "set";
+      };
+      if (table.materialType === "article" || table.materialType === "book") {
+        const details = nextMetadata.typeFields;
+        if (table.volume?.trim()) details.volumeStatement = table.volume.trim();
+        if (table.materialType === "article") {
+          if (table.issue?.trim()) details.issueStatement = table.issue.trim();
+          if (table.pages?.trim()) details.locator = table.pages.trim();
+        }
+        if (Object.keys(details).length) propose("typeFields", details);
+      }
+      if (tableJournal) propose("authorityLinks", [{ role: "container_work", canonicalLabel: tableJournal }]);
+    }
     let collisionStatus: CatalogCollisionStatus = "none";
     let renameStatus: CatalogRenameStatus = filename.status === "proposed" ? "proposed" : "no_rename";
     const proposedFilename = filename.status === "proposed" ? filename.filename : null;
@@ -826,6 +863,7 @@ export class CatalogBatchService {
     ];
     if (fields.some((field) => field.field === "contributors" && field.proposedAuthority === "human")
       && !metadataChanges.includes("bibliography.contributors")) metadataChanges.push("bibliography.contributors");
+    if (tableJournal) metadataChanges.push("authorityLinks");
     if (renameStatus === "proposed") metadataChanges.push("displayName");
     let category: CatalogPreviewCategory;
     if (collisionStatus !== "none") category = "collision";
@@ -863,7 +901,7 @@ export class CatalogBatchService {
         category,
         previewVersion,
       },
-      library, holding, file, currentMetadata, currentBibliography, nextMetadata, nextBibliography, snapshotVersion,
+      library, holding, file, currentMetadata, currentBibliography, nextMetadata, nextBibliography, snapshotVersion, ...(tableJournal && { tableJournal }),
     };
   }
 
@@ -874,6 +912,9 @@ export class CatalogBatchService {
     if (!materialType) throw new CatalogBatchError("invalid_input");
     const nextMetadata = { ...draft, materialType };
     const now = this.#now();
+    if (plan.tableJournal && plan.tableSourceId && !currentMetadata) {
+      nextMetadata.authorityLinks = [linkTableJournal(repositories, library.ownerDomainId, actor.id, plan.tableJournal, now, this.#createId)];
+    }
     const acceptedFields = new Set(plan.public.fields.filter((field) => field.proposedAuthority === "human").map((field) => field.field));
     const legacyFields = changedLegacyFields(metadataInput(currentMetadata), nextMetadata);
     if (legacyFields.length > 0 || canonicalCatalogJson(metadataInput(currentMetadata)) !== canonicalCatalogJson(nextMetadata)) {

@@ -58,8 +58,18 @@ export function cataloguingDetailsTool(store:ResearchAgentStore, db:SqliteDataba
     },
     async revalidate(ctx,input,result,phase) {
       if (!result.ok || phase==="fresh") return;
-      const current=await lookup(ctx,input,(result.value as DetailsPage).batchId);
-      if (providerJson(current)!==providerJson(result.value)) throw new ResearchToolError("source_changed");
+      const saved=result.value as DetailsPage;
+      const current=await lookup(ctx,input,saved.batchId);
+      // Pending rows were observations of progress. Recheck their authorized
+      // batch, position, source and name without adding later results to replay.
+      const items=current.items.map((item,index)=>{
+        const prior=saved.items[index];
+        if (saved.batchId && prior && (prior.state==="queued" || prior.state==="running")) {
+          return {resourceId:item.resourceId,name:item.name,state:prior.state};
+        }
+        return item;
+      });
+      if (providerJson({...current,items})!==providerJson(result.value)) throw new ResearchToolError("source_changed");
     },
   };
 }

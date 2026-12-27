@@ -1441,7 +1441,7 @@ function BibliographyEditor({
     </fieldset>
     <fieldset><legend>{t("metadata.contributors")}</legend>
       {draft.contributors.map((contributor, index) => <div className="bibliography-contributor-row" key={contributor.id ?? `new-${index}`}>
-        <MetadataStringInput ariaLabel={t("metadata.contributorName")} maxLength={255} value={contributor.label} onChange={(value) => setDraft((current) => ({ ...current, contributors: current.contributors.map((item, itemIndex) => {
+        <MetadataStringInput ariaLabel={t("metadata.contributorName")} maxLength={8192} value={contributor.label} onChange={(value) => setDraft((current) => ({ ...current, contributors: current.contributors.map((item, itemIndex) => {
           if (itemIndex !== index) return item;
           const { authorityId: _authorityId, ...unbound } = item;
           return { ...unbound, label: value };

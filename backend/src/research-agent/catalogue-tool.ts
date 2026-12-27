@@ -52,7 +52,7 @@ export function createCatalogueDiscoveryTool(store: ResearchAgentStore, library:
   const scopedRecords = options.scopedRecords === true;
   const paged = scopedRecords && options.paged === true;
   const cursorSchema = { type:"string",pattern:continuation.source };
-  async function read(context: CoreExecutionContext, input: Json): Promise<Json> {
+  async function read(context: CoreExecutionContext, input: Json, savedDigest?: string): Promise<Json> {
     const libraryId = store.inRunTransaction(context, run => {
       const { scope, workspace } = run.envelope;
       if (options.explicitRecordsOnly && (input as {records?:boolean}).records && scope.kind !== "library") throw new ResearchToolError("tool_not_allowed");
@@ -76,6 +76,7 @@ export function createCatalogueDiscoveryTool(store: ResearchAgentStore, library:
     let noRetainedOcrCount = 0, noSharedIndexCount = 0, noCurrentSourceCount = 0;
     const items: Json[] = [];
     const windowed = paged && includeTitles;
+    const legacy = windowed && savedDigest ? createHash("sha256") : undefined;
     const after = (input as {cursor?:string}).cursor;
     const resume = after && continuation.exec(after);
     let cursor: string | null = resume && resume[3] || null;
@@ -122,7 +123,12 @@ export function createCatalogueDiscoveryTool(store: ResearchAgentStore, library:
         if (row.retainedOcr === "none") noRetainedOcrCount++;
         if (row.sharedIndex === "unindexed") noSharedIndexCount++;
         if (row.sourceId === null) noCurrentSourceCount++;
-        digest.update(JSON.stringify([fileId, row.sourceId, row.retainedOcr, row.sharedIndex]));
+        // A paged inventory exposes availability, never which OCR copy supplied it.
+        // Keep summary digests compatible with the aggregate Library query.
+        legacy?.update(JSON.stringify([fileId, row.sourceId, row.retainedOcr, row.sharedIndex]));
+        digest.update(JSON.stringify(windowed && row.sourceId
+          ? [fileId, row.holding.artifactId, row.holding.versionId, row.sourceId, row.retainedOcr !== "none", row.sharedIndex]
+          : [fileId, row.sourceId, row.retainedOcr, row.sharedIndex]));
       }
       if (windowed && page.nextCursor && pages >= MAX_INVENTORY_PAGES) {
         nextCursor = [fingerprint(),page.entries.length,cursor ?? ""].join(":");
@@ -146,7 +152,8 @@ export function createCatalogueDiscoveryTool(store: ResearchAgentStore, library:
       const totals = !after && !nextCursor ? {
         uncataloguedPdfCount: files.size, noRetainedOcrCount, noSharedIndexCount, noCurrentSourceCount,
       } : {};
-      return { ...totals, identityDigest: digest.digest("hex"),
+      const identityDigest = legacy && legacy.digest("hex") === savedDigest ? savedDigest : digest.digest("hex");
+      return { ...totals, identityDigest,
         ...(nextCursor && { nextCursor }),
         ...(includeTitles ? { libraryId, items, listed: items.length } : {}) };
     } catch (error) {
@@ -184,7 +191,9 @@ export function createCatalogueDiscoveryTool(store: ResearchAgentStore, library:
     },
     execute: async (context, input) => ({ ok: true, value: await read(context, input), receiptIds: [], operationReceiptId: null }),
     async revalidate(context, input, result, phase) {
-      if (phase !== "fresh" && result.ok && providerJson(await read(context, input)) !== providerJson(result.value)) throw new ResearchToolError("source_changed");
+      if (phase === "fresh" || !result.ok) return;
+      const {identityDigest} = result.value as {identityDigest:string};
+      if (providerJson(await read(context, input, identityDigest)) !== providerJson(result.value)) throw new ResearchToolError("source_changed");
     },
   };
 }

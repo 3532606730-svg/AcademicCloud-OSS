@@ -19,6 +19,7 @@ import { ArrowLeftIcon, CloseIcon, GlobeIcon, PanelRightIcon, PlusIcon, Sparkles
 import { ResearchTitle } from "./research-title.tsx";
 import type { AgentTurnInput } from "./agent-session.ts";
 import { useAssistantAttachment } from "./assistant-attachment-input.tsx";
+import { CatalogueTableImport } from "./catalogue-table-import.tsx";
 import { AgentConversation, useAgentSession } from "./agent-conversation.tsx";
 import { AgentConversationList } from "./agent-conversation-list.tsx";
 import { AgentToolTrace } from "./agent-turn-view.tsx";
@@ -240,7 +241,8 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
       setNotice("");
     }
   };
-  const composerLocked = running || agent.recovery !== null;
+  const [catalogueBusy,setCatalogueBusy] = useState(false);
+  const composerLocked = running || agent.recovery !== null || catalogueBusy;
   const attachment = useAssistantAttachment({
     zh, local: !!desktopHost()?.localCore, owner: accountId, request: broker.request?.id, notify: setNotice,
     conversation: agent.state?.conversation.conversationId, destination: reviewDestination,
@@ -966,6 +968,12 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
           : t("正在核对模型可用性…", "Checking model availability…")}
       </small>}
       <div className="ga-composer">
+        {attachment.table && !review && !savedSearch && !scopeChanged && (scope === "auto" || scope === "library") &&
+          context.module === "library" && context.libraryId && context.catalogueApplied && !context.catalogSelectionIssue &&
+          context.selectedHoldings?.length !== 0 && api.previewCatalogueTable && api.discoverLibraryCatalogue && api.applyCatalogBatchResults &&
+          <CatalogueTableImport key={JSON.stringify([accountId,context.libraryId,searchKey])} attachment={attachment.table}
+            api={api} libraryId={context.libraryId} selected={context.selectedHoldings} zh={zh}
+            busy={composerLocked || modelBusy || readingDeviceOcr} onBusy={setCatalogueBusy} onApplied={context.catalogueApplied}/>}
         {attachment.card}
         <textarea onPaste={attachment.events.onPaste} dir="auto" ref={composer} aria-label={t("给研究助手的消息", "Message the research assistant")} rows={2} maxLength={composerLimit} placeholder={activeMode === "deep"
           ? t("输入研究问题、时间范围或待核对的观点…", "Enter a research question, period or claim to verify…")

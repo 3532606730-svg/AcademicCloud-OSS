@@ -15,6 +15,7 @@ export interface AssistantContextData {
   module: string; title?: string; resourceId?: string; sourceId?: string; libraryId?: string | null;
   page?: number; pageReady?: boolean; collectionId?: string; collectionName?: string;
   catalogSelectionIssue?: string;
+  catalogueApplied?: () => void;
   selectedHoldings?: WorkspaceContext["navigation"]["selectedHoldings"];
   search?: WorkspaceContext["navigation"]["search"];
   deviceOcrHandle?: string;
@@ -125,6 +126,7 @@ export function usePublishAssistantContext(value: AssistantContextData, priority
   const latest = useRef(value); latest.current = value;
   const id = useRef(Symbol("assistant-context"));
   const stamp = JSON.stringify({ ...value, capturePage: undefined, captureAvailable: !!value.capturePage, reviewCopyAvailable:!!value.saveReviewCopy,
+    catalogueAvailable: !!value.catalogueApplied,
     restoreWordAvailable: !!value.restoreWordChange,
     pageNavigationAvailable: !!value.goToPage, sourceNavigationAvailable: !!value.openSource,
     reviewAvailable: !!value.reviewDeviceText, settingsAvailable: !!value.openSettings, researchSourcesAvailable: !!value.openResearchSources,
@@ -136,6 +138,7 @@ export function usePublishAssistantContext(value: AssistantContextData, priority
     const isCurrent = () => active && latestStamp.current === stamp;
     const current = (signal: AbortSignal) => isCurrent() && !signal.aborted;
     const unpublish = publish(id.current, priority, { ...latest.current,
+      ...(latest.current.catalogueApplied && { catalogueApplied: () => { if (isCurrent()) latest.current.catalogueApplied?.(); } }),
       ...(latest.current.capturePage ? { capturePage: async (page: number, signal: AbortSignal) => {
         const capture = latest.current.capturePage;
         if (!current(signal) || !capture) throw new Error("ocr_frame_changed");
@@ -229,12 +232,15 @@ export function GlobalAssistantProvider({ accountId, api, children, workspaceNav
     const openSettings = values.at(-1)?.value.openSettings;
     const openResearchSources = values.at(-1)?.value.openResearchSources;
     const openChangeHistory = values.at(-1)?.value.openChangeHistory;
+    const catalogueApplied = current.module === "library" && current.libraryId
+      ? values.find(({value}) => value.module === "library" && value.libraryId === current.libraryId && value.catalogueApplied)?.value.catalogueApplied
+      : undefined;
     const openResearchTasks = values.at(-1)?.value.openResearchTasks;
     const writing = current.module === "reader" ? values.find(entry => entry.value.splitWriting)?.value : undefined;
     const selected = current.module === "library" && current.libraryId
       ? values.find(({ value }) => value.module === "library" && value.libraryId === current.libraryId && value.selectedHoldings !== undefined)?.value.selectedHoldings
       : undefined;
-    return { ...current, ...(selected && { selectedHoldings: selected }), ...(writing?.projectId ? { projectId: writing.projectId } : {}),
+    return { ...current, ...(catalogueApplied && { catalogueApplied }), ...(selected && { selectedHoldings: selected }), ...(writing?.projectId ? { projectId: writing.projectId } : {}),
       ...(writing?.projectTitle ? { projectTitle: writing.projectTitle } : {}),
       ...(writing?.manuscriptId ? { manuscriptId: writing.manuscriptId, word:writing.word,
         ...(writing.title && {splitManuscriptTitle:writing.title}),

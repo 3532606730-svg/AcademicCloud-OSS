@@ -550,6 +550,12 @@ export class ResearchAgentStore {
     if (!row || createHash("sha256").update(row.body).digest("hex")!==meta.digest) return fail("source_changed");
     return row.body;
   }
+  // A terminal run's upload is deliberately deleted. Only the account-bound,
+  // read-only history context can attest to the original upload after cleanup.
+  reviewedAttachment(context:CoreExecutionContext) {
+    if (!this.historyReads.has(context)) return undefined;
+    return this.inRunTransaction(context,run=>TERMINAL.has(run.status) ? run.envelope.attachment : undefined);
+  }
   attachmentForRun(context:CoreExecutionContext) {
     return this.inRunTransaction(context,run=>{
       const meta=run.envelope.attachment;

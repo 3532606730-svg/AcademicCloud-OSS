@@ -2194,6 +2194,9 @@ function WorkstationShell({
   usePublishAssistantContext({
     module: projectWorkspace ? "research" : view,
     ...(desktopSplit ? { splitWriting: true } : {}),
+    ...(view === "library" && canCatalogue && account.role === "owner" &&
+      catalogueSelection.length === selectedEntries.length && selectedEntries.length === selectedKeys.size &&
+      { catalogueApplied: () => { setCatalogRevision(value => value + 1); refresh(); } }),
     ...(view === "library" && selectedEntries.length > 0 && { selectedHoldings: selectedEntries.flatMap(entry =>
       entry.scope === "library_holding" && entry.library.id === libraryCatalogue.library?.id
         ? [catalogEdition(entry.item)] : []) }),

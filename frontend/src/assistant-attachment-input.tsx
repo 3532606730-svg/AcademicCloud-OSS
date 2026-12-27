@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { RESEARCH_ATTACHMENT_FORMATS } from "../../backend/src/research-agent/contracts.ts";
 import { attachmentError, extractAttachment } from "./assistant-attachment.ts";
 import { csvCell } from "./assistant-attachment-office.ts";
@@ -114,10 +114,13 @@ export function useAssistantAttachment(options: {
     else if (list.length) void select(Array.from(list));
   }
   const contents = draft?.contents;
+  const table = useMemo(() => contents && !batch.length && ["csv","tsv","xlsx"].includes(contents.format)
+    ? {...contents,notes} : undefined, [contents,notes,batch.length]);
   const checked = !!destination && draft?.consent === destination;
   const accept = RESEARCH_ATTACHMENT_FORMATS.map(ext => "." + ext).join(",");
   return {
     draft,
+    table,
     contents: allowed && checked ? contents : undefined,
     blocked: !!draft && (!allowed || !contents || !checked),
     revoke() {

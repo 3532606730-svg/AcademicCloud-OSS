@@ -7,6 +7,17 @@ const holdings = (...names: string[]) => names.map((displayName, i) =>
   ({ file: { displayName, id: String(i), mediaType: "application/pdf" } } as LibraryHolding));
 const signal = new AbortController().signal;
 
+it("rejects mismatched sizes or SHA-256 and never treats MD5 as SHA-256", async () => {
+  const files = holdings("a.pdf","b.pdf","c.pdf","d.pdf");
+  const hash = "a".repeat(64);
+  files.forEach(({file},i) => Object.assign(file,{sizeBytes:42,checksumAlgorithm:i===2?"md5":"sha256",checksum:i===1?"b".repeat(64):hash}));
+  const text = "文件名,题名,字节数,SHA256\n" + files.map(({file},i)=>[file.displayName,"例",i===0?43:42,hash].join(",")).join("\n");
+  const result = await matchCatalogueTable({format:"csv", text, notes:[]},files,signal,true);
+  expect(result.rows.map(row=>row.resourceId)).toEqual(["2","3"]);
+  expect([...result.verified]).toEqual(["3"]);
+  expect(result.notes).toEqual(["第 2 行 · 字节数无效或与馆藏不符","第 3 行 · SHA-256 无效或与馆藏不符"]);
+});
+
 it("uses explicit filenames first, preserves quoted fields and reports each ambiguous or missing row", async () => {
   const file = new File(['文件名,题名,责任者,出版年,出版社,类型\r\n,A\r\na.pdf,"新,题""名","甲\n乙",1998,社,专著\r\nmissing.pdf,B\r\nb.pdf,\r\n,C\r\n,D\r\n,D'], "表.csv");
   const result = await matchCatalogueTable(file, holdings("A.PDF", "B.pdf", "C.pdf", "c.pdf", "D.pdf"), signal, true);
