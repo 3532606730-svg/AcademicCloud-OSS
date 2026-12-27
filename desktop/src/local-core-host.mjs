@@ -501,7 +501,7 @@ export class DesktopLocalCoreHost {
             const cached = await this.deviceLibrary?.()?.agentEvidence(verified,kind,input,connection);
             return await authorizeModel() ? cached ?? null : null;
           }
-          if (["library_scope", "catalogue_page", "holdings_search", "library_text_states", "source_locator", "reader_page", "indexed_passages"].includes(kind)) {
+          if (["library_scope", "catalogue_page", "catalogue_summary", "holdings_search", "library_text_states", "source_locator", "reader_page", "indexed_passages"].includes(kind)) {
             let confirmed=await readAgentLibrary(kind,input,connection), account=verified;
             // When the account service answers again, only this one request was lost and is sent once more.
             for (let again=0; confirmed?.unreachable && again<2; again++) {

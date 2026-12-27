@@ -52,6 +52,9 @@ export async function readAgentLibrary(kind, input, connection) {
     path = "/api/research-agent/context/" + (kind === "reader_page" ? "page?" : "source?") + params;
   } else if (kind === "library_scope") {
     if (libraryId !== null && !validId(libraryId)) return null;
+  } else if (kind === "catalogue_summary") {
+    if (!validId(libraryId)) return null;
+    path += "/" + libraryId + "/catalogue-discovery?filter=uncatalogued&summary=1";
   } else if (kind === "library_text_states") {
     if (!validId(libraryId) || typeof input.state !== "string" || !/^[a-z_]{1,32}$/u.test(input.state)) return null;
     if (cursor !== undefined && !validId(cursor)) return null;
@@ -104,6 +107,12 @@ export async function readAgentLibrary(kind, input, connection) {
   const requiresProtocol = (kind==="source_locator" && input.coverage===true) ||
     (kind==="library_text_states" && !!cursor) || (kind==="holdings_search" && input.mode==="exact");
   const response = await requestAccountJson({...connection, path, method:"GET", requiresProtocol, maxResponseBytes:2 * 1024 * 1024});
+  if (kind === "catalogue_summary") {
+    if ([401,403,404].includes(response.statusCode)) return {error:"not_found"};
+    if ((response.statusCode === 400 && ["invalid_query","invalid_request"].includes(response.body?.error))
+        || (response.statusCode === 200 && Array.isArray(response.body?.entries))) return {error:"summary_unsupported"};
+    if (response.statusCode !== 200 || !response.body || typeof response.body !== "object" || "error" in response.body) return null;
+  }
   if (requiresProtocol && response.body?.error==="server_upgrade_required") return response.body;
   if ((kind === "reader_page" || (kind === "library_scope" && input.selectedHoldings)) &&
       response.statusCode===503 && response.body?.error==="service_unreachable" && !connection.signal?.aborted) return {unreachable:true};

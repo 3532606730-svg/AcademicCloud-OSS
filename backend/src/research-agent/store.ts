@@ -537,7 +537,8 @@ export class ResearchAgentStore {
       FROM research_agent_runs r JOIN research_agent_tool_calls c ON c.run_id=r.id AND c.account_id=r.account_id
       JOIN research_agent_tool_private t ON t.run_id=c.run_id AND t.call_id=c.call_id AND t.account_id=c.account_id
       WHERE r.account_id=? AND r.conversation_id=? AND c.state='succeeded'
-        AND ((c.tool_version='library_cataloguing_v1' AND c.tool_name IN ('start_library_cataloguing','read_library_cataloguing_status'))
+        AND ((c.tool_version='library_cataloguing_v1' AND c.tool_name IN ('start_library_cataloguing','read_library_cataloguing_status')
+              AND json_type(t.result_json,'$.value.batchId')='text')
           OR (c.tool_version='library_text_processing_v1' AND c.tool_name IN ('start_library_ocr','read_library_ocr_status')))
         AND json_extract(t.result_json,'$.ok')=1
       ORDER BY r.rowid DESC,c.rowid DESC`).all(p.accountId,conversationId);

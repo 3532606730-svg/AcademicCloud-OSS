@@ -1,6 +1,6 @@
 # AcademicCloud
 
-[中文](README.md) · 0.5.7 beta · Source code under AGPL-3.0-only
+[中文](README.md) · 0.5.8 beta · Source code under AGPL-3.0-only
 
 **Let AI search the library you’ve built over the years. Follow a citation back to the page.**
 
@@ -103,7 +103,7 @@ The catalog has **131 source configurations** by unique key. It lists 109 as fre
 
 ## Beta observations and limits
 
-These were separate Windows 0.5.2 tests with different materials and tasks. See the change notes for [0.5.3](docs/changes-0.5.3.md), [0.5.4](docs/changes-0.5.4.md), [0.5.5](docs/changes-0.5.5.md), [0.5.6](docs/changes-0.5.6.md) and [0.5.7](docs/changes-0.5.7.md) for what has changed since.
+These were separate Windows 0.5.2 tests with different materials and tasks. See the change notes for [0.5.3](docs/changes-0.5.3.md), [0.5.4](docs/changes-0.5.4.md), [0.5.5](docs/changes-0.5.5.md), [0.5.6](docs/changes-0.5.6.md), [0.5.7](docs/changes-0.5.7.md) and [0.5.8](docs/changes-0.5.8.md) for what has changed since.
 
 - **Parallel reading.** In a local Qwen3.5-4B test, two branches made overlapping requests and each returned a report with page references for its paper. A group in 0.5.2 had up to three branches. Since 0.5.3 one question can be split into eight, with three running at a time on a local model. Concurrency depends on the model and interface. One pause-and-restart test produced no branch reports. Both came back on a repeat run.
 - **Offline follow-up.** In a separate test, two public papers were cached. After a restart offline, the researcher asked a follow-up question and opened page two from a citation.

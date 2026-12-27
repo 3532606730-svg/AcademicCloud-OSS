@@ -522,7 +522,7 @@ export class ResearchProviderService implements ProviderAdapter {
             // Core resolves the request by conversation. Keep internal receipt keys out of model prose.
             const {state, scanned, progress, existing, active, queued, retried, succeeded, previousOutcomes, reviewAvailable, skipped} = result.value;
             result.operationReceiptId = null;
-            result.value = {
+            result.value = part.name === CATALOGUING_STATUS && state === "no_batch_in_conversation" ? {state} : {
               checked: scanned, ...(state !== "submitted" && {state}),
               ...(progress ? {progress} : {submittedEarlier: {queued, retried}}),
               ...(existing ? {existing} : {alreadyActiveAtSubmission: active}),
@@ -963,16 +963,18 @@ export class ResearchProviderService implements ProviderAdapter {
               this.ports.store.privateOutput({ accountId:context.authenticatedAccountId,authRevision:context.authRevision },context.runId).content.length,
               hydrated.receiptIds);
           }
-          const target = await bounded(sending.signal,() => this.egress.approveAgent(scope,wire,sending.signal,
-            { runId: context.runId, stepId: admitted.step_id }));
-          if (target.accountId !== scope.accountId || target.profileId !== scope.profileId || target.profileRevision !== scope.profileRevision
-            || target.credentialRevision !== scope.credentialRevision || target.origin !== new URL(scope.baseUrl).origin || target.dialect !== scope.dialect) providerFail("provider_failure");
           const authorized = await revalidate();
           if (authorized.profile.baseUrl !== scope.baseUrl) providerFail("source_changed");
           let streamController!: ReadableStreamDefaultController<Uint8Array>;
           const bytes = new ReadableStream<Uint8Array>({ start(c) { streamController=c; }, cancel() { controller.abort(new ResearchProviderError("cancelled")); } });
           const work = bounded(sending.signal,() => authorized.withCredential(async secret => {
             await revalidate();
+            // A fresh network target is single-use and short-lived. Never spend its lifetime
+            // refreshing tool results, which may require checking a whole remote catalogue.
+            const target = await bounded(sending.signal,() => this.egress.approveAgent(scope,wire,sending.signal,
+              { runId: context.runId, stepId: admitted.step_id }));
+            if (target.accountId !== scope.accountId || target.profileId !== scope.profileId || target.profileRevision !== scope.profileRevision
+              || target.credentialRevision !== scope.credentialRevision || target.origin !== new URL(scope.baseUrl).origin || target.dialect !== scope.dialect) providerFail("provider_failure");
             this.ports.store.inRunTransaction(scoped,() => { assertModel(prepared.stream);
               checkExternalGrants();
               if (!this.ports.steps.dispatch(admitted,this.now().toISOString())) providerFail("outcome_unknown"); dispatched=true; });

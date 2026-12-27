@@ -241,13 +241,14 @@ export async function registerLibraryHttp(app: FastifyInstance, service: Library
     },
   );
 
-  app.get<{ Params: LibraryParams; Querystring: { filter?: "all" | "uncatalogued" | "incomplete"; cursor?: string; limit?: number } }>(
+  app.get<{ Params: LibraryParams; Querystring: { filter?: "all" | "uncatalogued" | "incomplete"; cursor?: string; limit?: number; summary?: "1" } }>(
     "/api/libraries/:libraryId/catalogue-discovery", {
       preHandler: app.authenticate,
       schema: {
         params: { type: "object", required: ["libraryId"], properties: { libraryId: idSchema } },
         querystring: { type: "object", additionalProperties: false, properties: {
           filter: { type: "string", enum: ["all", "uncatalogued", "incomplete"] },
+          summary: { type: "string", enum: ["1"] },
           cursor: { type: "string", minLength: 1, maxLength: 8000 },
           limit: { type: "integer", minimum: 1, maximum: 100 },
         } },
@@ -255,8 +256,13 @@ export async function registerLibraryHttp(app: FastifyInstance, service: Library
     }, async (request, reply) => {
       try {
         void reply.header("cache-control", "private, no-store");
-        return service.discoverCatalogue(requireActor(request.authAccount).id, request.params.libraryId,
-          request.query.filter ?? "uncatalogued", request.query.cursor ?? null, request.query.limit ?? 50);
+        const { filter = "uncatalogued", cursor, limit, summary } = request.query;
+        const accountId = requireActor(request.authAccount).id;
+        if (summary === "1") {
+          if (filter !== "uncatalogued" || cursor !== undefined || limit !== undefined) throw new LibraryError("invalid_input");
+          return await service.summarizeUncatalogued(accountId, request.params.libraryId, () => request.raw.aborted || reply.raw.destroyed);
+        }
+        return service.discoverCatalogue(accountId, request.params.libraryId, filter, cursor ?? null, limit ?? 50);
       } catch (error: unknown) { return sendLibraryError(reply, error); }
     },
   );

@@ -1,5 +1,6 @@
 import { contributionReviewer, activeLibraryMembership, libraryAccess } from "./access.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { setImmediate } from "node:timers/promises";
 
 import type { AuthenticatedAccount } from "../auth/auth-service.js";
 import { AuthorizationDeniedError, requireOwner } from "../auth/authorization.js";
@@ -659,6 +660,40 @@ export class LibraryService {
       });
       return { entries, nextCursor: page.nextCursor, canQueue:page.canQueue };
     });
+  }
+
+  /** Keep titles and paging traffic on the server. Each page rechecks access in
+   * a short transaction, including pages with no matching PDFs. */
+  async summarizeUncatalogued(accountId: string, libraryId: string, cancelled?: () => boolean) {
+    const digest = createHash("sha256");
+    const files = new Set<string>();
+    const cursors = new Set<string>();
+    let canQueue: boolean | undefined;
+    let noRetainedOcrCount = 0, noSharedIndexCount = 0, noCurrentSourceCount = 0;
+    let cursor: string | null = null;
+    do {
+      if (cursor !== null) await setImmediate();
+      if (cancelled?.()) throw new LibraryError("concurrent_change");
+      const page = this.discoverCatalogue(accountId, libraryId, "uncatalogued", cursor, 100);
+      if (cursor !== null && page.canQueue !== canQueue) throw new LibraryError("concurrent_change");
+      canQueue = page.canQueue;
+      for (const { holding, sourceId, retainedOcr, sharedIndex } of page.entries) {
+        const fileId = holding.file.id;
+        if (files.has(fileId)) throw new LibraryError("concurrent_change");
+        files.add(fileId);
+        if (retainedOcr === "none") noRetainedOcrCount++;
+        if (sharedIndex === "unindexed") noSharedIndexCount++;
+        if (sourceId === null) noCurrentSourceCount++;
+        digest.update(JSON.stringify([fileId, sourceId, retainedOcr, sharedIndex]));
+      }
+      cursor = page.nextCursor;
+      if (cursor !== null) {
+        if (!decodeHoldingSortCursor(cursor, "newest") || cursors.has(cursor)) throw new LibraryError("concurrent_change");
+        cursors.add(cursor);
+      }
+    } while (cursor !== null);
+    return { uncataloguedPdfCount: files.size, noRetainedOcrCount, noSharedIndexCount, noCurrentSourceCount,
+      identityDigest: digest.digest("hex") };
   }
 
   searchHoldings(

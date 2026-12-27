@@ -12,6 +12,10 @@ import { ResearchToolError, type RegisteredResearchTool } from "./tool-registry.
 
 import { START_CATALOGUING, CATALOGUING_STATUS } from "./catalogue-contract.js";
 export { START_CATALOGUING, CATALOGUING_STATUS };
+const noBatch = (libraryId:string):ToolResult<Json> => ({
+  ok:true, value:{libraryId,state:"no_batch_in_conversation"}, receiptIds:[], operationReceiptId:null,
+});
+
 export function cataloguingQueueTools(store:ResearchAgentStore,queue:CataloguingQueuePort):RegisteredResearchTool[] {
   return [START_CATALOGUING,CATALOGUING_STATUS].map(name=>{
     const start=name===START_CATALOGUING;
@@ -23,7 +27,8 @@ export function cataloguingQueueTools(store:ResearchAgentStore,queue:Cataloguing
       const selected=start ? batchSelection(store,context,scope) : undefined;
       const requestId=createHash("sha256").update(JSON.stringify([context.runId,context.toolCallId])).digest("hex");
       const expected=start ? cataloguingBatchId(account,library,requestId) : batchId ?? store.latestLibraryBatch(context, library, "cataloguing");
-      if (!expected) throw new ResearchToolError("context_unavailable");
+      // Only this conversation's receipts are visible here. Do not infer a Library-wide queue state.
+      if (expected === undefined) return noBatch(library);
       let status:CataloguingQueueResult;
       try { status=start && !replay ? await queue.start(account,library,filter,requestId,selected) : await queue.status(account,library,expected); }
       catch(error) {
@@ -39,11 +44,17 @@ export function cataloguingQueueTools(store:ResearchAgentStore,queue:Cataloguing
     return {definition:{name,version:"library_cataloguing_v1",effect:start?"write":"read",replay:start?"core_operation_receipt":"reauthorize_read",
       requiredPermissions:["library_metadata_manage"],inputSchema:schema,outputSchema:{type:"object"},timeoutMs:15_000,maxOutputBytes:2048,
       description:start?"Queue cataloguing on the zero-cost Local Pull worker. Omit scope to use the checked editions, or the current Library when none were selected. Use scope=library with a selection only when the researcher explicitly asks for the entire Library. Use incomplete for incomplete records. Queued or retried jobs are pending; to count only use discover_uncatalogued_library_pdfs."
-        :"Check current cataloguing progress. Omit batchId for the latest request in this conversation and Library. Progress covers new work; existing covers earlier jobs reused by this request. Processing success does not establish that metadata was accepted."},
+        :"Check current cataloguing progress. Omit batchId for the latest request in this conversation and Library. no_batch_in_conversation means no batch is linked here; other requests may be running. Progress covers new work; existing covers earlier jobs reused by this request. Processing success does not establish that metadata was accepted."},
       parse:input=>parseBoundedToolObject(input,schema),execute:(ctx,input)=>run(ctx,input,false),
       ...(start && {recover:(ctx:CoreExecutionContext,input:Json)=>run(ctx,input,true)}),
       async revalidate(ctx,input,result,phase) {
         if (!result.ok || phase === "fresh") return;
+        // A later submission must not change the meaning of a previous check, even on replay.
+        if (result.value && typeof result.value==="object" && !Array.isArray(result.value) && result.value.state==="no_batch_in_conversation") {
+          if (start || providerJson(input)!=="{}" || providerJson(result)!==providerJson(noBatch(libraryOf(store,ctx))))
+            throw new ResearchToolError("source_changed");
+          return;
+        }
         const {progress:previousProgress,existing:previousJobs,...saved}=result.value as unknown as CataloguingQueueResult;
         // Replaying an implicit reference must stay bound to the batch originally observed.
         const current=await run(ctx,start ? input : {batchId:saved.batchId},true);

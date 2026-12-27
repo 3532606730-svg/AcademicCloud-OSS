@@ -338,6 +338,16 @@ export async function openLocalWorkstation(options: { databasePath: string; data
           member:async (id,library)=>id===accountId && await host.deviceEvidence?.(id,"library_scope",{libraryId:library})===library}),
         together:(id,wanted,work)=>pages.withPages(id,wanted,work),
         run:(id,source,library,page,read,onEmpty,textId)=>pages.withIndexed(id,source,library,page,read,onEmpty,textId)},
+      deviceCatalogueSummary: async (id,libraryId) => {
+        if (id !== accountId) throw new ResearchToolError("not_found_or_forbidden");
+        const value = await host.deviceEvidence?.(id,"catalogue_summary",{libraryId});
+        if (!value || typeof value !== "object") throw new ResearchToolError("context_unavailable");
+        if ("error" in value) {
+          if (value.error === "summary_unsupported") return undefined;
+          throw new ResearchToolError(value.error === "not_found" ? "not_found_or_forbidden" : "context_unavailable");
+        }
+        return value as import("../research-agent/contracts.js").Json;
+      },
       deviceCataloguePage: async (id,libraryId,cursor,limit) => {
         const page = id === accountId ? await host.deviceEvidence?.(id,"catalogue_page",{libraryId,cursor,limit}) as CatalogueDiscoveryPage | null : null;
         if (!page || !Array.isArray(page.entries) || page.entries.length > limit || !(page.nextCursor === null || typeof page.nextCursor === "string")) {

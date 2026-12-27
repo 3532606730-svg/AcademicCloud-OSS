@@ -14,6 +14,7 @@ const MAX_INVENTORY_PAGES = MAX_LISTED_TITLES / PAGE_SIZE;
 const INVENTORY_BYTES = 240 * 1024;
 const continuation = /^([a-f0-9]{64}):([0-9]|[1-4][0-9]|50):([A-Za-z0-9_-]{0,8000})$/u;
 export type CataloguePageReader = (accountId: string, libraryId: string, cursor: string | null, limit: number) => Promise<CatalogueDiscoveryPage>;
+export type CatalogueSummaryReader = (accountId: string, libraryId: string) => Promise<Json | undefined>;
 export const CATALOGUE_DISCOVERY_INSTRUCTION = `Call ${CATALOGUE_DISCOVERY_TOOL} once with {}. Core reads all pages and returns totals. Report the total and explain that this was a read-only check and no PDFs were catalogued. If the tool fails, report that the check could not finish. The browser shows the list.`;
 export const CATALOGUE_SELECTION_INSTRUCTION_ID = "catalogue_tool_selection_v1";
 export const CATALOGUE_SELECTION_INSTRUCTION = `Call ${CATALOGUE_DISCOVERY_TOOL} once with {}. Core displays the verified totals. This tool is read-only. Processing states describe availability only and do not establish why a PDF is uncatalogued. Do not infer a cause or suggest a required operation.`;
@@ -46,7 +47,7 @@ export function renderCatalogueSummary(value: Json): string {
 
 /** With listTitles the model also gets the list itself (title, OCR and index state), so it can work with the books rather than only the count. */
 export function createCatalogueDiscoveryTool(store: ResearchAgentStore, library: Pick<LibraryService, "discoverCatalogue">,
-  options: { listTitles?: boolean; scopedRecords?: boolean; readPage?: CataloguePageReader; explicitRecordsOnly?: boolean; paged?: boolean } = {}): RegisteredResearchTool {
+  options: { listTitles?: boolean; scopedRecords?: boolean; readPage?: CataloguePageReader; readSummary?: CatalogueSummaryReader; explicitRecordsOnly?: boolean; paged?: boolean } = {}): RegisteredResearchTool {
   const listTitles = options.listTitles === true;
   const scopedRecords = options.scopedRecords === true;
   const paged = scopedRecords && options.paged === true;
@@ -60,6 +61,15 @@ export function createCatalogueDiscoveryTool(store: ResearchAgentStore, library:
       return libraryId;
     });
     const includeTitles = listTitles && (!scopedRecords || (input as { records?: boolean }).records === true);
+    if (!includeTitles && options.readSummary) {
+      const summary = await options.readSummary(context.authenticatedAccountId, libraryId);
+      if (context.signal.aborted) throw new ResearchToolError("cancelled");
+      // Only an older server without the summary projection falls back to paged reads.
+      if (summary !== undefined) {
+        cataloguePublicSummary(summary);
+        return summary;
+      }
+    }
     const digest = createHash("sha256");
     const files = new Set<string>();
     const cursors = new Set<string>();
