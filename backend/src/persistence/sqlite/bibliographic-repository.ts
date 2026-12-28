@@ -15,7 +15,7 @@ import type {
   SaveBibliographicProfileInput,
   SetFieldAuthorityInput,
 } from "../../bibliography/repositories.js";
-import type { SqliteDatabase } from "./database.js";
+import { cachedPrepare, type SqliteDatabase } from "./database.js";
 import { fromDatabaseTimestamp, toDatabaseTimestamp } from "./records.js";
 
 interface ProfileRow {
@@ -196,7 +196,8 @@ export class SqliteBibliographicRepository implements BibliographicRepository {
       WHERE record_id = @recordId AND owner_domain_id = @ownerDomainId
         AND revision = @expectedRevision
     `);
-    this.#deleteContributors = database.prepare("DELETE FROM scholarly_bibliographic_contributors WHERE record_id = ? AND owner_domain_id = ?");
+    // Prefer the per-record key over scanning every byline in the domain.
+    this.#deleteContributors = database.prepare("DELETE FROM scholarly_bibliographic_contributors WHERE record_id = ? AND likely(owner_domain_id = ?)");
     this.#insertContributor = database.prepare(`
       INSERT INTO scholarly_bibliographic_contributors (
         id, record_id, owner_domain_id, position, label, role, role_label, authority_id
@@ -472,7 +473,12 @@ export class SqliteBibliographicRepository implements BibliographicRepository {
     if (input.expectedRevision === null) this.#insertProfile.run(parameters);
     else if (this.#updateProfile.run({ ...parameters, expectedRevision: input.expectedRevision }).changes !== 1) return null;
 
-    this.#deleteContributors.run(input.recordId, input.ownerDomainId);
+    // Foreign keys preclude existing children on first insert. A replacement
+    // must still remove contributors and source-edition fields omitted by the caller.
+    if (input.expectedRevision !== null) {
+      this.#deleteContributors.run(input.recordId, input.ownerDomainId);
+      this.#deleteSourceEdition.run(input.recordId, input.ownerDomainId);
+    }
     input.contributors.forEach((contributor, position) => this.#insertContributor.run({
       id: contributor.id!,
       recordId: input.recordId,
@@ -489,7 +495,6 @@ export class SqliteBibliographicRepository implements BibliographicRepository {
       }
     }
 
-    this.#deleteSourceEdition.run(input.recordId, input.ownerDomainId);
     if (Object.keys(input.sourceEdition).length > 0) this.#insertSourceEdition.run({
       recordId: input.recordId,
       ownerDomainId: input.ownerDomainId,
@@ -518,7 +523,7 @@ export class SqliteBibliographicRepository implements BibliographicRepository {
     }
     this.#deleteSourceEdition.run(recordId, ownerDomainId);
     this.#deleteContributors.run(recordId, ownerDomainId);
-    const result = this.#database.prepare("DELETE FROM scholarly_bibliographic_profiles WHERE record_id = ? AND owner_domain_id = ? AND revision = ?")
+    const result = cachedPrepare(this.#database)("DELETE FROM scholarly_bibliographic_profiles WHERE record_id = ? AND owner_domain_id = ? AND revision = ?")
       .run(recordId, ownerDomainId, revision);
     if (result.changes !== 1) throw new Error("catalogue_change_conflict");
   }

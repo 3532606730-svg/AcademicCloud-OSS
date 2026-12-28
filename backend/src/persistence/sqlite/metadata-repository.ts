@@ -17,7 +17,7 @@ import type {
   SaveMetadataInput,
   UpdateAuthorityInput,
 } from "../../metadata/repositories.js";
-import type { SqliteDatabase } from "./database.js";
+import { cachedPrepare, type SqliteDatabase } from "./database.js";
 import { fromDatabaseTimestamp, toDatabaseTimestamp } from "./records.js";
 
 interface MetadataRow {
@@ -429,12 +429,13 @@ export class SqliteCanonicalMetadataRepository implements CanonicalMetadataRepos
       this.#insertMetadata.run(parent);
     } else if (this.#updateMetadata.run({ ...parent, expectedRevision: input.expectedRevision }).changes !== 1) {
       return null;
+    } else {
+      // Child rows require a parent, so only a replacement needs to clear them.
+      this.#deleteAlternativeTitles.run(input.recordId, input.ownerDomainId);
+      this.#deleteIdentifiers.run(input.recordId, input.ownerDomainId);
+      this.#deleteTypeFields.run(input.recordId, input.ownerDomainId);
+      this.#deleteAuthorityLinks.run(input.recordId, input.ownerDomainId);
     }
-
-    this.#deleteAlternativeTitles.run(input.recordId, input.ownerDomainId);
-    this.#deleteIdentifiers.run(input.recordId, input.ownerDomainId);
-    this.#deleteTypeFields.run(input.recordId, input.ownerDomainId);
-    this.#deleteAuthorityLinks.run(input.recordId, input.ownerDomainId);
 
     input.alternativeTitles.forEach((title, position) => this.#insertAlternativeTitle.run({
       recordId: input.recordId,
@@ -482,7 +483,7 @@ export class SqliteCanonicalMetadataRepository implements CanonicalMetadataRepos
     this.#deleteIdentifiers.run(recordId, ownerDomainId);
     this.#deleteTypeFields.run(recordId, ownerDomainId);
     this.#deleteAuthorityLinks.run(recordId, ownerDomainId);
-    const result = this.database.prepare("DELETE FROM scholarly_record_metadata WHERE record_id = ? AND owner_domain_id = ? AND revision = ?")
+    const result = cachedPrepare(this.database)("DELETE FROM scholarly_record_metadata WHERE record_id = ? AND owner_domain_id = ? AND revision = ?")
       .run(recordId, ownerDomainId, revision);
     if (result.changes !== 1) throw new Error("catalogue_change_conflict");
   }

@@ -71,13 +71,18 @@ export class SqliteAuditRepository implements AuditRepository {
     this.#listBefore = database.prepare<[number, number], AuditRow>(`
       SELECT ${columns} ${from} WHERE events.id < ? ORDER BY events.id DESC LIMIT ?
     `);
-    this.#prune = database.prepare<[number]>(`
+    // Appending normally displaces zero or one row. SQLite can count the
+    // b-tree without decoding every event. A restored oversize log still
+    // uses the exact Nth newest ID, even when there are gaps in the sequence.
+    this.#prune = database.prepare<{ keep: number }>(`
       DELETE FROM governance_audit_events
-      WHERE id < COALESCE((
-        SELECT MIN(id) FROM (
-          SELECT id FROM governance_audit_events ORDER BY id DESC LIMIT ?
-        )
-      ), 0)
+      WHERE id <= (
+        SELECT CASE
+          WHEN n <= @keep THEN NULL
+          WHEN n = @keep + 1 THEN (SELECT min(id) FROM governance_audit_events)
+          ELSE (SELECT id FROM governance_audit_events ORDER BY id DESC LIMIT 1 OFFSET @keep)
+        END FROM (SELECT count(*) AS n FROM governance_audit_events)
+      )
     `);
   }
 
@@ -92,7 +97,7 @@ export class SqliteAuditRepository implements AuditRepository {
       reason: event.reason,
     });
     const id = Number(result.lastInsertRowid);
-    this.#prune.run(AUDIT_MAX_RETAINED_ROWS);
+    this.#prune.run({ keep: AUDIT_MAX_RETAINED_ROWS });
     return toAuditEvent(this.#findById.get(id)!);
   }
 

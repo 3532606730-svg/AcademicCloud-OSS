@@ -2,7 +2,7 @@ import type { DerivedComputeErrorCode, DerivedComputeJobKind, DerivedComputeJobS
 
 import type { DerivedJobOrigin, DerivedJobPriority, DerivedJobRecord, NewDerivedJob } from "../../jobs/job.js";
 import type { DerivedJobRepository } from "../../jobs/repositories.js";
-import type { SqliteDatabase } from "./database.js";
+import { cachedPrepare, type SqliteDatabase } from "./database.js";
 
 interface JobRow {
   id: string;
@@ -168,7 +168,7 @@ export class SqliteDerivedJobRepository implements DerivedJobRepository {
   stopQueuedCatalogue(actorId: string, libraryId: string, resourceId: string, inputVersion: string, now: Date): number {
     // Record a separate stop, not a compute failure. A worker that already
     // claimed its lease must finish independently of the catalogue write.
-    return this.database.prepare(`
+    return cachedPrepare(this.database)(`
       UPDATE derived_compute_jobs
       SET catalogue_stopped_at = ?, updated_at = ?
       WHERE kind = 'metadata_suggestion' AND scope_id = ? AND resource_id = ?

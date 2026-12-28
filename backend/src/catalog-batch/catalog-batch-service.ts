@@ -334,7 +334,7 @@ export class CatalogBatchService {
     const batchId = this.#createId();
     const plans = this.#persistence.runInTransaction(repositories => {
       const library = this.#requireOwnerManager(actor, libraryId, repositories);
-      return selected.map(({resourceId, artifactId, artifactVersionId, sourceId}) => {
+      const review = ({resourceId, artifactId, artifactVersionId, sourceId}: SelectedHolding) => {
         const holding = repositories.libraries.findHoldingByFile(libraryId, resourceId);
         const file = holding && repositories.files.findByDomainId(library.ownerDomainId, resourceId);
         if (!holding || file?.state !== "active" || file.mediaType?.toLowerCase() !== PDF_MEDIA_TYPE) throw new CatalogBatchError("not_found");
@@ -360,8 +360,8 @@ export class CatalogBatchService {
           bibliographic: patchBibliography({ set, clear: [], filenameStyle: "preserve_original" }),
           evidence: { origin: "library", executionState: "ready", state: "unverified", pages, notes: null, warnings: proposal.warnings },
         };
-        const plan = this.#planItem(actor, libraryId, { batchId }, result, repositories,
-          { sourceIdentity, currentFilename: file.displayName, pageCount: run.window.pageCount });
+        const plan = this.#planItem(library, { batchId }, result, repositories,
+          { sourceIdentity, currentFilename: file.displayName, pageCount: run.window.pageCount }, { holding, file });
         plan.suggestion = { runId: run.id, sourceId, status: run.status };
         for (const field of plan.public.fields) {
           const key = field.field === "materialType" ? "materialClass" : field.field;
@@ -369,6 +369,32 @@ export class CatalogBatchService {
           if (citations.length) field.sourcePages = [...new Set(citations.flatMap(entry => entry.sourcePageIndex === null ? [] : [entry.sourcePageIndex]))];
         }
         return plan;
+      };
+      return selected.map((entry, index): PlannedItem => {
+        try { return review(entry); }
+        catch (error) {
+          // The client accounts for every selected ID. Keep a non-writable
+          // placeholder without disclosing any facts about inaccessible files.
+          const stale = error instanceof CatalogBatchError && error.code === "stale";
+          const unavailable = error instanceof CatalogBatchError && error.code === "not_found";
+          if (selected.length === 1 || !(stale || unavailable || error instanceof CatalogContractError)) throw error;
+          const { resourceId } = entry;
+          const notes = stale ? "文献版本或编目建议已变化，请刷新后重新核对这一项。"
+            : unavailable ? "目前无法读取这份 PDF，请检查资料范围和访问权限。"
+            : "这条建议的字段格式不完整，请核对后单独处理。";
+          return {
+            public: {
+              resourceId, currentFilename: "#" + (index + 1), proposedFilename: null, canonicalTitle: null,
+              responsibility: null, year: null, materialClass: null, disposition: "unknown", confidence: 0,
+              notes, identityMatch: false, collisionStatus: "none", renameStatus: "no_rename",
+              metadataChanges: [], warnings: [], category: stale ? "stale" : "unknown",
+              previewVersion: createHash("sha256").update(canonicalCatalogJson([batchId, resourceId, "unavailable"])).digest("base64url"),
+              fields: [], evidence: { origin: "library", executionState: "unknown", state: "insufficient", pages: [], notes: null },
+              requiresAcknowledgement: { humanConflict: false, clear: false, evidence: true },
+            },
+            library, holding: null, file: null, currentMetadata: null, currentBibliography: null, nextMetadata: null, nextBibliography: null,
+          };
+        }
       });
     });
     return this.#storePlan(actor, libraryId, batchId, sha256(canonicalCatalogJson(plans.map(item => item.public.previewVersion))), plans);
@@ -412,9 +438,10 @@ export class CatalogBatchService {
           skipped.push({ row, reason: "stale" });
           continue;
         }
+        const authorities = repositories.bibliography.listFieldAuthorities(domain, holding.recordId);
         if (repositories.metadata.findMetadata(domain, holding.recordId) ||
           repositories.bibliography.findProfile(domain, holding.recordId) ||
-          repositories.bibliography.listFieldAuthorities(domain, holding.recordId).some(field => field.source === "human")) {
+          authorities.some(field => field.source === "human")) {
           skipped.push({ row, reason: "recorded" });
           continue;
         }
@@ -435,10 +462,11 @@ export class CatalogBatchService {
           continue;
         }
         const sourceIdentity = catalogSourceIdentity(file);
-        const plan = this.#planItem(actor, libraryId, { batchId }, {
+        const plan = this.#planItem(library, { batchId }, {
           resourceId, sourceIdentity, disposition: "review", confidence: 0,
           notes: [entry.originalIssue, entry.reviewNote].filter(Boolean).join(" · ") || null, bibliographic,
-        }, repositories, { sourceIdentity, currentFilename: filename, pageCount: null }, entry);
+        }, repositories, { sourceIdentity, currentFilename: filename, pageCount: null },
+          { holding, file, unrecorded: { row: entry, authorities } });
         if (plan.public.category !== "review") {
           skipped.push({ row, reason: "invalid" });
           continue;
@@ -661,13 +689,9 @@ export class CatalogBatchService {
     const restore = (resourceId: string) => this.#persistence.runInTransaction(transaction =>
       this.#undoItem(actor, libraryId, batchId, resourceId, transaction));
     const conflict = (resourceId: string): CatalogUndoResult => ({ resourceId, displayName: null, status: "conflict" });
-    const results = this.#plans.get(batchId)?.table
-      ? this.#commitGroups(ids, restore, conflict)
-      : ids.map(resourceId => {
-        try { return restore(resourceId); }
-        catch { return conflict(resourceId); }
-      });
-    return [...stopped,...results];
+    // Undo uses durable history, not an expiring preview. Keep grouped commits
+    // after restart or eviction, with the same per-row checks and fallback.
+    return [...stopped, ...this.#commitGroups(ids, restore, conflict)];
   }
 
   #undoItem(actor: AuthenticatedAccount, libraryId: string, batchId: string, resourceId: string, repositories: RepositorySet): CatalogUndoResult {
@@ -742,9 +766,9 @@ export class CatalogBatchService {
   }
 
   #previewInRepositories(actor: AuthenticatedAccount, libraryId: string, document: CatalogResultsDocument, repositories: RepositorySet): PlannedItem[] {
-    this.#requireOwnerManager(actor, libraryId, repositories);
+    const library = this.#requireOwnerManager(actor, libraryId, repositories);
     const manifests = new Map(document.sourceManifest.resources.map((entry) => [entry.resourceId, entry]));
-    const plans = document.results.map((result) => this.#planItem(actor, libraryId, document, result, repositories, manifests.get(result.resourceId)!));
+    const plans = document.results.map((result) => this.#planItem(library, document, result, repositories, manifests.get(result.resourceId)!));
     const targets = new Map<string, PlannedItem[]>();
     for (const plan of plans) {
       const filename = plan.public.proposedFilename;
@@ -771,16 +795,17 @@ export class CatalogBatchService {
     return plans;
   }
 
+  // The caller authorizes the library and reads any supplied facts in the
+  // same transaction. Apply always checks a fresh snapshot before writing.
   #planItem(
-    actor: AuthenticatedAccount,
-    libraryId: string,
+    library: Library,
     document: Pick<CatalogResultsDocument, "batchId">,
     result: ImportedCatalogResult,
     repositories: RepositorySet,
     manifestResource: Pick<CatalogBatchManifest["resources"][number], "currentFilename" | "sourceIdentity" | "pageCount">,
-    table?: CatalogTableRow,
+    checked?: { holding: LibraryHolding; file: StoredFile; unrecorded?: { row: CatalogTableRow; authorities: BibliographicFieldAuthority[] } },
   ): PlannedItem {
-    const library = this.#requireOwnerManager(actor, libraryId, repositories);
+    const table = checked?.unrecorded?.row;
     const evidence = result.evidence ?? { executionState: "unknown" as const, state: "unverified" as const, pages: [], notes: result.notes };
     if (manifestResource.pageCount === null) {
       evidence.state = evidence.executionState === "failed" ? "failed" : "insufficient";
@@ -789,13 +814,14 @@ export class CatalogBatchService {
       fields: [] as CatalogFieldDiff[], evidence,
       requiresAcknowledgement: { humanConflict: false, clear: false, evidence: true },
     };
-    const holding = repositories.libraries.findHoldingByFile(libraryId, result.resourceId);
-    const file = holding ? repositories.files.findByDomainId(library.ownerDomainId, result.resourceId) : null;
-    const identityMatch = Boolean(file && file.state === "active"
-      && sameCatalogSourceIdentity(manifestResource.sourceIdentity, catalogSourceIdentity(file))
-      && sameCatalogSourceIdentity(result.sourceIdentity, catalogSourceIdentity(file)));
+    const holding = checked?.holding ?? repositories.libraries.findHoldingByFile(library.id, result.resourceId);
+    const file = checked?.file ?? (holding ? repositories.files.findByDomainId(library.ownerDomainId, result.resourceId) : null);
+    const identity = file && catalogSourceIdentity(file);
+    const identityMatch = Boolean(identity && file?.state === "active"
+      && sameCatalogSourceIdentity(manifestResource.sourceIdentity, identity)
+      && sameCatalogSourceIdentity(result.sourceIdentity, identity));
     const currentFilename = file?.displayName ?? manifestResource.currentFilename;
-    if (!identityMatch || !file || !holding) {
+    if (!identityMatch || !identity || !file || !holding) {
       const previewVersion = createHash("sha256").update(canonicalCatalogJson([document.batchId, result.resourceId, "stale"])).digest("base64url");
       return {
         public: {
@@ -809,13 +835,13 @@ export class CatalogBatchService {
         library, holding, file, currentMetadata: null, currentBibliography: null, nextMetadata: null, nextBibliography: null,
       };
     }
-    const currentMetadata = repositories.metadata.findMetadata(library.ownerDomainId, holding.recordId);
-    const currentBibliography = repositories.bibliography.findProfile(library.ownerDomainId, holding.recordId);
-    const authorities = repositories.bibliography.listFieldAuthorities(library.ownerDomainId, holding.recordId);
+    const currentMetadata = table ? null : repositories.metadata.findMetadata(library.ownerDomainId, holding.recordId);
+    const currentBibliography = table ? null : repositories.bibliography.findProfile(library.ownerDomainId, holding.recordId);
+    const authorities = checked?.unrecorded?.authorities ?? repositories.bibliography.listFieldAuthorities(library.ownerDomainId, holding.recordId);
     const snapshotVersion = catalogSnapshotVersion(holding, file, currentMetadata, currentBibliography, authorities);
     const internalExclusion = findCatalogInternalSourceExclusion(
       result.resourceId,
-      catalogSourceIdentity(file),
+      identity,
       this.#excludedCatalogSources,
     );
     if (internalExclusion) {
@@ -823,7 +849,7 @@ export class CatalogBatchService {
         document.batchId,
         result.resourceId,
         internalExclusion.reason,
-        catalogSourceIdentity(file),
+        identity,
       ])).digest("base64url");
       return {
         public: {
