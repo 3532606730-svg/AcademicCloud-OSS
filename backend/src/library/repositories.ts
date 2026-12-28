@@ -1,4 +1,5 @@
 import type {
+  CatalogueDiscoveryFilter,
   Library,
   LibraryHolding,
   LibraryHoldingSort,
@@ -44,6 +45,12 @@ export interface LibraryRepository {
   listHoldingsSorted(
     libraryId: string,
     sort: LibraryHoldingSort,
+    after: { primary: string; secondary: string; fileId: string } | null,
+    limit: number,
+  ): LibraryHolding[];
+  listCataloguePage(
+    libraryId: string,
+    filter: CatalogueDiscoveryFilter,
     after: { primary: string; secondary: string; fileId: string } | null,
     limit: number,
   ): LibraryHolding[];

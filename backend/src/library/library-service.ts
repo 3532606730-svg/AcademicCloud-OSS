@@ -13,6 +13,7 @@ import type { Persistence, RepositorySet } from "../persistence/contracts.js";
 import { recordAuditEvent, tryRecordAuditAttempt } from "../audit/audit-service.js";
 import type { AuditEventKind, AuditReasonCode } from "../audit/audit-event.js";
 import type {
+  CatalogueDiscoveryFilter,
   Library,
   LibraryHolding,
   LibraryHoldingSort,
@@ -40,7 +41,7 @@ import {
 import { pinyinSortKey } from "./pinyin.js";
 import { catalogueSortKey, isCatalogueSort } from "./catalogue-sort.js";
 
-export type CatalogueDiscoveryFilter = "all" | "uncatalogued" | "incomplete";
+export type { CatalogueDiscoveryFilter } from "./library.js";
 export interface CatalogueDiscoveryPage {
   canQueue?: boolean;
   entries: Array<{ holding: LibraryHoldingView; sourceId: string | null;
@@ -617,6 +618,17 @@ export class LibraryService {
     cursor: string | null,
     limit = 50,
   ): { holdings: LibraryHoldingView[]; nextCursor: string | null; canQueue: boolean } {
+    return this.#holdingPage(accountId, libraryId, sort, cursor, limit);
+  }
+
+  #holdingPage(
+    accountId: string,
+    libraryId: string,
+    sort: unknown,
+    cursor: string | null,
+    limit: number,
+    filter?: CatalogueDiscoveryFilter,
+  ) {
     if (!isLibraryHoldingSort(sort)) throw new HoldingSortError("invalid_sort");
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new LibraryError("invalid_input");
     let after: HoldingSortCursor | null = null;
@@ -626,7 +638,9 @@ export class LibraryService {
     }
     return this.#persistence.runInTransaction((repositories) => {
       const {library, canCatalogue} = this.#requireAccess(accountId,libraryId,repositories);
-      const page = repositories.libraries.listHoldingsSorted(library.id, sort, after, limit + 1);
+      const page = filter === undefined
+        ? repositories.libraries.listHoldingsSorted(library.id, sort, after, limit + 1)
+        : repositories.libraries.listCataloguePage(library.id, filter, after, limit + 1);
       const hasMore = page.length > limit;
       const visible = page.slice(0, limit);
       const projected = projectLibraryHoldings(library.ownerDomainId, visible, repositories).map((item) => item.holding);
@@ -664,15 +678,12 @@ export class LibraryService {
     });
   }
 
-  /** One read-only ruleset for Batch Cataloguing and the Agent. The existing
-   * holding cursor advances across all holdings, including nonmatching pages. */
+  /** Batch cataloguing and the Agent page through matching PDFs only. */
   discoverCatalogue(accountId: string, libraryId: string, filter: CatalogueDiscoveryFilter, cursor: string | null, limit: number): CatalogueDiscoveryPage {
     if (filter !== "all" && filter !== "uncatalogued" && filter !== "incomplete") throw new LibraryError("invalid_input");
     return this.#persistence.runInTransaction((repositories) => {
-      const page = this.listHoldingsSorted(accountId, libraryId, "newest", cursor, limit);
-      const candidates = page.holdings.filter(holding => holding.file.mediaType?.toLowerCase() === "application/pdf")
-        .map(holding => ({holding, catalogue: catalogueCompleteness(holding)}))
-        .filter(row => filter === "all" || row.catalogue === filter);
+      const page = this.#holdingPage(accountId, libraryId, "newest", cursor, limit, filter);
+      const candidates = page.holdings.map(holding => ({holding, catalogue: catalogueCompleteness(holding)}));
       const processing = new Map(repositories.libraries.catalogueProcessing(libraryId, accountId, candidates.map(row => row.holding.file.id))
         .map(row => [row.fileId, row]));
       const entries: CatalogueDiscoveryPage["entries"] = candidates.map(row => {

@@ -9,6 +9,7 @@ import { librarySearchSql, librarySearchParameters } from "./library-search-quer
 import { catalogueSortExpression } from "./library-catalogue-sort.js";
 import { CATALOGUE_SORTS, catalogueSortKey, isCatalogueSort } from "../../library/catalogue-sort.js";
 import type {
+  CatalogueDiscoveryFilter,
   Library,
   LibraryHolding,
   LibraryHoldingSort,
@@ -18,6 +19,7 @@ import type {
   NewLibrary,
   NewLibraryMembership,
 } from "../../library/library.js";
+import { catalogueCompleteness } from "../../library/holding-view.js";
 import { pinyinSortKey } from "../../library/pinyin.js";
 import type { StoredFileState } from "../../drive/file.js";
 import type { ScholarlyAttachmentState } from "../../research/record.js";
@@ -257,6 +259,9 @@ interface SortedAfterParameters {
 type SortedStatement = BetterSqlite3.Statement<SortedAfterParameters, HoldingRow>;
 interface SortedStatements {first: SortedStatement; after: SortedStatement}
 
+const chronologicalProfiles = `${CHRONOLOGICAL_HOLDINGS}
+      LEFT JOIN scholarly_bibliographic_profiles profile ON profile.record_id=scholarly_records.id
+        AND profile.owner_domain_id=libraries.owner_domain_id`;
 const timeOrder = ["scholarly_artifacts.created_at", "scholarly_artifacts.id", "files.id"];
 function sortedAfterClause(direction: "asc" | "desc", terms: string[]): string {
   const compare = direction === "asc" ? ">" : "<";
@@ -316,6 +321,8 @@ export class SqliteLibraryRepository implements LibraryRepository {
     database.function("search_exact_rank", { deterministic: true },
       (query: string, title: string | null, filename: string, filters: string | null) =>
         exactSearchRank(query, title, filename, filters ? JSON.parse(filters).exact : null));
+    database.function("catalogue_completeness", { deterministic: true },
+      (canonicalTitle: string | null, materialClass: string | null) => catalogueCompleteness({canonicalTitle, materialClass}));
     database.function("catalogue_label", { deterministic: true }, (value: string) => value.normalize("NFC").trim() || null);
     database.function("catalogue_sort_key", { deterministic: true }, (sort: string, author: string | null, date: string | null, materialClass: string | null) => {
       if (!isCatalogueSort(sort)) throw new TypeError("invalid catalogue sort");
@@ -641,15 +648,32 @@ export class SqliteLibraryRepository implements LibraryRepository {
   }
 
   // Import only compares catalogue identity. Avoid hydrating authors, notes and OCR/index state.
+  listCataloguePage(
+    libraryId: string,
+    filter: CatalogueDiscoveryFilter,
+    after: { primary: string; secondary: string; fileId: string } | null,
+    limit: number,
+  ): LibraryHolding[] {
+    // Apply the shared status rule before LIMIT. Otherwise a sparse list can
+    // cost dozens of empty network reads before the first matching file.
+    return this.database.prepare<SortedAfterParameters & {filter: CatalogueDiscoveryFilter}, HoldingRow>(`
+      SELECT ${holdingColumns}
+      ${chronologicalProfiles}
+      WHERE libraries.id = @libraryId AND files.media_type = 'application/pdf' COLLATE NOCASE
+        AND (@filter = 'all' OR catalogue_completeness(scholarly_record_metadata.canonical_title, profile.material_class) = @filter)
+        ${after ? sortedAfterClause("desc", timeOrder) : ""}
+      ORDER BY scholarly_artifacts.created_at DESC, scholarly_artifacts.id DESC, files.id DESC LIMIT @limit
+    `).all({libraryId, filter, afterPrimary: after?.primary ?? null, afterSecondary: after?.secondary ?? null,
+      afterFileId: after?.fileId || null, limit}).map(toHolding);
+  }
+
   catalogueMatchRows(libraryId: string, after: { primary: string; secondary: string; fileId: string } | null, limit: number) {
     return this.database.prepare<SortedAfterParameters, CatalogueMatchRow>(`
       SELECT files.id, files.display_name AS displayName, files.size_bytes AS sizeBytes, files.media_type AS mediaType,
         scholarly_artifacts.id AS artifactId, scholarly_artifacts.created_at AS createdAt,
         scholarly_artifact_versions.id AS versionId, current.source_id AS sourceId,
         scholarly_record_metadata.canonical_title AS canonicalTitle, profile.material_class AS materialClass
-      ${CHRONOLOGICAL_HOLDINGS}
-      LEFT JOIN scholarly_bibliographic_profiles profile ON profile.record_id=scholarly_records.id
-        AND profile.owner_domain_id=libraries.owner_domain_id
+      ${chronologicalProfiles}
       LEFT JOIN document_current_sources current ON current.file_id=files.id
       WHERE libraries.id=@libraryId AND files.media_type='application/pdf' COLLATE NOCASE
         ${after ? sortedAfterClause("desc",timeOrder) : ""}

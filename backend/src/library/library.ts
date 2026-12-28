@@ -1,6 +1,8 @@
 export const LIBRARY_ROLES = ["manager", "member"] as const;
 export type LibraryRole = (typeof LIBRARY_ROLES)[number];
 
+export type CatalogueDiscoveryFilter = "all" | "uncatalogued" | "incomplete";
+
 export type LibraryHoldingSort =
   | "newest"
   | "oldest"
