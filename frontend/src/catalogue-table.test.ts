@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import type { LibraryHolding } from "./api.ts";
+import { DriveClient, type LibraryHolding } from "./api.ts";
 import { matchCatalogueTable } from "./catalogue-table.ts";
 import { zipStore } from "./ocr-xml-export.ts";
 
@@ -58,4 +58,25 @@ it("keeps a partial citation but never drops an unreadable identity check", asyn
   expect(rows[0]).toMatchObject({title:"甲",journal:"期刊",reviewNote:expect.stringContaining("年")});
   expect(rows[0]?.year).toBeUndefined();
   expect(notes[1]).toMatch(/第 3 行.*字节数/);
+});
+
+it("uses a narrow catalogue page for matching, falling back only on a legacy query rejection",async()=>{
+  const paths:string[]=[];
+  let status=200;
+  const client=new DriveClient({fetcher:async(url,init)=>{
+    paths.push(String(url));
+    expect(init?.cache).toEqual("no-store");
+    if (status!==200 && String(url).includes("table=1")) return Response.json({error:"invalid_input"},{status});
+    return Response.json({entries:[],nextCursor:null});
+  }});
+  await client.catalogueMatchPage("library",null);
+  expect(paths).toHaveLength(1);
+  expect(paths[0]).toContain("table=1");
+  status=400;
+  await client.catalogueMatchPage("library","abc");
+  expect(paths).toHaveLength(3);
+  expect(paths[2]).toContain("limit=100&cursor=abc");
+  status=403;
+  await expect(client.catalogueMatchPage("library","def")).rejects.toMatchObject({status:403});
+  expect(paths).toHaveLength(4);
 });

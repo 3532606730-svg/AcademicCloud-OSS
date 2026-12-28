@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { AcademicCloudApi, LibraryHolding, MaterialType } from "./api.ts";
+import { ApiError, type AcademicCloudApi, type CatalogueMatchPage, type CatalogueMatchHolding, type LibraryHolding, type MaterialType } from "./api.ts";
 import type { CatalogTableRow } from "../../backend/src/contracts/catalogue.ts";
 import { hasCatalogueHeader, matchCatalogueTable, type ExtractedTable } from "./catalogue-table.ts";
 import type { SelectedHolding } from "../../backend/src/drive/document-source.ts";
@@ -70,8 +70,7 @@ export function CatalogueTableImport({api, libraryId, selected, zh, busy, onBusy
     catch (error) {
       if (!controller.signal.aborted) setPhase("failed");
       if (!controller.signal.aborted) setStatus(describeError(error, zh ? "zh-CN" : "en") +
-        t(" 请重试。已写入的条目可在编目变更记录中核对，重试会跳过已有记录。",
-          " Retry to continue. Check saved entries in history. Existing records are skipped."));
+        t(" 已写入的题录会保留，重新核对时自动跳过。", " Retry to continue. Existing records are skipped."));
     } finally {
       if (pending.current === controller) { pending.current = null; onBusy(false); }
     }
@@ -81,13 +80,14 @@ export function CatalogueTableImport({api, libraryId, selected, zh, busy, onBusy
     if (attachment) onPreview?.(attachment, undefined);
     setPhase("matching");
     setRows([]); setNotes([]); setPage(0); setExcluded(new Set()); setFallback("");
-    const files = new Map<string, LibraryHolding>();
+    const files = new Map<string, CatalogueMatchHolding>();
     const scope = selected && new Map(selected.map(item => ["file" in item ? item.file.id : item.resourceId, item]));
     let cursor: string | null = null;
     const seen = new Set<string>();
     do {
       setStatus(t("正在核对未编目 PDF", "Checking uncatalogued PDFs") + " · " + files.size);
-      const result = await api.discoverLibraryCatalogue!(libraryId, "uncatalogued", cursor, signal, 100);
+      const result: CatalogueMatchPage = api.catalogueMatchPage ? await api.catalogueMatchPage(libraryId, cursor, signal) :
+        await api.discoverLibraryCatalogue!(libraryId, "uncatalogued", cursor, signal, 100);
       signal.throwIfAborted();
       for (const {holding, sourceId} of result.entries) {
         const original = scope?.get(holding.file.id);
@@ -123,37 +123,53 @@ export function CatalogueTableImport({api, libraryId, selected, zh, busy, onBusy
       invalid: t("请检查题名、日期和其他字段", "Check title, date and other fields"),
     };
     try {
-      for (let start = 0; start < ready.length; start += 500) {
+      let batchSize = 500;
+      for (let start = 0; start < ready.length;) {
         signal.throwIfAborted();
-        const part = ready.slice(start, start + 500);
+        const part = ready.slice(start, start + batchSize);
         setStatus(t("已写入 ", "Saved ") + saved + " / " + ready.length);
-        const {preview, skipped} = await api.previewCatalogueTable!(libraryId, part, signal);
-        signal.throwIfAborted();
-        const messages = skipped.map(item => "#" + item.row + " · " + reasons[item.reason]);
-        const targets = new Map(part.map(row => [row.resourceId, row]));
-        if (preview) {
-          const selections = preview.items.flatMap(item => {
-            const row = targets.get(item.resourceId);
-            if (!row || row.filename !== item.currentFilename || item.category !== "review" || !item.identityMatch ||
-              item.proposedFilename || item.requiresAcknowledgement.clear || item.requiresAcknowledgement.humanConflict ||
-              item.canonicalTitle !== row.title.normalize("NFC")) {
-              messages.push(item.currentFilename + t(" · 预览发生变化，未写入", " · Preview changed, skipped"));
-              return [];
-            }
-            return [{resourceId:item.resourceId, previewVersion:item.previewVersion, acknowledgeEvidence:true as const}];
-          });
-          if (selections.length) {
-            const {results} = await api.applyCatalogBatchResults!(libraryId, preview.planId, selections);
-            signal.throwIfAborted();
-            for (const item of results) {
-              if (item.status === "applied" || item.status === "unchanged") {
-                completed.add(item.resourceId);
-                if (item.status === "applied") saved++;
-              } else messages.push(targets.get(item.resourceId)?.filename + t(" · 未写入，请重新核对文件和权限", " · Check file and permissions"));
+        // Only a definite body-size rejection can be retried with a smaller request.
+        // A lost response to a write may mean it already committed. Recheck instead.
+        try {
+          const {preview, skipped} = await api.previewCatalogueTable!(libraryId, part, signal);
+          signal.throwIfAborted();
+          const messages = skipped.map(item => "#" + item.row + " · " + reasons[item.reason]);
+          const targets = new Map(part.map(row => [row.resourceId, row]));
+          if (preview) {
+            const selections = preview.items.flatMap(item => {
+              const row = targets.get(item.resourceId);
+              if (!row || row.filename !== item.currentFilename || item.category !== "review" || !item.identityMatch ||
+                (item.proposedFilename != null && item.proposedFilename !== item.currentFilename) || item.requiresAcknowledgement.clear || item.requiresAcknowledgement.humanConflict ||
+                item.canonicalTitle !== row.title.normalize("NFC")) {
+                messages.push(item.currentFilename + t(" · 预览发生变化，未写入", " · Preview changed, skipped"));
+                return [];
+              }
+              return [{resourceId:item.resourceId, previewVersion:item.previewVersion, acknowledgeEvidence:true as const}];
+            });
+            if (selections.length) {
+              const {results} = await api.applyCatalogBatchResults!(libraryId, preview.planId, selections);
+              signal.throwIfAborted();
+              for (const item of results) {
+                if (item.status === "applied" || item.status === "unchanged") {
+                  completed.add(item.resourceId);
+                  if (item.status === "applied") saved++;
+                } else messages.push(targets.get(item.resourceId)?.filename + t(" · 未写入，请重新核对文件和权限", " · Check file and permissions"));
+              }
             }
           }
+          start += part.length;
+          setNotes(prev => [...prev, ...messages]);
+        } catch (error) {
+          if (signal.aborted || !(error instanceof ApiError) || error.status !== 413) throw error;
+          if (part.length > 1) {
+            batchSize = Math.ceil(part.length / 2);
+            continue;
+          }
+          const row = part[0]!;
+          setNotes(prev=>[...prev, row.filename + t(" · 单条题录仍超过服务器接收上限。请缩短过长字段或联系管理员。",
+            " · Even one record exceeds the server limit. Shorten long fields or contact the administrator.")]);
+          start++;
         }
-        setNotes(prev => [...prev, ...messages]);
         setRows(prev => prev.filter(item => !completed.has(item.resourceId)));
         setPage(0);
       }

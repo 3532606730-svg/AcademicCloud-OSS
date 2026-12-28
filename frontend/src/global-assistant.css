@@ -147,6 +147,15 @@ body:has(.pdf-reader__more-popover) .ga-launcher { visibility: hidden; }
   border-color: var(--theme-text-muted);
   box-shadow: 0 0 0 1px var(--theme-border);
 }
+.ga-access { flex:none; font-size:12px; }
+.ga-access > summary { cursor:pointer; list-style:none; }
+.ga-access > summary::-webkit-details-marker { display:none; }
+.ga-access .ga-skills-popover { padding:10px; gap:6px; overflow-wrap:anywhere; max-height:min(320px,55dvh); }
+.ga-access .ga-skills-popover button { white-space:normal; }
+.ga-access .ga-skills-popover button[aria-pressed="true"] { background:var(--wb-accent-soft); color:var(--wb-accent-ink); }
+.ga-access small { display:block; font-size:12px; line-height:1.5; color:var(--wb-text-2); }
+.ga-attachment-once { display:flex; gap:6px; align-items:center; }
+.ga-attachment-once span { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }
 .ga-skills-menu {
   position: static;
   flex: 0 0 auto;

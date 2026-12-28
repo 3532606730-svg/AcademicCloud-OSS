@@ -1,4 +1,4 @@
-import type { CatalogTableRow, CatalogTablePreview } from "../../backend/src/contracts/catalogue.ts";
+import type { CatalogTableRow, CatalogTableCheck } from "../../backend/src/contracts/catalogue.ts";
 import { WORKSTATION_PROTOCOL_HEADER, type RecycledAttachment } from "../../backend/src/contracts/errors.ts";
 import type { SelectedHolding } from "../../backend/src/drive/document-source.ts";
 import { createJsonWriter, jsonRequest } from "./api-request.ts";
@@ -495,6 +495,13 @@ export interface LibraryHoldingsPage {
 export type { CataloguingQueueResult } from "../../backend/src/suggestions/suggestion-service.ts";
 import type { CataloguingQueueResult } from "../../backend/src/suggestions/suggestion-service.ts";
 import type { LibraryTextBatch } from "../../backend/src/retrieval/library-text-processing.ts";
+export type CatalogueMatchHolding = Pick<LibraryHolding, "artifactId" | "versionId" | "sourceId"> & {
+  file: Pick<LibraryHolding["file"], "id" | "displayName" | "mediaType" | "sizeBytes">;
+};
+export interface CatalogueMatchPage {
+  entries: Array<{ holding: CatalogueMatchHolding; sourceId: string | null }>;
+  nextCursor: string | null;
+}
 export interface CatalogueDiscoveryPage {
   canQueue?: boolean;
   entries: Array<{ holding: LibraryHolding; sourceId: string | null;
@@ -936,6 +943,7 @@ export interface AcademicCloudApi {
   removeLibraryMember(libraryId: string, accountId: string): Promise<void>;
   listLibraryHoldings(libraryId: string, signal?: AbortSignal): Promise<LibraryHolding[]>;
   listLibraryHoldingsSorted?(libraryId: string, sort: LibraryHoldingSort, cursor: string | null, signal?: AbortSignal): Promise<LibraryHoldingsPage>;
+  catalogueMatchPage?(libraryId: string, cursor: string | null, signal?: AbortSignal): Promise<CatalogueMatchPage>;
   discoverLibraryCatalogue?(libraryId: string, filter: "all" | "uncatalogued" | "incomplete", cursor: string | null, signal?: AbortSignal, limit?: number): Promise<CatalogueDiscoveryPage>;
   previewLibraryBatchNaming?(libraryId: string, fileIds: string[], signal?: AbortSignal): Promise<BatchNamingPreview>;
   applyLibraryBatchNaming?(libraryId: string, items: BatchNamingItemInput[]): Promise<{ results: BatchNamingResultItem[] }>;
@@ -943,7 +951,7 @@ export interface AcademicCloudApi {
   catalogBatchHistory?(libraryId: string, cursor?: number, signal?: AbortSignal): Promise<CatalogBatchHistoryPage>;
   catalogBatchHistoryRows?(libraryId: string, batchId: string, signal?: AbortSignal): Promise<{ items: CatalogBatchHistoryRow[] }>;
   undoCatalogBatch?(libraryId: string, batchId: string): Promise<{ results: CatalogUndoResult[] }>;
-  previewCatalogueTable?(libraryId: string, rows: CatalogTableRow[], signal?: AbortSignal): Promise<CatalogTablePreview>;
+  previewCatalogueTable?(libraryId: string, rows: CatalogTableRow[], signal?: AbortSignal): Promise<CatalogTableCheck>;
   previewCatalogSuggestions?(libraryId: string, selectedHoldings: SelectedHolding[], signal?: AbortSignal): Promise<CatalogPreview>;
   previewCatalogBatchResults?(libraryId: string, document: unknown): Promise<CatalogPreview>;
   applyCatalogBatchResults?(
@@ -1441,6 +1449,20 @@ export class DriveClient implements AcademicCloudApi {
     );
   }
 
+  async catalogueMatchPage(libraryId: string, cursor: string | null, signal?: AbortSignal): Promise<CatalogueMatchPage> {
+    const params = new URLSearchParams({filter:"uncatalogued", table:"1"});
+    if (cursor) params.set("cursor", cursor);
+    try {
+      return await this.request<CatalogueMatchPage>(`/api/libraries/${encodeURIComponent(libraryId)}/catalogue-discovery?${params}`, {
+        ...(signal ? {signal} : {}), cache:"no-store",
+      });
+    } catch (error) {
+      // Older servers may reject the projection flag. They use the same newest-first cursor.
+      if (!(error instanceof ApiError) || error.status !== 400 || error.code === "invalid_cursor") throw error;
+      return this.discoverLibraryCatalogue(libraryId,"uncatalogued",cursor,signal,100);
+    }
+  }
+
   discoverLibraryCatalogue(libraryId: string, filter: "all" | "uncatalogued" | "incomplete", cursor: string | null,
     signal?: AbortSignal, limit = 50): Promise<CatalogueDiscoveryPage> {
     const params = new URLSearchParams({ filter, limit: String(limit) });
@@ -1489,8 +1511,11 @@ export class DriveClient implements AcademicCloudApi {
   }
 
   previewCatalogueTable(libraryId: string, rows: CatalogTableRow[], signal?: AbortSignal) {
-    return this.#jsonBody<CatalogTablePreview>(
-      `/api/libraries/${encodeURIComponent(libraryId)}/catalog-batches/table`, "POST", { rows }, signal);
+    const init = jsonRequest("POST",{rows},signal);
+    const headers = new Headers(init.headers);
+    headers.set("Prefer","return=minimal");
+    return this.request<CatalogTableCheck>(
+      `/api/libraries/${encodeURIComponent(libraryId)}/catalog-batches/table`, {...init, headers});
   }
 
   previewCatalogSuggestions(libraryId: string, selectedHoldings: SelectedHolding[], signal?: AbortSignal): Promise<CatalogPreview> {

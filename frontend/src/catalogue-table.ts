@@ -1,4 +1,4 @@
-import type { LibraryHolding } from "./api.ts";
+import type { CatalogueMatchHolding } from "./api.ts";
 import { extractAttachment } from "./assistant-attachment.ts";
 
 const aliases = {
@@ -29,7 +29,7 @@ type Row = { resourceId: string; filename: string; title: string; row: number } 
   Partial<Record<Exclude<Field, "filename" | "title" | "expectedBytes">, string>> & {expectedBytes?: number};
 
 export type ExtractedTable = Awaited<ReturnType<typeof extractAttachment>> & { notes: string[] };
-function comparableHash(file: LibraryHolding["file"]) {
+function comparableHash(file: CatalogueMatchHolding["file"]) {
   const { sha256, checksum, checksumAlgorithm } = file as typeof file & {sha256?:string; checksum?:string; checksumAlgorithm?:string};
   const hex = sha256 ?? (checksumAlgorithm?.toLowerCase().replace("-", "") === "sha256" ? checksum : undefined);
   return hex && /^[0-9a-f]{64}$/i.test(hex) ? hex.toLowerCase() : undefined;
@@ -79,7 +79,7 @@ export function hasCatalogueHeader(file: ExtractedTable): boolean {
   return false;
 }
 
-export async function matchCatalogueTable(file: File | ExtractedTable, holdings: LibraryHolding[], signal: AbortSignal, zh: boolean):
+export async function matchCatalogueTable(file: File | ExtractedTable, holdings: CatalogueMatchHolding[], signal: AbortSignal, zh: boolean):
   Promise<{ rows: Row[]; notes: string[]; verified: Set<string> }> {
   signal.throwIfAborted();
   if ("name" in file && !/\.(xlsx|csv|tsv)$/iu.test(file.name)) throw new Error("format");
@@ -90,7 +90,7 @@ export async function matchCatalogueTable(file: File | ExtractedTable, holdings:
   const verified = new Set<string>();
   const excel = format === "xlsx";
   const summary = excel && notes.length > 0;
-  const index = new Map<string, LibraryHolding["file"] | null>();
+  const index = new Map<string, CatalogueMatchHolding["file"] | null>();
   for (const { file: item } of holdings) {
     const name = norm(item.displayName);
     if (!name.endsWith(".pdf") && item.mediaType !== "application/pdf") continue;

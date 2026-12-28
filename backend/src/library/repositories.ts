@@ -12,6 +12,12 @@ import type { HoldingCursor, PreparedSearch, SearchSortKey } from "./search.js";
 import type { StoredFileState } from "../drive/file.js";
 import type { ScholarlyAttachmentState } from "../research/record.js";
 
+export interface CatalogueMatchRow {
+  id: string; displayName: string; sizeBytes: number; mediaType: string;
+  artifactId: string; versionId: string; sourceId: string | null; createdAt: string;
+  canonicalTitle: string | null; materialClass: string | null;
+}
+
 export interface LibraryRepository {
   create(library: NewLibrary): Library;
   findById(id: string): Library | null;
@@ -41,6 +47,7 @@ export interface LibraryRepository {
     after: { primary: string; secondary: string; fileId: string } | null,
     limit: number,
   ): LibraryHolding[];
+  catalogueMatchRows(libraryId: string, after: { primary: string; secondary: string } | null, limit: number): CatalogueMatchRow[];
   catalogueProcessing(libraryId: string, accountId: string, fileIds: readonly string[]): Array<{
     fileId: string; sourceId: string | null; sharedOcr: number; ownOcr: number; sharedIndex: number;
   }>;

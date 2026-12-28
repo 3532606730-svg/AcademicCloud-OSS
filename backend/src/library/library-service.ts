@@ -640,6 +640,26 @@ export class LibraryService {
     });
   }
 
+  catalogueMatchPage(accountId: string, libraryId: string, cursor: string | null) {
+    const after = cursor === null ? null : decodeHoldingSortCursor(cursor, "newest");
+    if (cursor !== null && !after) throw new HoldingSortError("invalid_cursor");
+    return this.#persistence.runInTransaction(repositories => {
+      if (!this.#requireAccess(accountId, libraryId, repositories).canCatalogue) throw new LibraryError("not_found");
+      // This is a page size, not a ceiling on the number of files in a Library.
+      const limit = 4096;
+      const rows = repositories.libraries.catalogueMatchRows(libraryId, after, limit + 1);
+      const last = rows[limit - 1];
+      const nextCursor = rows.length > limit && last ? encodeHoldingSortCursor({
+        sort:"newest", primary:last.createdAt, secondary:last.artifactId, fileId:"",
+      }) : null;
+      const entries = rows.slice(0, limit).filter(row => catalogueCompleteness(row) === "uncatalogued")
+        .map(({id, displayName, sizeBytes, mediaType, artifactId, versionId, sourceId}) => ({
+          holding:{file:{id, displayName, sizeBytes, mediaType}, artifactId, versionId}, sourceId,
+        }));
+      return {entries, nextCursor};
+    });
+  }
+
   /** One read-only ruleset for Batch Cataloguing and the Agent. The existing
    * holding cursor advances across all holdings, including nonmatching pages. */
   discoverCatalogue(accountId: string, libraryId: string, filter: CatalogueDiscoveryFilter, cursor: string | null, limit: number): CatalogueDiscoveryPage {

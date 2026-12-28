@@ -245,7 +245,7 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
   const [catalogueBusy,setCatalogueBusy] = useState(false);
   const composerLocked = running || agent.recovery !== null || catalogueBusy;
   const attachment = useAssistantAttachment({
-    zh, local: !!desktopHost()?.localCore, owner: accountId, request: broker.request?.id, notify: setNotice,
+    zh, local: !!desktopHost()?.localCore, server: api, owner: accountId, request: broker.request?.id, notify: setNotice,
     conversation: agent.state?.conversation.conversationId, destination: reviewDestination,
     model: activeProfile ? `${activeProfile.label} (${new URL(activeProfile.baseUrl).origin})` : null,
     allowed: !review && !savedSearch && ["auto","general","library","project","writingProject"].includes(scope),
@@ -287,7 +287,7 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; modelRequest.current?.abort(); modelRequest.current = null; diagnostic.current?.abort(); }; }, [api, accountId]);
   useLayoutEffect(() => () => { contextGeneration.current++; },
     [contextKey, wordKey, usingPosition, searchKey, context.pageReady, context.deviceOcrHandle, context.selection, excludeSelection, context.textReady, effectiveWebEnabled, presentation, thinkingRequest, thinkingMode, modelBusy, mode]);
-  useLayoutEffect(()=>{ contextGeneration.current++; },[review,reviewDestination,attachment.draft]);
+  useLayoutEffect(()=>{ contextGeneration.current++; },[review,reviewDestination,attachment.draft,attachment.full,api]);
   useLayoutEffect(()=>{
     if(!review) return;
     const {signal}=review.grant;

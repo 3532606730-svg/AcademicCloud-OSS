@@ -1,7 +1,7 @@
 import { foldHistoricalVariants } from "@academiccloud/compute-contracts/han-fold";
 import { TEXT_LIMITS } from "../../retrieval/document-text-model.js";
 import {ACTIVE_CATALOGUE_HOLDINGS, RECYCLED_CATALOGUE_HOLDINGS} from "./library-holdings.js";
-import type { LibraryRepository } from "../../library/repositories.js";
+import type { CatalogueMatchRow, LibraryRepository } from "../../library/repositories.js";
 import { exactSearchRank, normalizeForMatch, type HoldingCursor, type PreparedSearch, type SearchSortKey } from "../../library/search.js";
 import { matchesCombinedSearch, searchTextOrder, searchTextFromOrder } from "../../library/search-projection.js";
 import { SqliteSearchProjection } from "./search-projection.js";
@@ -632,6 +632,23 @@ export class SqliteLibraryRepository implements LibraryRepository {
   listHoldingsPage(libraryId: string, after: HoldingCursor | null, limit: number): LibraryHolding[] {
     const cursor = after ? { primary: after.artifactCreatedAt.toISOString(), secondary: after.artifactId, fileId: "" } : null;
     return this.listHoldingsSorted(libraryId, "newest", cursor, limit);
+  }
+
+  // Import only compares catalogue identity. Avoid hydrating authors, notes and OCR/index state.
+  catalogueMatchRows(libraryId: string, after: { primary: string; secondary: string } | null, limit: number) {
+    return this.database.prepare<{libraryId:string; at:string|null; id:string|null; limit:number}, CatalogueMatchRow>(`
+      SELECT files.id, files.display_name AS displayName, files.size_bytes AS sizeBytes, files.media_type AS mediaType,
+        scholarly_artifacts.id AS artifactId, scholarly_artifacts.created_at AS createdAt,
+        scholarly_artifact_versions.id AS versionId, current.source_id AS sourceId,
+        scholarly_record_metadata.canonical_title AS canonicalTitle, profile.material_class AS materialClass
+      ${ACTIVE_CATALOGUE_HOLDINGS}
+      LEFT JOIN scholarly_bibliographic_profiles profile ON profile.record_id=scholarly_records.id
+        AND profile.owner_domain_id=libraries.owner_domain_id
+      LEFT JOIN document_current_sources current ON current.file_id=files.id
+      WHERE libraries.id=@libraryId AND files.media_type='application/pdf' COLLATE NOCASE
+        AND (@at IS NULL OR (scholarly_artifacts.created_at, scholarly_artifacts.id) < (@at,@id))
+      ORDER BY scholarly_artifacts.created_at DESC, scholarly_artifacts.id DESC LIMIT @limit
+    `).all({libraryId, at:after?.primary ?? null, id:after?.secondary ?? null, limit});
   }
 
   catalogueProcessing(libraryId: string, accountId: string, fileIds: readonly string[]) {

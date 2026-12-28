@@ -36,10 +36,15 @@ function packageRows(file: NonNullable<Draft["contents"]>, name: string, ordinal
 export function useAssistantAttachment(options: {
   zh: boolean; local: boolean; conversation?: string | undefined; destination: string | null; model: string | null;
   allowed: boolean; locked: boolean; limit: number; owner: string | null; request: number | undefined;
-  notify: (notice: string) => void;
+  server?: object; notify: (notice: string) => void;
 }) {
   const { zh, local, conversation, destination, model, allowed, locked, limit, owner, request } = options;
   const t = (cn: string, en: string) => zh ? cn : en;
+  const [grant,setGrant] = useState<string|null>(null);
+  const menu = useRef<HTMLDetailsElement>(null);
+  const binding = conversation && owner && destination && model && allowed
+    ? JSON.stringify([conversation,owner,destination,local,model]) : null;
+  const full = !!binding && grant === binding;
   const [draft, setDraft] = useState<Draft | null>(null);
   const [notes,setNotes] = useState<string[]>([]);
   const [page,setPage] = useState("");
@@ -53,10 +58,12 @@ export function useAssistantAttachment(options: {
   useLayoutEffect(() => {
     setDraft(null);
     return () => read.current?.abort();
-  }, [conversation, owner, request]);
+  }, [conversation, owner, request, options.server]);
   useLayoutEffect(() => {
     setDraft(current => current?.consent ? { name: current.name, contents: current.contents! } : current);
-  }, [destination, allowed]);
+    setGrant(null);
+    if (menu.current) menu.current.open = false;
+  }, [binding, options.server]);
   const enabled = !!conversation && allowed && !locked;
   function ready() {
     if (!enabled) options.notify(!allowed
@@ -116,10 +123,20 @@ export function useAssistantAttachment(options: {
   const contents = draft?.contents;
   const table = useMemo(() => contents && !batch.length && ["csv","tsv","xlsx"].includes(contents.format)
     ? {...contents,notes} : undefined, [contents,notes,batch.length]);
-  const checked = !!destination && draft?.consent === destination;
+  const checked = !!binding && (full || draft?.consent === binding);
+  function choose(next: boolean) {
+    if (!binding || locked) return;
+    setGrant(next ? binding : null);
+    setDraft(current=>current?.consent ? {name:current.name,contents:current.contents!} : current);
+    if (menu.current) {
+      menu.current.open = false;
+      menu.current.querySelector("summary")?.focus();
+    }
+  }
   const accept = RESEARCH_ATTACHMENT_FORMATS.map(ext => "." + ext).join(",");
   return {
     draft,
+    full,
     table,
     contents: allowed && checked ? contents : undefined,
     blocked: !!draft && (!allowed || !contents || !checked),
@@ -133,6 +150,26 @@ export function useAssistantAttachment(options: {
       <button className="ga-web-toggle" type="button" disabled={!enabled} title={accept} onClick={() => input.current?.click()}>
         {draft ? t("更换附件", "Replace file") : t("添加附件", "Attach file")}
       </button>
+      {binding && <details ref={menu} className="ga-access" onKeyDown={event=>{
+        if(event.key==="Escape" && event.currentTarget.open) {
+          event.stopPropagation(); event.currentTarget.open=false; event.currentTarget.querySelector("summary")?.focus();
+        }
+      }} onBlur={event=>{if(!event.currentTarget.contains(event.relatedTarget as Node|null)) event.currentTarget.open=false;}}>
+        <summary className="ga-web-toggle" title={t("本次对话的附件访问权限","Attachment access in this chat")}>
+          {full ? t("完全访问","Full access") : t("部分访问","Partial access")} ▾
+        </summary>
+        <div className="ga-skills-popover" role="group" aria-label={t("附件访问","Attachment access")}>
+          <strong>{t("附件访问 · 仅当前对话","Attachment access · this chat only")}</strong>
+          <span>{local ? t("本机 Core → ","Local Core → ") : t("服务器 → ","Server → ")}{model}</span>
+          <button type="button" disabled={locked} aria-pressed={!full} onClick={()=>choose(false)}>
+            {t("部分访问","Partial access")}<small>{t("逐次允许模型读取附件","Allow individual attachments")}</small>
+          </button>
+          <button type="button" disabled={locked} aria-pressed={full} onClick={()=>choose(true)}>
+            {t("完全访问","Full access")}<small>{t("发送消息时，允许该模型读取本对话中随消息附上的文字。","Allow this model to read text attached to messages you send in this chat.")}</small>
+          </button>
+          <small>{t("回答和操作记录可能留有摘录。不会开放其他文件或更改写入权限。","Replies and activity may retain excerpts. Other files and write permissions are unchanged.")}</small>
+        </div>
+      </details>}
     </>,
     card: draft && <div className="ga-attachment">
       <button type="button" disabled={locked} onClick={clear} aria-label={t("移除附件", "Remove attachment")}>×</button>
@@ -150,11 +187,13 @@ export function useAssistantAttachment(options: {
           {contents.format === "xlsx" && <div>{t("工作表已转成 CSV，日期等按底层值读取。", "Worksheet converted to CSV using raw values, including dates.")}</div>}
           {!allowed ? <div role="alert">{t("请切回自动或通用范围，或移除附件。", "Choose Auto or General scope, or remove the file.")}</div> :
            !destination || !model ? <div role="status">{t("请先核对模型设置。","Check model settings first.")}</div> :
-           <label><input type="checkbox" disabled={locked} checked={checked}
-             onChange={e => setDraft(e.target.checked ? { ...draft, consent: destination } : { name: draft.name, contents })} />
-             {local ? t("同意将提取的文字交给本机 Core，允许", "Send extracted text to local Core and allow")
-               : t("同意将提取的文字发送到服务器，允许", "Send extracted text to the server and allow")}
-             {" "}{model} {t("仅在本轮按需读取。回答和操作记录可能保留摘录，后续追问可引用回答。", "to read it for this turn. Replies and activity records may retain excerpts. Follow-ups can use earlier replies.")}</label>}
+           full ? null : <div className="ga-attachment-once">
+             <button type="button" className="ga-web-toggle" disabled={locked} aria-pressed={checked}
+               title={model} onClick={() => setDraft(checked || !binding ? {name:draft.name,contents} : {...draft,consent:binding})}>
+               {checked ? t("已允许本次读取","Allowed once") : t("仅允许本次读取","Allow once")}
+             </button>
+             <span>{model}</span>
+           </div>}
         </>}
     </div>,
     events: {

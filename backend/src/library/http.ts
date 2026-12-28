@@ -241,13 +241,14 @@ export async function registerLibraryHttp(app: FastifyInstance, service: Library
     },
   );
 
-  app.get<{ Params: LibraryParams; Querystring: { filter?: "all" | "uncatalogued" | "incomplete"; cursor?: string; limit?: number; summary?: "1" } }>(
+  app.get<{ Params: LibraryParams; Querystring: { filter?: "all" | "uncatalogued" | "incomplete"; cursor?: string; limit?: number; table?: "1"; summary?: "1" } }>(
     "/api/libraries/:libraryId/catalogue-discovery", {
       preHandler: app.authenticate,
       schema: {
         params: { type: "object", required: ["libraryId"], properties: { libraryId: idSchema } },
         querystring: { type: "object", additionalProperties: false, properties: {
           filter: { type: "string", enum: ["all", "uncatalogued", "incomplete"] },
+          table: { type: "string", enum: ["1"] },
           summary: { type: "string", enum: ["1"] },
           cursor: { type: "string", minLength: 1, maxLength: 8000 },
           limit: { type: "integer", minimum: 1, maximum: 100 },
@@ -258,6 +259,10 @@ export async function registerLibraryHttp(app: FastifyInstance, service: Library
         void reply.header("cache-control", "private, no-store");
         const { filter = "uncatalogued", cursor, limit, summary } = request.query;
         const accountId = requireActor(request.authAccount).id;
+        if (request.query.table === "1") {
+          if (summary || filter !== "uncatalogued" || limit !== undefined) throw new LibraryError("invalid_input");
+          return service.catalogueMatchPage(accountId, request.params.libraryId, cursor ?? null);
+        }
         if (summary === "1") {
           if (filter !== "uncatalogued" || cursor !== undefined || limit !== undefined) throw new LibraryError("invalid_input");
           return await service.summarizeUncatalogued(accountId, request.params.libraryId, () => request.raw.aborted || reply.raw.destroyed);

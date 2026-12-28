@@ -110,7 +110,7 @@ it("matches a 3145-row attachment and applies it after one confirmation without 
       nextCursor:start+100<files.length ? String(start+100) : null};
   });
   const previewCatalogueTable = vi.fn(async (_lib:string,rows: {resourceId:string;filename:string;title:string}[]) => ({
-    skipped:[],preview:{planId:"plan",items:rows.map(row=>({resourceId:row.resourceId, currentFilename:row.filename,canonicalTitle:row.title,
+    skipped:[],preview:{planId:"plan",items:rows.map(row=>({resourceId:row.resourceId, currentFilename:row.filename,proposedFilename:row.filename,canonicalTitle:row.title,
       category:"review",identityMatch:true,requiresAcknowledgement:{clear:false,humanConflict:false},previewVersion:"v"}))},
   }));
   const applyCatalogBatchResults = vi.fn(async (_lib:string,_plan:string,items:{resourceId:string}[])=>({
@@ -152,7 +152,7 @@ it("keeps the matched table in this conversation after a question and sends only
   await screen.findByText("Confirm saving 1");
   const input=screen.getByRole("textbox",{name:"Message the research assistant"});
   fireEvent.change(input,{target:{value:"按这份表帮我编目"}});
-  fireEvent.click(screen.getByRole("checkbox",{name:/Send extracted text to the server/}));
+  fireEvent.click(screen.getByRole("button",{name:"Allow once"}));
   fireEvent.click(screen.getByRole("button",{name:"Send message"}));
   await waitFor(()=>expect(session.startTurn).toHaveBeenCalledOnce());
   expect(vi.mocked(session.startTurn).mock.calls[0]![1].attachment?.cataloguePreview).toEqual({matched:1,ready:1,flagged:1,notices:1});
@@ -195,7 +195,7 @@ it("accepts file drops on the conversation panel without uploading to the librar
     expect(fireEvent.dragOver(dock,{dataTransfer})).toBe(false);
     expect(dataTransfer.dropEffect).toBe("copy");
     expect(fireEvent.drop(dock,{dataTransfer})).toBe(false);
-    await screen.findByRole("checkbox", {name:/Send extracted text to the server/});
+    await screen.findByRole("button",{name:"Allow once"});
     expect(outside).not.toHaveBeenCalled();
     expect(session.startTurn).not.toHaveBeenCalled();
   } finally { document.removeEventListener("drop",outside); }
@@ -209,7 +209,7 @@ it("sends 3000 Chinese citations only after per-turn consent, without storing or
   const input = screen.getByRole("textbox", {name:"Message the research assistant"});
   fireEvent.change(input, {target:{value:"Count records"}});
   fireEvent.change(screen.getByLabelText("Choose assistant attachment"), { target:{files:[new File([text], "private-name.csv")]} });
-  const consent = await screen.findByRole("checkbox", {name:/Send extracted text to the server.*synthetic.example/});
+  const consent = await screen.findByRole("button",{name:"Allow once"});
   const send = screen.getByRole("button", {name:"Send message"});
   expect(send).toBeDisabled();
   fireEvent.keyDown(input,{key:"Enter"});
@@ -234,14 +234,14 @@ it("intercepts long paste before truncation and retains the attachment after ref
   const input = screen.getByRole("textbox", {name:"Message the research assistant"});
   fireEvent.change(input, {target:{value:"Count records"}});
   expect(fireEvent.paste(input, {clipboardData:{files:[],getData:()=>text}})).toBe(false);
-  fireEvent.click(await screen.findByRole("checkbox",{name:/Send extracted text/}));
+  fireEvent.click(await screen.findByRole("button",{name:"Allow once"}));
   const send = screen.getByRole("button", {name:"Send message"});
   await waitFor(() => expect(send).toBeEnabled());
   fireEvent.click(send);
   expect(await screen.findByText(/server rejected the file size/)).toBeVisible();
   expect(vi.mocked(session.startTurn).mock.calls[0]![1].attachment?.text).toBe(text);
   expect(input).toHaveValue("Count records");
-  expect(screen.getByRole("checkbox",{name:/Send extracted text/})).not.toBeChecked();
+  expect(screen.getByRole("button",{name:"Allow once"})).toHaveAttribute("aria-pressed","false");
   fireEvent.click(screen.getByRole("button", {name:"Remove attachment"}));
   expect(screen.queryByText("Pasted text")).toBeNull();
 });
@@ -2724,4 +2724,36 @@ it("isolates submission excerpts and checks destination, current access and edit
   fireEvent.click(stage);
   act(()=>source.abort());
   expect(box).toHaveValue("other draft");
+});
+
+it("splits oversized table requests without a second confirmation and never accepts a rename", async()=>{
+  const session=sessionApi();
+  const entries=Array.from({length:6},(_,i)=>({sourceId:"s"+i,holding:{file:{id:String(i),displayName:i+".pdf",mediaType:"application/pdf"}}}));
+  const saved:string[]=[];
+  const catalogueMatchPage=vi.fn(async()=>({entries,nextCursor:null}));
+  const discoverLibraryCatalogue=vi.fn();
+  const previewCatalogueTable=vi.fn(async(_lib,part)=>{
+    if(part.length>3||part[0].resourceId==="3") throw new ApiError(413,"too_large");
+    return {skipped:[],preview:{planId:"p",items:part.map((row:{resourceId:string;filename:string;title:string})=>({
+      resourceId:row.resourceId,currentFilename:row.filename,proposedFilename:row.resourceId==="4"?"other.pdf":row.filename,
+      category:"review",identityMatch:true,canonicalTitle:row.title,requiresAcknowledgement:{clear:false,humanConflict:false},previewVersion:"v",
+    }))}};
+  });
+  const applyCatalogBatchResults=vi.fn(async(_lib,_id,items)=>{
+    if(items.length>1) throw new ApiError(413,"too_large");
+    saved.push(items[0].resourceId);
+    return {results:[{...items[0],status:"applied"}]};
+  });
+  const {api}=fixture(session,{catalogueMatchPage,discoverLibraryCatalogue,previewCatalogueTable,applyCatalogBatchResults} as unknown as Partial<AcademicCloudApi>);
+  render(tree(api,{module:"library",libraryId:"library",catalogueApplied:vi.fn()}));
+  await openDock();
+  const text="文件名,题名,类型\n"+entries.map(({holding})=>holding.file.displayName+",标题,论文").join("\n");
+  fireEvent.change(screen.getByLabelText("Choose assistant attachment"),{target:{files:[new File([text],"books.csv")]}});
+  fireEvent.click(await screen.findByText("Confirm saving 6"));
+  await screen.findByText(/4 saved/);
+  expect(saved).toEqual(["0","1","2","5"]);
+  expect(screen.getByText(/2 not saved/)).toBeVisible();
+  expect(catalogueMatchPage).toHaveBeenCalledOnce();
+  expect(discoverLibraryCatalogue).not.toHaveBeenCalled();
+  expect(session.startTurn).not.toHaveBeenCalled();
 });

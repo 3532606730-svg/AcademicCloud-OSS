@@ -31,6 +31,13 @@ export interface CatalogTablePreview {
   skipped: Array<{ row: number; reason: "stale" | "recorded" | "invalid" }>;
 }
 
+/** Only the facts needed to authorize an unchanged table proposal on the client. */
+export interface CatalogTableCheck {
+  preview: { planId: string; items: Pick<CatalogPreviewItem, "resourceId" | "currentFilename" |
+    "proposedFilename" | "category" | "identityMatch" | "canonicalTitle" | "requiresAcknowledgement" | "previewVersion">[] } | null;
+  skipped: CatalogTablePreview["skipped"];
+}
+
 export interface CatalogFieldDiff {
   field: string;
   currentValue: unknown;

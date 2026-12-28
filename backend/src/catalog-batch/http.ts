@@ -1,5 +1,5 @@
 import type { SelectedHolding } from "../drive/document-source.js";
-import type { CatalogTableRow } from "../contracts/catalogue.js";
+import type { CatalogTableCheck, CatalogTableRow } from "../contracts/catalogue.js";
 import { MATERIAL_TYPES } from "../metadata/metadata.js";
 import { selectedHoldingsSchema } from "../library/holding-selection.js";
 import { requireJson } from "../platform/http-request.js";
@@ -119,7 +119,24 @@ export async function registerCatalogBatchHttp(app: FastifyInstance, service: Ca
             } } } } },
       },
     }, async (request, reply) => {
-      try { return service.previewTable(requireActor(request.authAccount), request.params.libraryId, request.body.rows); }
+      try {
+        const result = service.previewTable(requireActor(request.authAccount), request.params.libraryId, request.body.rows);
+        if (!result.preview) return result;
+        // A preserved name is not a rename proposal. Older clients reject any non-null
+        // proposal. Only normalize the public projection, never the stored plan.
+        for (const item of result.preview.items) {
+          if (item.proposedFilename === item.currentFilename) item.proposedFilename = null;
+        }
+        if (request.headers.prefer !== "return=minimal") return result;
+        const { planId, items } = result.preview;
+        // Keep the authoritative plan in Core. Don't send a field-by-field diff that the client discards.
+        const check: CatalogTableCheck = { skipped: result.skipped, preview: { planId,
+          items: items.map(({resourceId, currentFilename, proposedFilename, category, identityMatch, canonicalTitle, requiresAcknowledgement, previewVersion}) =>
+            ({resourceId, currentFilename, proposedFilename, category, identityMatch, canonicalTitle, requiresAcknowledgement, previewVersion})),
+        }};
+        void reply.header("Preference-Applied","return=minimal");
+        return check;
+      }
       catch (error) { return sendError(reply, error); }
     },
   );
