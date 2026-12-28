@@ -169,6 +169,13 @@ export async function requestCatalogueMetadata(kind, input, connection) {
 
 export async function requestLibraryCataloguing(kind,input,connection) {
   if (connection.authority.state !== "online" || !validId(input?.libraryId)) return {statusCode:503};
+  if (kind==="library_cataloguing_history") {
+    const {cursor}=input;
+    if (Object.keys(input).some(key=>key!=="libraryId" && key!=="cursor") ||
+        (cursor!=null && (!Number.isSafeInteger(cursor) || cursor<1))) return {statusCode:400};
+    return requestAccountJson({...connection,method:"GET",maxResponseBytes:262144,
+      path:"/api/libraries/"+input.libraryId+"/catalog-batches/history"+(cursor ? "?cursor="+cursor : "")});
+  }
   if (kind==="library_cataloguing_details") {
     const {batchId,filter,cursor,selectedHoldings}=input;
     return requestAccountJson({...connection, method:"POST", requiresProtocol:true,

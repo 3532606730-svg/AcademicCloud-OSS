@@ -138,6 +138,11 @@ body:has(.pdf-reader__more-popover) .ga-launcher { visibility: hidden; }
   transition: border-color var(--dur-fast, 140ms) var(--ease-standard, ease),
     box-shadow var(--dur-fast, 140ms) var(--ease-standard, ease);
 }
+.ga-bibliography { display:flex; align-items:center; flex-wrap:wrap; gap:4px 8px; padding-bottom:8px; font-size:13px; color:var(--wb-text-2); }
+.ga-bibliography [role=status]:empty { display:none; }
+.ga-bibliography details { min-width:0; max-width:100%; }
+.ga-bibliography summary { cursor:pointer; }
+.ga-bibliography pre { max-height:18dvh; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; }
 .ga-composer:focus-within {
   border-color: var(--theme-text-muted);
   box-shadow: 0 0 0 1px var(--theme-border);

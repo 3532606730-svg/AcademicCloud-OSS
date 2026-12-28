@@ -123,14 +123,14 @@ it("matches a 3145-row attachment and applies it after one confirmation without 
     files.map(({file})=>file.displayName+",示例,甲,乙,丙,示例刊,2008,4,2,11-12,原期,10.1234/example,请核实,42,"+hash).join("\n");
   fireEvent.drop(screen.getByRole("complementary",{name:"Research assistant"}),{dataTransfer:{files:[new File([table],"books.csv")]}});
   // A recognized bibliography should already be matching, without a second request.
-  await screen.findByText(/3145 matched/);
-  expect(screen.getByText(/^0.pdf →/)).toHaveTextContent(/#2.*Suggested article.*Filename and size only.*请核实/);
+  // The full list belongs in the manual importer. Chat offers one action, not 63 pages of checkboxes.
+  const save = await screen.findByText("Confirm saving 3145");
+  expect(screen.queryByText(/^0.pdf →/)).toBeNull();
+  expect(screen.queryByText("Select all again")).toBeNull();
+  expect(screen.queryByText("Next page")).toBeNull();
   expect(previewCatalogueTable).not.toHaveBeenCalled();
   expect(applyCatalogBatchResults).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByText("Skip rows with review notes"));
-  expect(screen.getByText("Confirm catalogue changes · 0")).toBeDisabled();
-  fireEvent.click(screen.getByText("Select all again"));
-  fireEvent.click(screen.getByText("Confirm catalogue changes · 3145"));
+  fireEvent.click(save);
   await screen.findByText(/3145 saved/);
   expect(discoverLibraryCatalogue).toHaveBeenCalledTimes(32);
   expect(applyCatalogBatchResults).toHaveBeenCalledTimes(7);
@@ -149,15 +149,15 @@ it("keeps the matched table in this conversation after a question and sends only
   await openDock();
   fireEvent.change(screen.getByLabelText("Choose assistant attachment"),{target:{files:[
     new File(["文件名,题名,刊名,核对提示\none.pdf,一,示例,待查\ntwo.pdf,二,示例,"],"my.csv")]}});
-  await screen.findByText("Confirm catalogue changes · 1");
+  await screen.findByText("Confirm saving 1");
   const input=screen.getByRole("textbox",{name:"Message the research assistant"});
   fireEvent.change(input,{target:{value:"按这份表帮我编目"}});
   fireEvent.click(screen.getByRole("checkbox",{name:/Send extracted text to the server/}));
   fireEvent.click(screen.getByRole("button",{name:"Send message"}));
   await waitFor(()=>expect(session.startTurn).toHaveBeenCalledOnce());
-  expect(vi.mocked(session.startTurn).mock.calls[0]![1].attachment?.cataloguePreview).toEqual({matched:1,flagged:1,notices:1});
-  await screen.findByText("Dismiss bibliography preview");
-  expect(screen.getByText("Confirm catalogue changes · 1")).toBeVisible();
+  expect(vi.mocked(session.startTurn).mock.calls[0]![1].attachment?.cataloguePreview).toEqual({matched:1,ready:1,flagged:1,notices:1});
+  await screen.findByRole("button",{name:"Dismiss cataloguing"});
+  expect(screen.getByText("Confirm saving 1")).toBeVisible();
   expect(api.discoverLibraryCatalogue).toHaveBeenCalledOnce();
   expect(api.applyCatalogBatchResults).not.toHaveBeenCalled();
 });
@@ -174,10 +174,10 @@ it("limits attachment matching to checked editions and clears the preview when s
   await openDock();
   fireEvent.change(screen.getByLabelText("Choose assistant attachment"),{target:{files:[new File(["Title,Type\na,book\nb,book"],"table.csv")]}});
   // A recognized bibliography should already be matching, without a second request.
-  await screen.findByText("Confirm catalogue changes · 1");
-  expect(screen.getByText(/^a.pdf →/)).toBeVisible();
+  await screen.findByText("Confirm saving 1");
+  expect(screen.queryByText(/^a.pdf →/)).toBeNull();
   view.rerender(tree(api,{...context,selectedHoldings:[]}));
-  await waitFor(()=>expect(screen.queryByText(/Confirm catalogue changes/)).toBeNull());
+  await waitFor(()=>expect(screen.queryByText(/Confirm saving/)).toBeNull());
   expect(screen.queryByText("Match entire table and preview")).toBeNull();
   expect(applyCatalogBatchResults).not.toHaveBeenCalled();
   expect(session.startTurn).not.toHaveBeenCalled();
@@ -553,6 +553,9 @@ describe("the dock on Core's session client", { timeout: 30_000 }, () => {
         outcomes:{suggestions:0,autoApplied:0,noBibliography:1,unverified:0}}});
     const {api}=fixture(sessionApi({createConversation:vi.fn(async()=>historical)}),{libraryCataloguingStatus:lookup});
     render(tree(api,reader()));await openDock(false);
+    const progress = await screen.findByText("View background cataloguing");
+    expect(lookup).not.toHaveBeenCalled();
+    fireEvent.click(progress);
     await screen.findByText("Checked 2 · No AI record generated for 1 · 1 failed");
     expect(lookup).toHaveBeenCalledExactlyOnceWith(batch.libraryId,batch.batchId,expect.any(AbortSignal));
     expect(screen.queryByText(batch.batchId,{exact:false})).toBeNull();
@@ -1323,6 +1326,9 @@ describe("the dock on Core's session client", { timeout: 30_000 }, () => {
     fireEvent.change(screen.getByRole("textbox", { name: "Message the research assistant" }), { target: { value: question } });
     await waitFor(() => expect(screen.getByRole("button", { name: "Send message" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    const list = await screen.findByText("View library list");
+    expect(discoverLibraryCatalogue).not.toHaveBeenCalled();
+    fireEvent.click(list);
     expect(await screen.findByRole("region", { name: "Library catalogue results" })).toBeVisible();
     expect(await screen.findByText("0 PDFs")).toBeVisible();
     expect(session.startTurn).toHaveBeenCalledWith("conversation-1", expect.objectContaining({ message: question,

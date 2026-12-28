@@ -248,8 +248,9 @@ function envelope(v: unknown): asserts v is RunEnvelope {
     exact(v.attachment,["digest","format","records","bytes"],["cataloguePreview"]);
     if (v.attachment.cataloguePreview!==undefined) {
       const preview=v.attachment.cataloguePreview;
-      exact(preview,["matched","flagged","notices"]);
+      exact(preview,["matched","flagged","notices"],["ready"]);
       num(preview.matched); num(preview.flagged,0,preview.matched); num(preview.notices);
+      if (preview.ready!==undefined) num(preview.ready,0,preview.matched);
       if ((scope.kind!=="auto" && scope.kind!=="library") || !["csv","xlsx","tsv"].includes(String(v.attachment.format))
         || preview.matched>Number(v.attachment.records)) fail("invalid_input");
     }

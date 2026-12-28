@@ -484,7 +484,7 @@ export class DesktopLocalCoreHost {
             return projectGrants(library,verified,input,authorizeModel);
           }
           if (kind === "library_text_start" || kind === "library_text_status") return requestLibraryTextProcessing(kind,input,connection);
-          if (kind === "library_cataloguing_start" || kind === "library_cataloguing_status" || kind === "library_cataloguing_details") return requestLibraryCataloguing(kind,input,connection);
+          if (kind === "library_cataloguing_start" || kind === "library_cataloguing_status" || kind === "library_cataloguing_details" || kind === "library_cataloguing_history") return requestLibraryCataloguing(kind,input,connection);
           if (kind === "source_locator") {
             if (!validId(input?.resourceId) || !validId(input?.sourceId) || input?.physicalPage !== undefined) return null;
             const local = await this.deviceLibrary?.()?.agentEvidence(verified, "source", input,connection);

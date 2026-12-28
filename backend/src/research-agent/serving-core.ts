@@ -1,4 +1,5 @@
 import { cataloguingDetailsTool } from "./cataloguing-details-tool.js";
+import { catalogueChangesTool, type CatalogueHistoryReader } from "./catalogue-changes-tool.js";
 import { attachedFileTool } from "./attachment.js";
 import { workstationInfo } from "./workstation-info.js";
 import { withWordFontCheck, type DeviceFontCheck } from "./word-fonts.js";
@@ -100,6 +101,7 @@ export interface ResearchAgentCompositionOptions {
   deviceLibraryTextStates?: import("./library-state-tool.js").LibraryTextStatesReader;
   deviceLibraryTextProcessing?: import("../retrieval/library-text-processing.js").LibraryTextProcessingPort;
   deviceCataloguingDetails?: import("./cataloguing-details-tool.js").ReadCataloguingDetails;
+  deviceCataloguingHistory?: CatalogueHistoryReader;
   deviceCataloguingQueue?: import("../suggestions/cataloguing-queue.js").CataloguingQueuePort;
   deviceHoldingSearch?: import("./v1-workstation-tools.js").V1WorkstationAgentDeps["searchHoldings"];
   deviceTranscriptions?: DeviceTranscriptionAccess;
@@ -287,6 +289,8 @@ export function createResearchAgentCore(services: ResearchAgentCoreServices, opt
     ...baseHandlers, attachedFileTool(store), namedDiscussionTool(store,discussionLookup), namedTaskTool(store,taskLookup),
     ...workstationTools, ...translationRevision,
     ...(textProcessing ? libraryTextTools(store,textProcessing) : []),
+    ...(options.deviceCataloguingHistory || (!options.deviceCataloguingQueue && services.cataloguingQueue)
+      ? [catalogueChangesTool(store,persistence,options.deviceCataloguingHistory)] : []),
     ...(cataloguingQueue ? [...cataloguingQueueTools(store,cataloguingQueue),cataloguingDetailsTool(store,database,persistence,options.deviceCataloguingDetails)] : []),
   ].map(tool => withWordFontCheck(withManuscriptPaging(tool), store, selectedModel, options.deviceFontCheck));
   handlers.push(investigationTool(() => tools,

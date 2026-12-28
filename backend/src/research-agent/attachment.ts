@@ -38,7 +38,8 @@ export function describeAttachment(file:ResearchAttachment):Meta {
   let records=0;
   for (const _ of rows(file)) records++;
   const p=file.cataloguePreview;
-  if (p!==undefined && (!p || !["csv","tsv","xlsx"].includes(file.format) || Object.keys(p).length!==3 ||
+  if (p!==undefined && (!p || !["csv","tsv","xlsx"].includes(file.format) || Object.keys(p).length!==(p.ready===undefined ? 3 : 4) ||
+      (p.ready!==undefined && (!Number.isSafeInteger(p.ready) || p.ready<0 || p.ready>p.matched)) ||
       ![p.matched,p.flagged,p.notices].every(n=>Number.isSafeInteger(n) && n>=0) ||
       p.matched>records || p.flagged>p.matched)) throw new ResearchAgentStoreError("invalid_input");
   return {digest:digest(file.text),format:file.format,bytes:Buffer.byteLength(file.text),records,...(p && {cataloguePreview:p})};

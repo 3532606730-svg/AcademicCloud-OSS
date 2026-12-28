@@ -20,7 +20,7 @@ type Match = Awaited<ReturnType<typeof matchCatalogueTable>>["rows"][number] & P
 type Props = {
   api: AcademicCloudApi; libraryId: string; selected: readonly (LibraryHolding | SelectedHolding)[] | undefined;
   attachment?: ExtractedTable;
-  onPreview?: (file: ExtractedTable, summary: { matched: number; flagged: number; notices: number } | undefined) => void;
+  onPreview?: (file: ExtractedTable, summary: { matched: number; ready: number; flagged: number; notices: number } | undefined) => void;
   onDismiss?: () => void;
   zh: boolean; busy: boolean; onBusy: (busy: boolean) => void; onApplied: () => void;
 };
@@ -29,6 +29,7 @@ export function CatalogueTableImport({api, libraryId, selected, zh, busy, onBusy
   const [verified,setVerified] = useState(new Set<string>());
   const [rows, setRows] = useState<Match[]>([]);
   const [notes, setNotes] = useState<string[]>([]);
+  const [phase,setPhase] = useState<"idle"|"matching"|"matched"|"saving"|"saved"|"failed">("idle");
   const [status, setStatus] = useState("");
   const [fallback, setFallback] = useState<MaterialType | "">("");
   const [page, setPage] = useState(0);
@@ -38,7 +39,7 @@ export function CatalogueTableImport({api, libraryId, selected, zh, busy, onBusy
   const auto = useRef(false);
   const selectionKey = JSON.stringify(selected);
   useEffect(() => {
-    auto.current = false;
+    auto.current = false; setPhase("idle");
     setRows([]); setNotes([]); setStatus(""); setExcluded(new Set()); setPage(0);
     return () => {
       pending.current?.abort();
@@ -53,7 +54,7 @@ export function CatalogueTableImport({api, libraryId, selected, zh, busy, onBusy
   }, [api, libraryId, selectionKey, attachment, busy]);
   const flagged = rows.filter(row => !!row.reviewNote);
   const chosen = rows.filter(row => !excluded.has(row.resourceId));
-  const suggested = (row: Match) => category(row.kind) || (!row.kind && row.journal ? "article" : undefined);
+  const suggested = (row: Pick<Match,"kind"|"journal">) => category(row.kind) || (!row.kind && row.journal ? "article" : undefined);
   const missingType = chosen.filter(row => !suggested(row)).length;
   const ready = chosen.flatMap(row => {
     const materialType = suggested(row) || fallback;
@@ -67,6 +68,7 @@ export function CatalogueTableImport({api, libraryId, selected, zh, busy, onBusy
     onBusy(true);
     try { await action(controller.signal); }
     catch (error) {
+      if (!controller.signal.aborted) setPhase("failed");
       if (!controller.signal.aborted) setStatus(describeError(error, zh ? "zh-CN" : "en") +
         t(" 请重试。已写入的条目可在编目变更记录中核对，重试会跳过已有记录。",
           " Retry to continue. Check saved entries in history. Existing records are skipped."));
@@ -77,6 +79,7 @@ export function CatalogueTableImport({api, libraryId, selected, zh, busy, onBusy
 
   async function load(file: File | ExtractedTable, signal: AbortSignal) {
     if (attachment) onPreview?.(attachment, undefined);
+    setPhase("matching");
     setRows([]); setNotes([]); setPage(0); setExcluded(new Set()); setFallback("");
     const files = new Map<string, LibraryHolding>();
     const scope = selected && new Map(selected.map(item => ["file" in item ? item.file.id : item.resourceId, item]));
@@ -103,13 +106,15 @@ export function CatalogueTableImport({api, libraryId, selected, zh, busy, onBusy
     setNotes(match.notes);
     setVerified(match.verified);
     if (attachment) onPreview?.(attachment, {
-      matched:match.rows.length, flagged:match.rows.filter(row => !!row.reviewNote).length, notices:match.notes.length,
+      matched:match.rows.length, ready:match.rows.filter(suggested).length, flagged:match.rows.filter(row => !!row.reviewNote).length, notices:match.notes.length,
     });
+    setPhase("matched");
     setStatus(t("已匹配 " + match.rows.length + " 份，尚未写入。", match.rows.length + " matched. Nothing written."));
   }
 
   async function apply(signal: AbortSignal) {
     if (attachment) onPreview?.(attachment, undefined);
+    setPhase("saving");
     let saved = 0;
     const completed = new Set<string>();
     const reasons = {
@@ -152,20 +157,46 @@ export function CatalogueTableImport({api, libraryId, selected, zh, busy, onBusy
         setRows(prev => prev.filter(item => !completed.has(item.resourceId)));
         setPage(0);
       }
+      setPhase("saved");
       setStatus(t("本次已写入 " + saved + " 份。可在编目变更记录中分批撤销。", saved + " saved. Undo by batch in history."));
     } finally { if (saved && !signal.aborted) onApplied(); }
   }
 
+  // Matching and paging belong to the assistant. The Library importer keeps the full worksheet.
+  if (attachment) {
+    if (phase === "idle") return null;
+    const finished = phase === "saved";
+    const waiting = phase === "matched";
+    const retry = phase === "failed";
+    const reviewCount = ready.filter(row => !!row.reviewNote).length;
+    return <div className="ga-bibliography" role="group" aria-label={t("题录编目","Bibliography")}>
+      <span role="status">{waiting
+        ? ready.length ? t("已核对题录，尚未写入馆藏。","Ready to catalogue. Nothing saved yet.")
+          : missingType ? null : t("没有匹配到未编目的文献。","No matching uncatalogued documents.")
+        : status}</span>
+      {waiting && reviewCount > 0 && <span>{t(`其中 ${reviewCount} 份带核对提示。`,`${reviewCount} with review notes.`)}</span>}
+      {(waiting || finished) && missingType > 0 && <span>{t(`${missingType} 份缺少可识别的资料类型，暂不写入。`,
+        `${missingType} without a recognised type will be skipped.`)}</span>}
+      {finished && ready.length > 0 && <span>{t(`另有 ${ready.length} 份未写入。`,`${ready.length} not saved.`)}</span>}
+      {waiting && ready.length > 0 && <button type="button" className="button button--primary" disabled={busy}
+        onClick={() => void run(apply)}>{t(`确认写入 ${ready.length} 份`,`Confirm saving ${ready.length}`)}</button>}
+      {(retry || (finished && ready.length > 0)) && <button type="button" disabled={busy}
+        onClick={() => void run(signal => load(attachment,signal))}>{t("重新核对","Recheck")}</button>}
+      {!!onDismiss && <button type="button" aria-label={t("收起编目","Dismiss cataloguing")} disabled={busy} onClick={onDismiss}>×</button>}
+      {(waiting || finished || retry) && (notes.length > 0 || reviewCount > 0) && <details>
+        <summary>{t("查看说明","View notes")}</summary>
+        <pre>{[...notes,...ready.flatMap(row=>row.reviewNote ? [row.filename+" · "+row.reviewNote] : [])].join("\n")}</pre>
+      </details>}
+    </div>;
+  }
+
   const body = <>
-    {onDismiss && <button type="button" disabled={busy} onClick={onDismiss}>{t("收起本次题录预览","Dismiss bibliography preview")}</button>}
     <p>{selected ? t("只匹配本批勾选的未编目 PDF。", "Only checked uncatalogued PDFs in this batch.") :
       t("匹配整个馆藏中未编目的 PDF。", "Match uncatalogued PDFs in this Library.")}
       {t("支持 Excel、CSV、TSV。支持刊名、卷期、页码、DOI、作者和译校等列。题名必填，缺文件名时用题名匹配。不会重跑 AI 或修改原文件。",
         " Use XLSX, CSV or TSV with Filename, Title, Author, Year, Publisher and Type. Title is required and used when Filename is blank. No AI or file changes.")}</p>
-    {attachment ? <button type="button" className="button button--primary" disabled={busy || selected?.length === 0}
-      onClick={() => void run(signal => load(attachment, signal))}>{t("整表匹配并预览编目", "Match entire table and preview")}</button> :
-      <input type="file" aria-label={t("选择题录表", "Choose bibliography table")} accept=".xlsx,.csv,.tsv" disabled={busy || selected?.length === 0}
-      onChange={e => { const file = e.target.files?.[0]; e.target.value = ""; if (file) void run(signal => load(file, signal)); }}/>}
+    <input type="file" aria-label={t("选择题录表", "Choose bibliography table")} accept=".xlsx,.csv,.tsv" disabled={busy || selected?.length === 0}
+      onChange={e => { const file = e.target.files?.[0]; e.target.value = ""; if (file) void run(signal => load(file, signal)); }}/>
     {status && <p role="status">{status}</p>}
     {notes.length > 0 && <details><summary>{t("未匹配及说明", "Skipped rows and notes")} · {notes.length}</summary>
       <pre style={{maxHeight:200, overflow:"auto", whiteSpace:"pre-wrap"}}>{notes.join("\n")}</pre></details>}
@@ -210,6 +241,5 @@ export function CatalogueTableImport({api, libraryId, selected, zh, busy, onBusy
         onClick={() => void run(apply)}>{t("确认将表中题录写入馆藏", "Confirm catalogue changes")} · {ready.length}</button>
     </>}
   </>;
-  return attachment ? <div style={{maxHeight:"34dvh",overflow:"auto"}}>{body}</div> :
-    <details className="catalog-preparation"><summary>{t("导入已有题录", "Import existing bibliography")}</summary>{body}</details>;
+  return <details className="catalog-preparation"><summary>{t("导入已有题录", "Import existing bibliography")}</summary>{body}</details>;
 }

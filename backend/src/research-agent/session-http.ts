@@ -87,7 +87,7 @@ export async function registerResearchAgentSessionHttp(app: FastifyInstance, ses
         attachment: {type:"object",additionalProperties:false,required:["format","profileRevision","credentialRevision"],
           oneOf:[{required:["text"],not:{anyOf:[{required:["parts"]},{required:["digest"]}]}},{required:["parts","digest"],not:{required:["text"]}}],
           properties:{cataloguePreview:{type:"object",additionalProperties:false,required:["matched","flagged","notices"],
-            properties:{matched:{type:"integer",minimum:0},flagged:{type:"integer",minimum:0},notices:{type:"integer",minimum:0}}},
+            properties:{matched:{type:"integer",minimum:0},flagged:{type:"integer",minimum:0},notices:{type:"integer",minimum:0},ready:{type:"integer",minimum:0}}},
             parts:{type:"integer",minimum:1},digest:{type:"string",pattern:"^[0-9a-f]{64}$"},format:{type:"string",enum:[...RESEARCH_ATTACHMENT_FORMATS]},text:{type:"string",minLength:1,maxLength:INLINE_ATTACHMENT_BYTES},
             profileRevision:{type:"integer",minimum:1},credentialRevision:{type:"integer",minimum:0}}},
         webEnabled: { type: "boolean" }, desktopOcr: { type: "object" },

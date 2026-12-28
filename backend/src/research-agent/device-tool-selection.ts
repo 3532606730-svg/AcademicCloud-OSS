@@ -422,7 +422,7 @@ export function researchToolsForModel(step: ProviderStep, memberDevice: boolean,
   }
   // Keep discovery, execution and follow-up together when managing the Library.
   for (const group of [
-    [CATALOGUE_DISCOVERY_TOOL, START_CATALOGUING, CATALOGUING_STATUS, "read_cataloguing_details"],
+    [CATALOGUE_DISCOVERY_TOOL, START_CATALOGUING, CATALOGUING_STATUS, "read_cataloguing_details", "read_catalogue_changes"],
     [LIBRARY_PDF_STATES_TOOL, START_LIBRARY_TEXT, READ_LIBRARY_TEXT],
   ]) {
     if (navigation.module === "library" || navigation.module === "catalogue" || group.some(name => selected.has(name))) {

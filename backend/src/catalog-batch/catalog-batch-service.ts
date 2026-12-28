@@ -93,6 +93,7 @@ interface PlannedItem {
 }
 
 interface StoredCatalogPlan {
+  table: boolean;
   actorId: string;
   libraryId: string;
   expiresAt: Date;
@@ -467,6 +468,7 @@ export class CatalogBatchService {
     const planId = randomBytes(32).toString("base64url");
     const expiresAt = new Date(now.getTime() + CATALOG_PLAN_TTL_MILLISECONDS);
     this.#plans.set(planId, {
+      table: plans.length > 0 && plans.every(item => !!item.tableSourceId),
       actorId: actor.id, libraryId, expiresAt, memoryBytes,
       items: new Map(plans.map((entry) => [entry.public.resourceId, entry])), completed: new Map(),
     });
@@ -489,6 +491,95 @@ export class CatalogBatchService {
     this.#requireOwnerManager(actor, libraryId, this.#persistence.repositories);
     if (!plan) throw new CatalogBatchError("plan_expired");
     if (plan.actorId !== actor.id || plan.libraryId !== libraryId) throw new CatalogBatchError("not_found");
+    const write = (selection: CatalogApplySelection): CatalogApplyResult => this.#persistence.runInTransaction(repositories => {
+      const library = this.#requireOwnerManager(actor, libraryId, repositories);
+      const planned = plan.items.get(selection.resourceId);
+      const item = planned?.public;
+      if (!planned || !item || item.previewVersion !== selection.previewVersion) throw new CatalogBatchError("stale");
+      // Undo can arrive from another client while source verification is in flight.
+      if (repositories.catalogBatchHistory.batch(actor.id, libraryId, planId)?.stoppedAt) throw new CatalogBatchError("stale");
+      const completed = plan.completed.get(selection.resourceId);
+      if (completed) {
+        if (completed.materialType !== selection.materialType) throw new CatalogBatchError("conflict");
+        return { ...completed.result, replayed: true as const };
+      }
+      if (item.category === "stale") throw new CatalogBatchError("stale");
+      if (item.category === "collision") return { resourceId: item.resourceId, status: "collision" as const, displayName: item.currentFilename };
+      if (item.category === "unknown" || item.category === "excluded") throw new CatalogBatchError("invalid_input");
+      const needsType = Boolean(planned.suggestion && planned.nextMetadata?.materialType === null);
+      if (needsType !== (selection.materialType !== undefined)) throw new CatalogBatchError("invalid_input");
+      const holding = repositories.libraries.findHoldingByFile(libraryId, item.resourceId);
+      const file = holding ? repositories.files.findByDomainId(library.ownerDomainId, item.resourceId) : null;
+      if (!holding || !file || file.state !== "active") throw new CatalogBatchError("stale");
+      const metadata = repositories.metadata.findMetadata(library.ownerDomainId, holding.recordId);
+      const bibliography = repositories.bibliography.findProfile(library.ownerDomainId, holding.recordId);
+      const authorities = repositories.bibliography.listFieldAuthorities(library.ownerDomainId, holding.recordId);
+      const before = catalogSnapshot(holding,file,metadata,bibliography,authorities);
+      if (planned.snapshotVersion !== before.version) {
+        throw new CatalogBatchError("stale");
+      }
+      if (item.category === "unchanged") return { resourceId: item.resourceId, status: "unchanged" as const, displayName: item.currentFilename };
+      if (item.requiresAcknowledgement.humanConflict && selection.acknowledgeHumanConflict !== true
+        || item.requiresAcknowledgement.clear && selection.acknowledgeClear !== true
+        || item.requiresAcknowledgement.evidence && selection.acknowledgeEvidence !== true) {
+        return { resourceId: item.resourceId, status: "acknowledgement_required" as const, displayName: item.currentFilename };
+      }
+      if (item.renameStatus === "proposed" && item.proposedFilename) {
+        const collision = repositories.files.findAvailableByDomainName(library.ownerDomainId, file.folderId, item.proposedFilename);
+        if (collision && collision.id !== file.id) return { resourceId: item.resourceId, status: "collision" as const, displayName: file.displayName };
+      }
+      if (!planned.file || !planned.holding || !planned.library || !planned.nextMetadata || !planned.nextBibliography) {
+        throw new CatalogBatchError("stale");
+      }
+      if (planned.tableSourceId) {
+        const source = repositories.files.findCurrentDocumentSource(item.resourceId);
+        if (source?.sourceId !== planned.tableSourceId || !sourceMatchesFile(source, file)
+          || file.displayName !== item.currentFilename) throw new CatalogBatchError("stale");
+      }
+      const suggestion = planned.suggestion;
+      if (suggestion) {
+        const source = repositories.files.findCurrentDocumentSource(item.resourceId);
+        const latest = currentSuggestion(repositories, holding, file, library.ownerDomainId);
+        if (source?.sourceId !== suggestion.sourceId || !sourceMatchesFile(source, file) ||
+          latest.id !== suggestion.runId || latest.status !== suggestion.status) throw new CatalogBatchError("stale");
+      }
+      this.#applyPlan(actor, planned, repositories, selection.materialType);
+      const appliedFile = repositories.files.findByDomainId(library.ownerDomainId, file.id)!;
+      const changes = item.fields.filter(field => field.proposedAuthority === "human" || ["set","clear","conflict"].includes(field.operation))
+        .map(field => ({field:field.field,before:field.currentValue ?? null,after:field.proposedValue ?? null}));
+      if (selection.materialType) changes.push({ field: "materialType", before: null, after: selection.materialType });
+      recordCatalogChange(repositories,actor.id,planId,library.ownerDomainId,holding,appliedFile,before,this.#now(),changes);
+      if (planned.tableSourceId) {
+        repositories.derivedJobs.stopQueuedCatalogue(actor.id, libraryId, file.id,
+          catalogSourceIdentity(file).sourceFingerprint, this.#now());
+      }
+      if (suggestion) {
+        if (!repositories.suggestions.updateStatus(library.ownerDomainId, suggestion.runId, suggestion.status, "accepted")) {
+          throw new CatalogBatchError("conflict");
+        }
+        repositories.catalogBatchHistory.recordAcceptance(actor.id, libraryId, planId, item.resourceId, suggestion.runId, suggestion.status);
+      }
+      return {
+        resourceId: item.resourceId,
+        status: "applied" as const,
+        displayName: item.renameStatus === "proposed" ? item.proposedFilename : item.currentFilename,
+      };
+    });
+    const failure = (selection: CatalogApplySelection, error: unknown): CatalogApplyResult => {
+      const code = error instanceof CatalogBatchError ? error.code : "conflict";
+      return { resourceId: selection.resourceId, displayName: null,
+        status: code === "stale" || code === "not_found" || code === "invalid_input" ? code : "conflict" };
+    };
+    const publish = (selection: CatalogApplySelection, result: CatalogApplyResult) => {
+      if (!result.replayed && (result.status === "applied" || result.status === "unchanged")) {
+        plan.completed.set(selection.resourceId, { result: { ...result }, materialType: selection.materialType });
+      }
+    };
+    if (plan.table) {
+      const results = this.#commitGroups(selected, write, failure);
+      results.forEach((result, index) => publish(selected[index]!, result));
+      return results;
+    }
     const results: CatalogApplyResult[] = [];
     for (const selection of selected) {
       try {
@@ -500,91 +591,33 @@ export class CatalogBatchService {
           if (this.#plans.get(planId) !== plan || plan.expiresAt <= this.#now()) throw new CatalogBatchError("stale");
           if (!objectMatchesFile(object, target.file)) throw new CatalogBatchError("stale");
         }
-        const result = this.#persistence.runInTransaction((repositories) => {
-          const library = this.#requireOwnerManager(actor, libraryId, repositories);
-          const planned = plan.items.get(selection.resourceId);
-          const item = planned?.public;
-          if (!planned || !item || item.previewVersion !== selection.previewVersion) throw new CatalogBatchError("stale");
-          // Undo can arrive from another client while source verification is in flight.
-          if (repositories.catalogBatchHistory.batch(actor.id, libraryId, planId)?.stoppedAt) throw new CatalogBatchError("stale");
-          const completed = plan.completed.get(selection.resourceId);
-          if (completed) {
-            if (completed.materialType !== selection.materialType) throw new CatalogBatchError("conflict");
-            return { ...completed.result, replayed: true as const };
-          }
-          if (item.category === "stale") throw new CatalogBatchError("stale");
-          if (item.category === "collision") return { resourceId: item.resourceId, status: "collision" as const, displayName: item.currentFilename };
-          if (item.category === "unknown" || item.category === "excluded") throw new CatalogBatchError("invalid_input");
-          const needsType = Boolean(planned.suggestion && planned.nextMetadata?.materialType === null);
-          if (needsType !== (selection.materialType !== undefined)) throw new CatalogBatchError("invalid_input");
-          const holding = repositories.libraries.findHoldingByFile(libraryId, item.resourceId);
-          const file = holding ? repositories.files.findByDomainId(library.ownerDomainId, item.resourceId) : null;
-          if (!holding || !file || file.state !== "active") throw new CatalogBatchError("stale");
-          const metadata = repositories.metadata.findMetadata(library.ownerDomainId, holding.recordId);
-          const bibliography = repositories.bibliography.findProfile(library.ownerDomainId, holding.recordId);
-          const authorities = repositories.bibliography.listFieldAuthorities(library.ownerDomainId, holding.recordId);
-          const before = catalogSnapshot(holding,file,metadata,bibliography,authorities);
-          if (planned.snapshotVersion !== before.version) {
-            throw new CatalogBatchError("stale");
-          }
-          if (item.category === "unchanged") return { resourceId: item.resourceId, status: "unchanged" as const, displayName: item.currentFilename };
-          if (item.requiresAcknowledgement.humanConflict && selection.acknowledgeHumanConflict !== true
-            || item.requiresAcknowledgement.clear && selection.acknowledgeClear !== true
-            || item.requiresAcknowledgement.evidence && selection.acknowledgeEvidence !== true) {
-            return { resourceId: item.resourceId, status: "acknowledgement_required" as const, displayName: item.currentFilename };
-          }
-          if (item.renameStatus === "proposed" && item.proposedFilename) {
-            const collision = repositories.files.findAvailableByDomainName(library.ownerDomainId, file.folderId, item.proposedFilename);
-            if (collision && collision.id !== file.id) return { resourceId: item.resourceId, status: "collision" as const, displayName: file.displayName };
-          }
-          if (!planned.file || !planned.holding || !planned.library || !planned.nextMetadata || !planned.nextBibliography) {
-            throw new CatalogBatchError("stale");
-          }
-          if (planned.tableSourceId) {
-            const source = repositories.files.findCurrentDocumentSource(item.resourceId);
-            if (source?.sourceId !== planned.tableSourceId || !sourceMatchesFile(source, file)
-              || file.displayName !== item.currentFilename) throw new CatalogBatchError("stale");
-          }
-          const suggestion = planned.suggestion;
-          if (suggestion) {
-            const source = repositories.files.findCurrentDocumentSource(item.resourceId);
-            const latest = currentSuggestion(repositories, holding, file, library.ownerDomainId);
-            if (source?.sourceId !== suggestion.sourceId || !sourceMatchesFile(source, file) ||
-              latest.id !== suggestion.runId || latest.status !== suggestion.status) throw new CatalogBatchError("stale");
-          }
-          this.#applyPlan(actor, planned, repositories, selection.materialType);
-          const appliedFile = repositories.files.findByDomainId(library.ownerDomainId, file.id)!;
-          const changes = item.fields.filter(field => field.proposedAuthority === "human" || ["set","clear","conflict"].includes(field.operation))
-            .map(field => ({field:field.field,before:field.currentValue ?? null,after:field.proposedValue ?? null}));
-          if (selection.materialType) changes.push({ field: "materialType", before: null, after: selection.materialType });
-          recordCatalogChange(repositories,actor.id,planId,library.ownerDomainId,holding,appliedFile,before,this.#now(),changes);
-          if (planned.tableSourceId) {
-            repositories.derivedJobs.stopQueuedCatalogue(actor.id, libraryId, file.id,
-              catalogSourceIdentity(file).sourceFingerprint, this.#now());
-          }
-          if (suggestion) {
-            if (!repositories.suggestions.updateStatus(library.ownerDomainId, suggestion.runId, suggestion.status, "accepted")) {
-              throw new CatalogBatchError("conflict");
-            }
-            repositories.catalogBatchHistory.recordAcceptance(actor.id, libraryId, planId, item.resourceId, suggestion.runId, suggestion.status);
-          }
-          return {
-            resourceId: item.resourceId,
-            status: "applied" as const,
-            displayName: item.renameStatus === "proposed" ? item.proposedFilename : item.currentFilename,
-          };
-        });
-        if (result.status === "applied" || result.status === "unchanged") {
-          plan.completed.set(selection.resourceId, { result, materialType: selection.materialType });
-        }
+        const result = write(selection);
+        publish(selection, result);
         results.push(result);
-      } catch (error: unknown) {
-        const code = error instanceof CatalogBatchError ? error.code : "conflict";
-        results.push({
-          resourceId: selection.resourceId,
-          status: code === "stale" ? "stale" : code === "not_found" ? "not_found" : code === "invalid_input" ? "invalid_input" : "conflict",
-          displayName: null,
-        });
+      } catch (error) {
+        results.push(failure(selection, error));
+      }
+    }
+    return results;
+  }
+
+  // Each write already opens a transaction, which becomes a savepoint inside
+  // the group. Never continue inside a failed group: SQLite RAISE(ROLLBACK)
+  // can destroy the outer transaction as well as the failing savepoint.
+  #commitGroups<T, R>(items: T[], write: (item: T) => R, failure: (item: T, error: unknown) => R): R[] {
+    const size = 25;
+    const results: R[] = [];
+    for (let i = 0; i < items.length; i += size) {
+      const group = items.slice(i, i + size);
+      try {
+        results.push(...this.#persistence.runInTransaction(() => group.map(write)));
+      } catch {
+        // No result escapes before COMMIT. Retry independently so a rejected
+        // row or deferred constraint cannot discard its valid neighbours.
+        for (const item of group) {
+          try { results.push(write(item)); }
+          catch (error) { results.push(failure(item, error)); }
+        }
       }
     }
     return results;
@@ -625,13 +658,15 @@ export class CatalogBatchService {
       });
     });
     const ids = repositories.catalogBatchHistory.resources(actor.id, libraryId, batchId);
-    const results = ids.map((resourceId): CatalogUndoResult => {
-      try {
-        return this.#persistence.runInTransaction(transaction => this.#undoItem(actor, libraryId, batchId, resourceId, transaction));
-      } catch {
-        return { resourceId, displayName: null, status: "conflict" };
-      }
-    });
+    const restore = (resourceId: string) => this.#persistence.runInTransaction(transaction =>
+      this.#undoItem(actor, libraryId, batchId, resourceId, transaction));
+    const conflict = (resourceId: string): CatalogUndoResult => ({ resourceId, displayName: null, status: "conflict" });
+    const results = this.#plans.get(batchId)?.table
+      ? this.#commitGroups(ids, restore, conflict)
+      : ids.map(resourceId => {
+        try { return restore(resourceId); }
+        catch { return conflict(resourceId); }
+      });
     return [...stopped,...results];
   }
 

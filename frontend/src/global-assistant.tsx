@@ -254,7 +254,7 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
   const tableContext = JSON.stringify([accountId, agent.state?.conversation.conversationId, context.module,
     context.libraryId, context.selectedHoldings, scope, searchKey, !!context.catalogueApplied, broker.request?.id]);
   const [tableReport, setTableReport] = useState<{key:string; file:ExtractedTable;
-    summary:{matched:number;flagged:number;notices:number}} | null>(null);
+    summary:{matched:number;ready:number;flagged:number;notices:number}} | null>(null);
   const [sentTable,setSentTable] = useState<{key:string;file:ExtractedTable} | null>(null);
   useLayoutEffect(() => { setTableReport(null); setSentTable(null); }, [tableContext]);
   useLayoutEffect(() => { if (attachment.draft) setSentTable(null); }, [attachment.draft]);

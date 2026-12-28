@@ -310,6 +310,14 @@ export async function openLocalWorkstation(options: { databasePath: string; data
         }
         return result;
       },
+      deviceCataloguingHistory:async(id,libraryId,cursor)=>{
+        if (id!==accountId) throw new ResearchToolError("not_found_or_forbidden");
+        const result=await host.deviceEvidence?.(id,"library_cataloguing_history",{libraryId,cursor}) as
+          {statusCode:number;body?:import("../catalog-batch/history.js").CatalogBatchHistoryPage}|undefined;
+        if (result && [401,403,404].includes(result.statusCode)) throw new ResearchToolError("not_found_or_forbidden");
+        if (!result?.body || result.statusCode!==200) throw new ResearchToolError("context_unavailable");
+        return result.body;
+      },
       deviceCataloguingDetails:async(id,libraryId,input)=>{
         if (id!==accountId) throw new ResearchToolError("not_found_or_forbidden");
         const result=await host.deviceEvidence?.(id,"library_cataloguing_details",{libraryId,...input}) as

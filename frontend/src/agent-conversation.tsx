@@ -570,7 +570,7 @@ export function AgentConversation({ dock, api, wordContext, visible = true, sepa
           </Suspense>
         </div>)}
       {message.role === "assistant" && api?.libraryCataloguingStatus && message.cataloguingBatches?.map(batch =>
-        <LibraryBatchProgress key={batch.batchId} api={api} {...batch} />)}
+        <CatalogueStatusDisclosure key={batch.batchId} api={api} {...batch} />)}
       {message.role === "assistant" && api?.libraryOcrStatus && message.ocrBatches?.map(batch =>
         <LibraryBatchProgress key={"ocr-" + batch.batchId} kind="ocr" api={api} {...batch} />)}
       {message.role==="assistant" && message.state==="complete" && message.hasDiscussionPage && message.runId && onOpenDiscussionPage && <div className="ga-citations">
@@ -613,7 +613,7 @@ export function AgentConversation({ dock, api, wordContext, visible = true, sepa
       const payload = event.payload;
       return event.type === "tool_state" && payload !== null && typeof payload === "object" && !Array.isArray(payload)
         && payload.toolName === CATALOGUE_DISCOVERY_TOOL && payload.state === "completed";
-    }) && <CatalogueDiscoveryResults key={run.runId} api={api} libraryId={run.catalogueLibraryId} />}
+    }) && <CatalogueStatusDisclosure key={run.runId} api={api} libraryId={run.catalogueLibraryId} />}
     {!active && run && run.status !== "completed" && <><p className="agent-dock-note" role="status">
       {submitted}{" "}
       {readerFailure ? text(readerFailure[0], readerFailure[1]) : runFailure ?? toolFailure ?? failure ?? text("这次没有完成。可以重试。", "This did not finish. Try again.")}</p>
@@ -660,4 +660,16 @@ export function AgentConversation({ dock, api, wordContext, visible = true, sepa
     </section>}
     {!state.conversation.messages.length && !active && <p className="visually-hidden">{text("这个会话还没有消息。", "This conversation has no messages yet.")}</p>}
   </div>;
+}
+
+// Only subscribe to an old queue when the researcher asks for its progress.
+function CatalogueStatusDisclosure(props: { api: AcademicCloudApi; libraryId: string; batchId?: string }) {
+  const [open,setOpen] = useState(false);
+  const zh = useLanguage().language === "zh-CN";
+  return <details className="ga-tools" onToggle={event=>setOpen(event.currentTarget.open)}>
+    <summary>{props.batchId ? (zh ? "查看后台编目进度" : "View background cataloguing")
+      : (zh ? "查看馆藏清单" : "View library list")}</summary>
+    {open && (props.batchId ? <LibraryBatchProgress {...props} batchId={props.batchId} /> :
+      <CatalogueDiscoveryResults api={props.api} libraryId={props.libraryId} />)}
+  </details>;
 }

@@ -17,7 +17,7 @@ export const INLINE_ATTACHMENT_BYTES = 8 * 1024 * 1024;
 export const RESEARCH_ATTACHMENT_FORMATS = ["csv","tsv","txt","xlsx","bib","ris","json","md","docx","pdf"] as const;
 export interface ResearchAttachment {
   /** Untrusted client observation only. Cannot select holdings or authorize writes. */
-  cataloguePreview?: { matched: number; flagged: number; notices: number };
+  cataloguePreview?: { matched: number; flagged: number; notices: number; ready?: number };
   format: typeof RESEARCH_ATTACHMENT_FORMATS[number];
   text: string;
   profileRevision: number;

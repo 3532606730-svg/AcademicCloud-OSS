@@ -107,7 +107,8 @@ function availableForRun(version:string, context:ToolContext, tool:ToolDefinitio
   const {scope, workspace, desktopOcrCatalogue, devicePageOcr}=context;
   // A matched table already has a human-reviewed write path. A second extraction
   // would target the entire Library even when only some rows matched.
-  if (tool.name==="start_library_cataloguing" && context.attachment?.cataloguePreview?.matched) return false;
+  if (tool.name==="start_library_cataloguing" && context.attachment?.cataloguePreview) return false;
+  if (tool.name==="read_catalogue_changes") return !!operationLibrary(scope,workspace) && workspace?.navigation.selectedHoldings===undefined;
   if (tool.name==="read_attached_file") return !!context.attachment && ["auto","none","library","project","objects"].includes(scope.kind);
   if (tool.name==="inspect_workstation") return ["auto","library","project","objects"].includes(scope.kind);
   if (scope.kind==="objects" && (tool.name==="read_classical_transcriptions" || tool.name==="read_document_page_mappings" ||

@@ -66,6 +66,12 @@ export const ACADEMICCLOUD_CAPABILITY_REGISTRY: readonly PlatformCapabilityEntry
   },
   // --- 1. Library & Catalogue ---
   {
+    id:"cap.library.catalogue_changes",domain:"library_catalogue",title:"Check recorded catalogue changes and undos",
+    coreService:"catalogBatchHistory.history",httpRoutes:["GET /api/libraries/:libraryId/catalog-batches/history"],
+    agentExposure:"exposed_read",agentTools:["read_catalogue_changes"],approvalPolicy:"read_only",
+    rationale:"Only counts from the current account's authorized Library history. No record contents.",
+  },
+  {
     id:"cap.library.cataloguing_queue",domain:"library_catalogue",title:"Queue whole-Library cataloguing",coreService:"LibraryCataloguingQueue.start",
     httpRoutes:["POST /api/libraries/:libraryId/metadata/cataloguing-queue","POST /api/libraries/:libraryId/metadata/cataloguing-queue/selected"],agentExposure:"exposed_write",agentTools:["start_library_cataloguing"],
     approvalPolicy:"user_request",rationale:"Managers can queue eligible source generations on the existing zero-fee Local Pull worker.",
