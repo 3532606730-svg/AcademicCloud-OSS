@@ -749,7 +749,7 @@ export class LibraryService {
       const library = this.#requireMember(accountId, libraryId, repositories);
       const search = prepareSearch(rawQuery, limit, cursor, filters, sort, { accountId, libraryId, ...(resourceIds && { resourceIds }) }, mode);
       repositories.libraries.refreshSearchProjection(library.ownerDomainId, mode);
-      const candidates = repositories.libraries.searchHoldingsPage(library.id, search);
+      const candidates = repositories.libraries.searchHoldingsPage(library.id, search, accountId);
       const visible = candidates.slice(0, limit);
       const projected = projectLibraryHoldings(library.ownerDomainId, visible.map((item) => item.holding), repositories);
       return {

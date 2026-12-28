@@ -24,6 +24,7 @@ import { SqliteCatalogBatchHistory } from "./catalog-batch-history.js";
 export class SqlitePersistence implements Persistence {
   readonly repositories: RepositorySet;
   readonly #database: SqliteDatabase;
+  #transaction: { publishSearch?: () => void } | undefined;
 
   constructor(database: SqliteDatabase) {
     this.#database = database;
@@ -38,7 +39,7 @@ export class SqlitePersistence implements Persistence {
       favorites: new SqliteFavoriteRepository(database),
       audit: new SqliteAuditRepository(database),
       research: new SqliteScholarlyRepository(database),
-      libraries: new SqliteLibraryRepository(database),
+      libraries: new SqliteLibraryRepository(database, publish => { if (this.#transaction) this.#transaction.publishSearch = publish; }),
       contributions: new SqliteContributionRepository(database),
       credentialResets: new SqliteCredentialResetRepository(database),
       metadata: new SqliteCanonicalMetadataRepository(database),
@@ -51,7 +52,17 @@ export class SqlitePersistence implements Persistence {
   }
 
   runInTransaction<T>(work: (repositories: RepositorySet) => T): T {
-    return this.#database.transaction(() => work(this.repositories)).immediate();
+    // Never carry a candidate list across a rollback or out of a nested savepoint.
+    const previous = this.#transaction;
+    const current: { publishSearch?: () => void } | undefined = this.#database.inTransaction ? undefined : {};
+    this.#transaction = current;
+    try {
+      const result = this.#database.transaction(() => work(this.repositories)).immediate();
+      current?.publishSearch?.();
+      return result;
+    } finally {
+      this.#transaction = previous;
+    }
   }
 
   isReady(): boolean {

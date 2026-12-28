@@ -5,7 +5,7 @@ import type { CatalogueMatchRow, LibraryRepository } from "../../library/reposit
 import { exactSearchRank, normalizeForMatch, type HoldingCursor, type PreparedSearch, type SearchSortKey } from "../../library/search.js";
 import { matchesCombinedSearch, searchTextOrder, searchTextFromOrder } from "../../library/search-projection.js";
 import { SqliteSearchProjection } from "./search-projection.js";
-import { librarySearchSql, librarySearchParameters } from "./library-search-query.js";
+import { librarySearchSql, librarySearchPageSql, librarySearchParameters } from "./library-search-query.js";
 import { catalogueSortExpression } from "./library-catalogue-sort.js";
 import { CATALOGUE_SORTS, catalogueSortKey, isCatalogueSort } from "../../library/catalogue-sort.js";
 import type {
@@ -270,6 +270,21 @@ function sortedAfterClause(direction: "asc" | "desc", terms: string[]): string {
   return `AND (${terms.join(", ")}) ${compare} (${params.join(", ")})`;
 }
 
+// A bound on speculative look-ahead, never on how many matches can be paged.
+const SEARCH_WINDOW = 2048;
+interface SearchHit { id: string; rank: number }
+interface SearchWindow {
+  libraryId: string;
+  identity: string;
+  accountId: string;
+  revision: string;
+  start: string;
+  after: string;
+  offset: number;
+  hits: SearchHit[];
+  more: boolean;
+}
+
 export class SqliteLibraryRepository implements LibraryRepository {
   #catalogueProcessing?: BetterSqlite3.Statement<{ libraryId: string; accountId: string; ids: string },
     { fileId: string; sourceId: string | null; sharedOcr: number; ownOcr: number; sharedIndex: number }>;
@@ -291,9 +306,16 @@ export class SqliteLibraryRepository implements LibraryRepository {
   readonly #listSorted: ReadonlyMap<LibraryHoldingSort, SortedStatements>;
   #titles?: {libraryId: string; keys: Map<string, string>; characters: number} | undefined;
   readonly #searchProjection: SqliteSearchProjection;
-  readonly #searchStatements = new Map<string, BetterSqlite3.Statement<Record<string, string | number | null>, HoldingRow & { match_rank: number; catalogue_order?: string }>>();
+  readonly #searchStatements = new Map<string, BetterSqlite3.Statement<Record<string, string | number | null>, SearchHit>>();
+  readonly #pageStatements = new Map<string, BetterSqlite3.Statement<{libraryId: string; page: string}, HoldingRow & {match_rank: number; catalogue_order?: string}>>();
+  #window?: SearchWindow;
+  readonly #revision;
 
-  constructor(private readonly database: SqliteDatabase) {
+  constructor(private readonly database: SqliteDatabase, private readonly afterCommit?: (publish: () => void) => void) {
+    // total_changes covers this connection, data_version covers every other writer.
+    this.#revision = database.prepare<[], {revision: string}>(
+      "SELECT total_changes() || ':' || data_version AS revision FROM pragma_data_version");
+
     // Deterministic Han→pinyin sort keys for the title sorts. Registered before
     // any statement that references pinyin_key(...) is prepared.
     database.function("pinyin_key", { deterministic: true }, (value: unknown) => (
@@ -702,13 +724,36 @@ export class SqliteLibraryRepository implements LibraryRepository {
     return this.#searchProjection.refresh(ownerDomainId, mode);
   }
 
-  searchHoldingsPage(libraryId: string, search: PreparedSearch): Array<{ holding: LibraryHolding; key: SearchSortKey }> {
-    let statement = this.#searchStatements.get(search.sort);
-    if (!statement) {
-      statement = this.database.prepare(librarySearchSql(holdingColumns, search.sort));
-      this.#searchStatements.set(search.sort, statement);
+  searchHoldingsPage(libraryId: string, search: PreparedSearch, accountId?: string): Array<{ holding: LibraryHolding; key: SearchSortKey }> {
+    const revision = this.#revision.get()!.revision;
+    const previous = this.#window;
+    const cursor = JSON.stringify(search.after?.key ?? null);
+    const same = accountId && previous && previous.libraryId === libraryId && previous.accountId === accountId
+      && previous.revision === revision && previous.identity === search.identity;
+    const position = same && previous.start === cursor ? 0 : same && previous.after === cursor ? previous.offset : -1;
+    let hits: SearchHit[], more: boolean, start = cursor, offset = 0;
+    if (previous && position >= 0 && (!previous.more || previous.hits.length > position + search.limit)) {
+      ({hits, more, start} = previous);
+      offset = position;
+    } else {
+      const statementKey = search.resourceIds ? search.sort + ":selected" : search.sort;
+      let statement = this.#searchStatements.get(statementKey);
+      if (!statement) {
+        statement = this.database.prepare(librarySearchSql(search.sort, !!search.resourceIds));
+        this.#searchStatements.set(statementKey, statement);
+      }
+      const limit = accountId && this.afterCommit ? SEARCH_WINDOW : search.limit + 1;
+      hits = statement.all({...librarySearchParameters(libraryId, search), limit});
+      more = hits.length === limit;
     }
-    return statement.all(librarySearchParameters(libraryId, search)).map((row) => {
+
+    let page = this.#pageStatements.get(search.sort);
+    if (!page) {
+      page = this.database.prepare(librarySearchPageSql(holdingColumns, search.sort));
+      this.#pageStatements.set(search.sort, page);
+    }
+    const rows = page.all({libraryId, page: JSON.stringify(hits.slice(offset, offset + search.limit + 1))});
+    const result = rows.map((row) => {
       const holding = toHolding(row);
       let key: SearchSortKey;
       if (search.sort === "relevance") key = [row.match_rank, holding.file.id];
@@ -720,6 +765,13 @@ export class SqliteLibraryRepository implements LibraryRepository {
       } else key = [holding.file.sizeBytes, holding.file.id];
       return { holding, key };
     });
+    if (accountId) {
+      const next = {accountId, libraryId, identity: search.identity, revision, more, start, hits,
+        after: result.length > search.limit ? JSON.stringify(result[search.limit - 1]!.key) : "",
+        offset: offset + search.limit};
+      this.afterCommit?.(() => { this.#window = next; });
+    }
+    return result;
   }
 
   listHoldingsSorted(

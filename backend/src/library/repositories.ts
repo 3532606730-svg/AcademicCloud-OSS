@@ -35,7 +35,7 @@ export interface LibraryRepository {
   /** Authorization precedes refresh; only this domain's changed records are rebuilt. */
   refreshSearchProjection(ownerDomainId: string, mode: PreparedSearch["mode"]): number;
   /** SQL selects, ranks, sorts and pages before any candidate metadata hydration. */
-  searchHoldingsPage(libraryId: string, search: PreparedSearch): Array<{ holding: LibraryHolding; key: SearchSortKey }>;
+  searchHoldingsPage(libraryId: string, search: PreparedSearch, accountId?: string): Array<{ holding: LibraryHolding; key: SearchSortKey }>;
   /**
    * Keyset-paginated holdings under a deterministic server-side sort. `after`
    * carries the sort's own comparison fields: primary (ISO timestamp for

@@ -1,4 +1,4 @@
-import {ACTIVE_CATALOGUE_HOLDINGS} from "./library-holdings.js";
+import {ACTIVE_CATALOGUE_HOLDINGS, ACTIVE_LIBRARY_HOLDINGS} from "./library-holdings.js";
 import { normalizeForMatch, type LibrarySearchSort, type PreparedSearch } from "../../library/search.js";
 import { searchTextOrder } from "../../library/search-projection.js";
 import { isCatalogueSort } from "../../library/catalogue-sort.js";
@@ -14,7 +14,7 @@ function sortExpressions(sort: LibrarySearchSort): string[] {
   return ["size_sort", "file_order"];
 }
 
-export function librarySearchSql(holdingColumns: string, sort: LibrarySearchSort): string {
+export function librarySearchSql(sort: LibrarySearchSort, selected: boolean): string {
   const descending = sort === "newest" || sort.endsWith("_desc");
   const direction = descending ? "DESC" : "ASC";
   const comparator = descending ? "<" : ">";
@@ -26,17 +26,12 @@ export function librarySearchSql(holdingColumns: string, sort: LibrarySearchSort
   const titleSort = sort === "title_asc" || sort === "title_desc";
   return `
     WITH ranked AS MATERIALIZED (
-      SELECT files.id AS candidate_file_id, scholarly_artifacts.id AS candidate_artifact_id,
-        search_text_order(files.id) AS file_order,
-        ${isCatalogueSort(sort) ? `${catalogueSortExpression(sort)} AS catalogue_order,` : ""}
-        ${sort === "newest" || sort === "oldest"
-          ? "search_epoch(scholarly_artifacts.created_at) AS created_sort, search_text_order(scholarly_artifacts.id) AS artifact_order,"
-          : ""}
-        ${sort === "size_asc" || sort === "size_desc" ? "files.size_bytes AS size_sort," : ""}
-        ${titleSort ? `
-          CASE WHEN p.canonical_title IS NULL THEN search_text_order(pinyin_key(files.display_name)) ELSE p.pinyin_order END AS pinyin_order,
-          CASE WHEN p.canonical_title IS NULL THEN search_text_order(files.display_name) ELSE p.title_order END AS title_order,
-        ` : ""}
+      SELECT files.id AS candidate_file_id,
+        ${isCatalogueSort(sort) ? "scholarly_records.id, scholarly_records.owner_domain_id," : ""}
+        ${sort.startsWith("year_") ? "scholarly_record_metadata.date_statement," : ""}
+        ${sort === "newest" || sort === "oldest" ? "scholarly_artifacts.created_at, scholarly_artifacts.id AS artifact_id," : ""}
+        ${sort === "size_asc" || sort === "size_desc" ? "files.size_bytes," : ""}
+        ${titleSort ? "p.canonical_title, p.pinyin_order AS pinyin, p.title_order AS title, files.display_name," : ""}
         CASE
           WHEN @queryCompact = '' THEN 0
           WHEN @exact = 1 THEN search_exact_rank(@query, p.canonical_title, files.display_name,
@@ -53,11 +48,11 @@ export function librarySearchSql(holdingColumns: string, sort: LibrarySearchSort
             OR (@foldedQuery <> '' AND instr(search_han_fold(search_normalize(files.display_name)), @foldedQuery) > 0) THEN 6
           ELSE -1
         END AS match_rank
-      ${ACTIVE_CATALOGUE_HOLDINGS}
+      ${sort.startsWith("year_") ? ACTIVE_CATALOGUE_HOLDINGS : ACTIVE_LIBRARY_HOLDINGS}
       JOIN scholarly_search_projection p
         ON p.record_id = scholarly_records.id AND p.owner_domain_id = libraries.owner_domain_id
       WHERE libraries.id = @libraryId
-        AND (@resourceIds IS NULL OR files.id IN (SELECT value FROM json_each(@resourceIds)))
+        ${selected ? "AND files.id IN (SELECT value FROM json_each(@resourceIds))" : ""}
         AND (@materialClass IS NULL OR json_extract(p.filters_json, '$.materialClass') = @materialClass)
         AND (@editionType IS NULL OR EXISTS(SELECT 1 FROM json_each(p.filters_json, '$.editionType') WHERE value = @editionType))
         ${filters.map((field) => `AND (@${field} IS NULL OR EXISTS(SELECT 1 FROM json_each(p.filters_json, '$.${field}') WHERE instr(value, @${field}) > 0))`).join("\n")}
@@ -75,18 +70,44 @@ export function librarySearchSql(holdingColumns: string, sort: LibrarySearchSort
         AND (@readingStatus IS NULL OR EXISTS (
           SELECT 1 FROM personal_reading_states reading
           WHERE reading.account_id = @privateAccountId AND reading.file_id = files.id AND reading.status = @readingStatus))
-    ), candidates AS MATERIALIZED (
-      SELECT * FROM ranked
-      WHERE match_rank >= 0 AND (@hasAfter = 0 OR ${after})
-      ORDER BY ${terms.map((term) => `${term} ${direction}`).join(", ")}
-      LIMIT @limit
+    ), ordered AS (
+      SELECT candidate_file_id, match_rank,
+        ${isCatalogueSort(sort) ? `${catalogueSortExpression(sort, "ranked")} AS catalogue_order,` : ""}
+        ${sort === "newest" || sort === "oldest"
+          ? "search_epoch(created_at) AS created_sort, search_text_order(artifact_id) AS artifact_order," : ""}
+        ${sort === "size_asc" || sort === "size_desc" ? "size_bytes AS size_sort," : ""}
+        ${titleSort ? `
+          CASE WHEN canonical_title IS NULL THEN search_text_order(pinyin_key(display_name)) ELSE pinyin END AS pinyin_order,
+          CASE WHEN canonical_title IS NULL THEN search_text_order(display_name) ELSE title END AS title_order,
+        ` : ""}
+        search_text_order(candidate_file_id) AS file_order
+      FROM ranked WHERE match_rank >= 0
     )
-    SELECT ${holdingColumns}, candidates.match_rank${isCatalogueSort(sort) ? ", candidates.catalogue_order" : ""}
-    ${ACTIVE_CATALOGUE_HOLDINGS}
-    JOIN candidates ON candidates.candidate_file_id = files.id
-      AND candidates.candidate_artifact_id = scholarly_artifacts.id
-    WHERE libraries.id = @libraryId
-    ORDER BY ${terms.map((term) => `candidates.${term} ${direction}`).join(", ")}
+    SELECT candidate_file_id AS id, match_rank AS rank FROM ordered
+    WHERE @hasAfter = 0 OR ${after}
+    ORDER BY ${terms.map((term) => `${term} ${direction}`).join(", ")}
+    LIMIT @limit
+  `;
+}
+
+// Re-read the current holding, source and bibliographic facts for this page only.
+// The window carries neither file contents nor displayed metadata.
+export function librarySearchPageSql(holdingColumns: string, sort: LibrarySearchSort): string {
+  return `
+    SELECT ${holdingColumns}, json_extract(page.value, '$.rank') AS match_rank
+      ${isCatalogueSort(sort) ? `, ${catalogueSortExpression(sort)} AS catalogue_order` : ""}
+    FROM json_each(@page) page
+    CROSS JOIN files ON files.id = json_extract(page.value, '$.id') AND files.state = 'active'
+    CROSS JOIN libraries ON libraries.id = @libraryId AND libraries.owner_domain_id = files.owner_domain_id
+    CROSS JOIN scholarly_artifact_versions ON scholarly_artifact_versions.stored_file_id = files.id
+      AND scholarly_artifact_versions.owner_domain_id = files.owner_domain_id
+    CROSS JOIN scholarly_artifacts ON scholarly_artifacts.id = scholarly_artifact_versions.artifact_id
+      AND scholarly_artifacts.owner_domain_id = files.owner_domain_id AND scholarly_artifacts.attachment_state = 'attached'
+    CROSS JOIN scholarly_records ON scholarly_records.id = scholarly_artifacts.record_id
+      AND scholarly_records.owner_domain_id = files.owner_domain_id
+    LEFT JOIN scholarly_record_metadata ON scholarly_record_metadata.record_id = scholarly_records.id
+      AND scholarly_record_metadata.owner_domain_id = files.owner_domain_id
+    ORDER BY page.key
   `;
 }
 
