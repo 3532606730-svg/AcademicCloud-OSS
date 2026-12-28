@@ -509,6 +509,7 @@ export class DesktopLocalCoreHost {
               if (account?.state!=="online" || signal?.aborted) break;
               confirmed=await readAgentLibrary(kind,input,{...connection,authority:account});
             }
+            if (confirmed?.unreachable && (kind==="catalogue_page" || kind==="catalogue_summary")) return null;
             const deviceLibrary=this.deviceLibrary?.();
             // A cached online observation may predate a disconnect. Only a fresh
             // offline account lease may reopen the cached edition. HTTP denials

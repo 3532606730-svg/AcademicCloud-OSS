@@ -378,6 +378,18 @@ export async function openLocalWorkstation(options: { databasePath: string; data
         }
         return value as import("../research-agent/contracts.js").Json;
       },
+      deviceInventory: async (id, libraryId, cursor, digestOnly) => {
+        if (id !== accountId) throw new ResearchToolError("not_found_or_forbidden");
+        const response = await host.deviceEvidence?.(id, "catalogue_page", {libraryId, cursor, inventory: digestOnly ? "digest" : "full"});
+        if (!response || typeof response !== "object") throw new ResearchToolError("context_unavailable");
+        if ("error" in response) {
+          if (response.error === "inventory_unsupported") return undefined;
+          throw new ResearchToolError(response.error === "not_found" ? "not_found_or_forbidden" : "context_unavailable");
+        }
+        if ("digest" in response && digestOnly && typeof response.digest === "string") return {digest: response.digest};
+        if ("pages" in response && !digestOnly && Array.isArray(response.pages)) return {pages: response.pages};
+        throw new ResearchToolError("context_unavailable");
+      },
       deviceCataloguePage: async (id,libraryId,cursor,limit) => {
         const page = id === accountId ? await host.deviceEvidence?.(id,"catalogue_page",{libraryId,cursor,limit}) as CatalogueDiscoveryPage | null : null;
         if (!page || !Array.isArray(page.entries) || page.entries.length > limit || !(page.nextCursor === null || typeof page.nextCursor === "string")) {

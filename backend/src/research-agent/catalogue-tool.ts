@@ -7,9 +7,12 @@ import { providerDigest, providerInteger, providerJson, providerObject } from ".
 import type { ResearchAgentStore } from "./store.js";
 import { ResearchToolError, type RegisteredResearchTool } from "./tool-registry.js";
 
-const PAGE_SIZE = 50;
-const MAX_LISTED_TITLES = 500;
-const MAX_INVENTORY_PAGES = MAX_LISTED_TITLES / PAGE_SIZE;
+import { inventoryDigest, INVENTORY_PAGE_SIZE as PAGE_SIZE, INVENTORY_PAGES as MAX_INVENTORY_PAGES,
+  type InventoryPage } from "../library/catalogue-inventory.js";
+
+const MAX_LISTED_TITLES = PAGE_SIZE * MAX_INVENTORY_PAGES;
+export type InventoryReader = (account: string, library: string, cursor: string | null, digestOnly: boolean) =>
+  Promise<{pages: InventoryPage[]} | {digest: string} | undefined>;
 // Leave room for the receipt, continuation, separators and canonical JSON accounting.
 const INVENTORY_BYTES = 240 * 1024;
 const continuation = /^([a-f0-9]{64}):([0-9]|[1-4][0-9]|50):([A-Za-z0-9_-]{0,8000})$/u;
@@ -47,12 +50,15 @@ export function renderCatalogueSummary(value: Json): string {
 
 /** With listTitles the model also gets the list itself (title, OCR and index state), so it can work with the books rather than only the count. */
 export function createCatalogueDiscoveryTool(store: ResearchAgentStore, library: Pick<LibraryService, "discoverCatalogue">,
-  options: { listTitles?: boolean; scopedRecords?: boolean; readPage?: CataloguePageReader; readSummary?: CatalogueSummaryReader; explicitRecordsOnly?: boolean; paged?: boolean } = {}): RegisteredResearchTool {
+  options: { listTitles?: boolean; scopedRecords?: boolean; readPage?: CataloguePageReader; readInventory?: InventoryReader; readSummary?: CatalogueSummaryReader; explicitRecordsOnly?: boolean; paged?: boolean } = {}): RegisteredResearchTool {
   const listTitles = options.listTitles === true;
   const scopedRecords = options.scopedRecords === true;
   const paged = scopedRecords && options.paged === true;
   const cursorSchema = { type:"string",pattern:continuation.source };
-  async function read(context: CoreExecutionContext, input: Json, savedDigest?: string): Promise<Json> {
+  // Hints contain only hashes. A miss (including after restart) performs a full live read.
+  const fingerprints = new Map<string, string>();
+  async function read(context: CoreExecutionContext, input: Json, saved?: Json): Promise<Json> {
+    const savedDigest = (saved as {identityDigest?:string} | undefined)?.identityDigest;
     const libraryId = store.inRunTransaction(context, run => {
       const { scope, workspace } = run.envelope;
       if (options.explicitRecordsOnly && (input as {records?:boolean}).records && scope.kind !== "library") throw new ResearchToolError("tool_not_allowed");
@@ -81,7 +87,7 @@ export function createCatalogueDiscoveryTool(store: ResearchAgentStore, library:
     const resume = after && continuation.exec(after);
     let cursor: string | null = resume && resume[3] || null;
     let pages = 0, bytes = 0, nextCursor: string | undefined;
-    function collect(page: CatalogueDiscoveryPage) {
+    function collect(page: InventoryPage) {
       if (context.signal.aborted) throw new ResearchToolError("cancelled");
       if (page.entries.length > PAGE_SIZE || (page.nextCursor !== null &&
           (!/^[A-Za-z0-9_-]{1,8000}$/u.test(page.nextCursor) || page.nextCursor === cursor || cursors.has(page.nextCursor))))
@@ -137,7 +143,32 @@ export function createCatalogueDiscoveryTool(store: ResearchAgentStore, library:
       cursor = page.nextCursor;
     }
     try {
-      if (options.readPage) {
+      let windowDigest: string | undefined;
+      let batch: InventoryPage[] | undefined;
+      if (windowed && options.readInventory) {
+        const verify = saved && fingerprints.get(providerDigest([context.authenticatedAccountId, libraryId, input, saved]));
+        const load = (digestOnly: boolean) => options.readInventory!(context.authenticatedAccountId, libraryId, cursor, digestOnly);
+        let live = await load(!!verify);
+        if (context.signal.aborted) throw new ResearchToolError("cancelled");
+        if (live && "digest" in live) {
+          if (verify && saved && live.digest === verify) return saved;
+          // A changed row may be past the byte boundary. Compare the actual visible window below.
+          live = await load(false);
+        }
+        if (live) {
+          if (!("pages" in live) || !Array.isArray(live.pages) || !live.pages.length || live.pages.length > MAX_INVENTORY_PAGES)
+            throw new ResearchToolError("context_unavailable");
+          batch = live.pages;
+          windowDigest = inventoryDigest(batch);
+        }
+      }
+      if (batch) {
+        for (const page of batch) {
+          collect(page);
+          if (cursor === null || nextCursor) break;
+        }
+        if (cursor !== null && !nextCursor) throw new ResearchToolError("context_unavailable");
+      } else if (options.readPage) {
         do {
           collect(await options.readPage(context.authenticatedAccountId, libraryId, cursor, PAGE_SIZE));
         } while (cursor !== null && !nextCursor);
@@ -153,9 +184,14 @@ export function createCatalogueDiscoveryTool(store: ResearchAgentStore, library:
         uncataloguedPdfCount: files.size, noRetainedOcrCount, noSharedIndexCount, noCurrentSourceCount,
       } : {};
       const identityDigest = legacy && legacy.digest("hex") === savedDigest ? savedDigest : digest.digest("hex");
-      return { ...totals, identityDigest,
+      const result: Json = { ...totals, identityDigest,
         ...(nextCursor && { nextCursor }),
         ...(includeTitles ? { libraryId, items, listed: items.length } : {}) };
+      if (windowDigest) {
+        if (fingerprints.size >= 64) fingerprints.delete(fingerprints.keys().next().value!);
+        fingerprints.set(providerDigest([context.authenticatedAccountId, libraryId, input, result]), windowDigest);
+      }
+      return result;
     } catch (error) {
       if (error instanceof HoldingSortError) throw new ResearchToolError("source_changed");
       if (error instanceof LibraryError && error.code === "not_found") throw new ResearchToolError("not_found_or_forbidden");
@@ -192,8 +228,7 @@ export function createCatalogueDiscoveryTool(store: ResearchAgentStore, library:
     execute: async (context, input) => ({ ok: true, value: await read(context, input), receiptIds: [], operationReceiptId: null }),
     async revalidate(context, input, result, phase) {
       if (phase === "fresh" || !result.ok) return;
-      const {identityDigest} = result.value as {identityDigest:string};
-      if (providerJson(await read(context, input, identityDigest)) !== providerJson(result.value)) throw new ResearchToolError("source_changed");
+      if (providerJson(await read(context, input, result.value)) !== providerJson(result.value)) throw new ResearchToolError("source_changed");
     },
   };
 }

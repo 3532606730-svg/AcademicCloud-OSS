@@ -1,4 +1,4 @@
-import { describeRunFailureDetail, FAILURE, FailureReference, manuscriptProposalFailure, submittedOperations } from "./agent-failure.tsx";
+import { catalogueReadFailure, describeRunFailureDetail, FAILURE, FailureReference, manuscriptProposalFailure, submittedOperations } from "./agent-failure.tsx";
 import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { HistoricalTaskStatus } from "./shared-project-tasks.tsx";
 import { deviceTextLabel } from "./device-text-receipt.ts";
@@ -499,7 +499,7 @@ export function AgentConversation({ dock, api, wordContext, visible = true, sepa
   const runFailureCode = runState && typeof runState === "object" && !Array.isArray(runState) && typeof runState.reason === "string" ? runState.reason : null;
   const detailedFailure = state.failureDetail ? describeRunFailureDetail(state.failureDetail, language === "zh-CN", run?.status === "paused", lastFailure) : null;
   const submitted = run && submittedOperations(run, language === "zh-CN");
-  const runFailure = detailedFailure ?? (runFailureCode ? text(...(FAILURE[runFailureCode] ?? FAILURE.provider_failure!))
+  const runFailure = detailedFailure ?? catalogueReadFailure(runFailureCode, lastFailure, language === "zh-CN") ?? (runFailureCode ? text(...(FAILURE[runFailureCode] ?? FAILURE.provider_failure!))
     : run?.status === "cancelled" ? text("已停止", "Stopped") : null);
   const citedPage = (runId?: string | null) => runId && onOpenSource
     ? (resourceId: string, sourceId: string, page: number) => onOpenSource(runId, resourceId, sourceId, page) : undefined;

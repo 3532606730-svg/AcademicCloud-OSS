@@ -34,7 +34,7 @@ export const FAILURE: Record<string, [string, string]> = {
   lease_lost: ["这次运行被打断了。可以重试。", "This run was interrupted. Try again."],
   cancelled: ["已停止", "Stopped"],
   no_evidence: ["此范围没有可用原文。", "No source text is available in this scope."],
-  source_changed: ["文献或页码已变化，请重新选取范围。", "The source or page changed. Select the scope again."],
+  source_changed: ["未能确认资料与上次读取时一致，请重新查询。", "Could not confirm the sources still match the earlier read. Run the query again."],
   original_not_cached: ["本机没有可用的当前版本原件。请在工作站缓存原件后重新提议。", "The current original is not cached. Save it on this device and request OCR again."],
   approval_mismatch: ["执行设备或批准记录已变化。请在当前客户端重新提议。", "The device or approval changed. Request OCR again from this app."],
   approval_unavailable: ["未能确认本机识别状态。请检查连接并重试。", "Device OCR status could not be confirmed. Check the connection and try again."],
@@ -68,8 +68,17 @@ export function manuscriptProposalFailure(item: ReturnType<typeof lastToolFailur
     "This manuscript change failed validation and was not submitted. Check the location and content of the edit."];
 }
 
+export function catalogueReadFailure(code: string | null, last: ReturnType<typeof lastToolFailure>, zh: boolean) {
+  if (last?.toolName !== "discover_uncatalogued_library_pdfs" || last.code !== "context_unavailable" ||
+      (code !== "source_changed" && code !== "context_unavailable")) return null;
+  return zh ? "未能核对完整的未编目清单。请检查与资料库的连接，再问一次。"
+    : "Could not verify the full list of uncatalogued PDFs. Check the Library connection and ask again.";
+}
+
 export function describeRunFailureDetail(detail: RunFailureDetail, zh: boolean, paused = false, lastFailure: ReturnType<typeof lastToolFailure> = null) {
   const code = detail.diagnosticCode;
+  const catalogue = catalogueReadFailure(code, lastFailure, zh);
+  if (catalogue) return catalogue;
   if (code === "registry_retired") return zh
     ? "更新后，旧版任务已停止，历史记录已保留。请先核对已完成的操作，再发起新任务。"
     : "This task stopped after an update. Its history is saved. Check completed actions before starting a new task.";

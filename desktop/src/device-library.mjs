@@ -52,6 +52,12 @@ export async function readAgentLibrary(kind, input, connection) {
     path = "/api/research-agent/context/" + (kind === "reader_page" ? "page?" : "source?") + params;
   } else if (kind === "library_scope") {
     if (libraryId !== null && !validId(libraryId)) return null;
+  } else if (kind === "catalogue_page" && input.inventory !== undefined) {
+    if (!validId(libraryId) || !["full", "digest"].includes(input.inventory) ||
+        (cursor != null && (typeof cursor !== "string" || !cursor || cursor.length > 8000))) return null;
+    path += "/" + libraryId + "/catalogue-discovery?" + new URLSearchParams({
+      filter:"uncatalogued", inventory:input.inventory, ...(cursor && {cursor}),
+    });
   } else if (kind === "catalogue_summary") {
     if (!validId(libraryId)) return null;
     path += "/" + libraryId + "/catalogue-discovery?filter=uncatalogued&summary=1";
@@ -107,6 +113,15 @@ export async function readAgentLibrary(kind, input, connection) {
   const requiresProtocol = (kind==="source_locator" && input.coverage===true) ||
     (kind==="library_text_states" && !!cursor) || (kind==="holdings_search" && input.mode==="exact");
   const response = await requestAccountJson({...connection, path, method:"GET", requiresProtocol, maxResponseBytes:2 * 1024 * 1024});
+  if (kind === "catalogue_page" || kind === "catalogue_summary") {
+    // The host refreshes the account before retrying a lost read. Never retry denials or writes.
+    if (!connection.signal?.aborted && [502,503,504].includes(response.statusCode)) return {unreachable:true};
+    if (kind === "catalogue_page" && input.inventory) {
+      if ([401,403,404].includes(response.statusCode)) return {error:"not_found"};
+      if ((response.statusCode === 400 && ["invalid_query","invalid_request"].includes(response.body?.error)) ||
+          (response.statusCode === 200 && Array.isArray(response.body?.entries))) return {error:"inventory_unsupported"};
+    }
+  }
   if (kind === "catalogue_summary") {
     if ([401,403,404].includes(response.statusCode)) return {error:"not_found"};
     if ((response.statusCode === 400 && ["invalid_query","invalid_request"].includes(response.body?.error))

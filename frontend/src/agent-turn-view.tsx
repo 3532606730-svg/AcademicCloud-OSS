@@ -136,6 +136,8 @@ function activityFailure(item:SummarizedToolItem,text:(cn:string,en:string)=>str
     return text("证据卡所需信息尚未核实", "Evidence card details could not be verified");
   if (item.toolName==="read_document_page_mappings" && item.code==="context_unavailable")
     return text("需先读取此页，页码尚未核实", "Read the page first. Its printed number is unverified");
+  if (item.toolName==="discover_uncatalogued_library_pdfs" && item.code==="context_unavailable")
+    return text("暂时无法读取未编目清单", "Could not read the uncatalogued list");
   if (item.toolName==="read_indexed_pages" && item.code==="context_unavailable")
     return text("暂时无法读取指定页面", "Could not read the requested page");
   if (item.toolName==="search_indexed_passages" && item.code==="context_unavailable")

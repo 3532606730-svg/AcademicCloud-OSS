@@ -11,6 +11,7 @@ export const TOOL_LABELS: Record<string, [string, string]> = {
   read_current_selection: ["读取选区", "Read selected text"],
   read_canonical_metadata: ["查看书目", "Read catalogue record"],
   read_library_provenance: ["核查文献版本", "Inspect source versions"],
+  read_catalogue_changes: ["核对编目改动", "Check catalogue changes"],
   discover_uncatalogued_library_pdfs: ["查找未编目的 PDF", "Find uncatalogued PDFs"],
   start_library_cataloguing: ["提交编目请求", "Submit cataloguing request"],
   read_cataloguing_details: ["查看编目明细", "Read cataloguing details"],

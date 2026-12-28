@@ -9,6 +9,7 @@ import { DriveError } from "../drive/drive-service.js";
 import { metadataDetailToCsl } from "../citation/csl-mapping.js";
 import { MetadataError, type CanonicalMetadataService } from "../metadata/metadata-service.js";
 import { LIBRARY_ROLES, type LibraryRole } from "./library.js";
+import { readInventory } from "./catalogue-inventory.js";
 import { LibraryError, type LibraryService } from "./library-service.js";
 import { LIBRARY_READING_FILTERS, SearchInputError, type LibrarySearchFilters } from "./search.js";
 import { HoldingSortError, LIBRARY_HOLDING_SORTS } from "./holding-sort.js";
@@ -241,13 +242,14 @@ export async function registerLibraryHttp(app: FastifyInstance, service: Library
     },
   );
 
-  app.get<{ Params: LibraryParams; Querystring: { filter?: "all" | "uncatalogued" | "incomplete"; cursor?: string; limit?: number; table?: "1"; summary?: "1" } }>(
+  app.get<{ Params: LibraryParams; Querystring: { filter?: "all" | "uncatalogued" | "incomplete"; cursor?: string; limit?: number; table?: "1"; summary?: "1"; inventory?: "full" | "digest" } }>(
     "/api/libraries/:libraryId/catalogue-discovery", {
       preHandler: app.authenticate,
       schema: {
         params: { type: "object", required: ["libraryId"], properties: { libraryId: idSchema } },
         querystring: { type: "object", additionalProperties: false, properties: {
           filter: { type: "string", enum: ["all", "uncatalogued", "incomplete"] },
+          inventory: { type: "string", enum: ["full", "digest"] },
           table: { type: "string", enum: ["1"] },
           summary: { type: "string", enum: ["1"] },
           cursor: { type: "string", minLength: 1, maxLength: 8000 },
@@ -259,6 +261,11 @@ export async function registerLibraryHttp(app: FastifyInstance, service: Library
         void reply.header("cache-control", "private, no-store");
         const { filter = "uncatalogued", cursor, limit, summary } = request.query;
         const accountId = requireActor(request.authAccount).id;
+        if (request.query.inventory) {
+          if (filter !== "uncatalogued" || request.query.table || summary || limit !== undefined) throw new LibraryError("invalid_input");
+          return await readInventory(service, accountId, request.params.libraryId, cursor ?? null,
+            request.query.inventory === "digest", () => request.raw.aborted || reply.raw.destroyed);
+        }
         if (request.query.table === "1") {
           if (summary || filter !== "uncatalogued" || limit !== undefined) throw new LibraryError("invalid_input");
           return service.catalogueMatchPage(accountId, request.params.libraryId, cursor ?? null);

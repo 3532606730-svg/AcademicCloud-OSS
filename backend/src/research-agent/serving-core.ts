@@ -96,6 +96,7 @@ export interface ResearchAgentCompositionOptions {
   deviceTaskHoldings?: import("./deep-research-service.js").DeviceTaskHoldings;
   deviceLibraryScope?: (accountId: string) => string | null;
   devicePage?: import("./indexed-reader.js").WorkstationIndexedPage;
+  deviceInventory?: import("./catalogue-tool.js").InventoryReader;
   deviceCatalogueSummary?: import("./catalogue-tool.js").CatalogueSummaryReader;
   deviceCataloguePage?: import("./catalogue-tool.js").CataloguePageReader;
   deviceLibraryTextStates?: import("./library-state-tool.js").LibraryTextStatesReader;
@@ -252,6 +253,7 @@ export function createResearchAgentCore(services: ResearchAgentCoreServices, opt
   const baseHandlers = [...reads,...createResearchOperationTools(operations).map(withDeviceSources),
       ...(workspaceWrite ? createResearchWorkspaceWriteTools(operations) : []),
       createCatalogueDiscoveryTool(store, services.library, { listTitles: true, scopedRecords: true, paged:true,
+        ...(options.deviceInventory && {readInventory:options.deviceInventory}),
         ...(options.deviceCatalogueSummary && {readSummary:options.deviceCatalogueSummary}),
         ...(options.deviceCataloguePage && {readPage:options.deviceCataloguePage}) }),
       createLibraryPdfStatesTool(store, readPdfStates),
