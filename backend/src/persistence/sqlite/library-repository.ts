@@ -336,7 +336,11 @@ export class SqliteLibraryRepository implements LibraryRepository {
       return key;
     });
     database.function("search_han_fold", { deterministic: true }, foldHistoricalVariants);
-    database.function("search_normalize", { deterministic: true }, (value: string) => normalizeForMatch(value));
+    // Test both spellings in one pass over the live name, including after renames.
+    database.function("search_filename_matches", { deterministic: true }, (name: string, query: string, folded: string) => {
+      const compact = normalizeForMatch(name);
+      return compact.includes(query) || (folded && foldHistoricalVariants(compact).includes(folded)) ? 1 : 0;
+    });
     database.function("search_text_order", { deterministic: true }, (value: string) => searchTextOrder(value));
     database.function("search_epoch", { deterministic: true }, (value: string) => new Date(value).getTime());
     database.function("search_combined", { deterministic: true }, matchesCombinedSearch);

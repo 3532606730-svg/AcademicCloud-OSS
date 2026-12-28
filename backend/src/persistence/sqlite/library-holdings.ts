@@ -13,6 +13,24 @@ export const ACTIVE_LIBRARY_HOLDINGS = holdingFrom + versions() + active;
 const catalogueMetadata = `LEFT JOIN scholarly_record_metadata ON scholarly_record_metadata.owner_domain_id = scholarly_records.owner_domain_id
   AND scholarly_record_metadata.record_id = scholarly_records.id`;
 export const ACTIVE_CATALOGUE_HOLDINGS = ACTIVE_LIBRARY_HOLDINGS + " " + catalogueMetadata;
+// Walk the projection's clustered (domain, record) key once for whole-library
+// searches. Looking up each wide projection by record can repeatedly page in
+// overflow data. Keep the attachment and file checks in the same snapshot.
+export function searchHoldingsFrom(selected: boolean, withDate: boolean): string {
+  const holdings = selected
+    ? ACTIVE_LIBRARY_HOLDINGS + ` JOIN scholarly_search_projection p
+        ON p.record_id = scholarly_records.id AND p.owner_domain_id = libraries.owner_domain_id`
+    : `FROM libraries
+      CROSS JOIN scholarly_search_projection p ON p.owner_domain_id = libraries.owner_domain_id
+      CROSS JOIN scholarly_records ON scholarly_records.id = p.record_id
+        AND scholarly_records.owner_domain_id = libraries.owner_domain_id
+      CROSS JOIN scholarly_artifacts INDEXED BY scholarly_artifacts_record_index
+        ON scholarly_artifacts.owner_domain_id = scholarly_records.owner_domain_id
+        AND scholarly_artifacts.record_id = scholarly_records.id
+    ` + versions("CROSS JOIN") + active;
+  return withDate ? holdings + " " + catalogueMetadata : holdings;
+}
+
 // SQLite's CROSS JOIN fixes the outer loops for time-ordered reads. Seek the
 // attached artifacts in this domain before looking up their records and files.
 export const CHRONOLOGICAL_HOLDINGS = `FROM libraries

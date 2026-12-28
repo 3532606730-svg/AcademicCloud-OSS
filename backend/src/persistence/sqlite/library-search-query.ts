@@ -1,4 +1,4 @@
-import {ACTIVE_CATALOGUE_HOLDINGS, ACTIVE_LIBRARY_HOLDINGS} from "./library-holdings.js";
+import { searchHoldingsFrom } from "./library-holdings.js";
 import { normalizeForMatch, type LibrarySearchSort, type PreparedSearch } from "../../library/search.js";
 import { searchTextOrder } from "../../library/search-projection.js";
 import { isCatalogueSort } from "../../library/catalogue-sort.js";
@@ -38,19 +38,16 @@ export function librarySearchSql(sort: LibrarySearchSort, selected: boolean): st
             CASE WHEN instr(p.filters_json, @escapedLiteral) > 0 THEN p.filters_json END)
           WHEN p.title_compact <> '' AND p.title_compact = @queryCompact THEN 0
           WHEN instr(p.title_compact, @queryCompact) > 0
-            OR (@foldedQuery <> '' AND instr(search_han_fold(p.title_compact), @foldedQuery) > 0) THEN 1
+            OR (p.title_compact <> '' AND @foldedQuery <> '' AND instr(search_han_fold(p.title_compact), @foldedQuery) > 0) THEN 1
           WHEN instr(p.people_text, ' ' || @queryCompact || ' ') > 0 THEN 2
           WHEN instr(p.people_text, @queryCompact) > 0
             OR (@combinedQuery = 1 AND search_combined(p.people_json, p.title_compact, @query) = 1) THEN 3
           WHEN instr(p.identifiers_text, ' ' || @queryCompact || ' ') > 0 THEN 4
           WHEN instr(p.other_text, @queryCompact) > 0 THEN 5
-          WHEN instr(search_normalize(files.display_name), @queryCompact) > 0
-            OR (@foldedQuery <> '' AND instr(search_han_fold(search_normalize(files.display_name)), @foldedQuery) > 0) THEN 6
+          WHEN search_filename_matches(files.display_name, @queryCompact, @foldedQuery) = 1 THEN 6
           ELSE -1
         END AS match_rank
-      ${sort.startsWith("year_") ? ACTIVE_CATALOGUE_HOLDINGS : ACTIVE_LIBRARY_HOLDINGS}
-      JOIN scholarly_search_projection p
-        ON p.record_id = scholarly_records.id AND p.owner_domain_id = libraries.owner_domain_id
+      ${searchHoldingsFrom(selected, sort.startsWith("year_"))}
       WHERE libraries.id = @libraryId
         ${selected ? "AND files.id IN (SELECT value FROM json_each(@resourceIds))" : ""}
         AND (@materialClass IS NULL OR json_extract(p.filters_json, '$.materialClass') = @materialClass)
