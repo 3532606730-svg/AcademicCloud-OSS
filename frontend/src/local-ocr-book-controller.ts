@@ -22,6 +22,7 @@ export interface BookOcrState {
   book: LocalOcrBookProgress | null;
   physicalPage: number | null;
   errorCode?: string;
+  failedPages?: number[];
 }
 const code = (error: unknown) => error && typeof error === "object" && "code" in error ? String(error.code) : error instanceof Error ? error.message : "request_failed";
 const pending = (job: LocalOcrJob) => job.state === "queued" || job.state === "running";
@@ -127,23 +128,43 @@ export class LocalOcrBookController {
               ...(options.consentConfirmed !== undefined ? { consentConfirmed: options.consentConfirmed } : {}),
             }
           : undefined;
+      const failedPages: number[] = [];
+      let firstFailure = "";
       for (const target of missing) {
         if (!current()) throw new Error("cancelled");
         if (value.pages.some((page) => page.physicalPage === target)) continue;
         physicalPage = target;
+        let captureFailure = false;
         const outcome = await active.page.recognize(
           { resourceId: input.resourceId, sourceId: input.sourceId, physicalPage: target },
           deviceId,
-          { capture: (signal) => document.capture(target, signal), isCurrent: current },
+          { capture: async signal => {
+            try { return await document.capture(target, signal); }
+            catch (error) {
+              captureFailure = ["ocr_image_too_large", "ocr_frame_unavailable"].includes(code(error));
+              throw error;
+            }
+          }, isCurrent: current },
           (step) => emit(step.state),
           recognizeOptions,
-        );
+        ).catch(error => {
+          if (!captureFailure || !current()) throw error;
+          firstFailure ||= code(error);
+          failedPages.push(target);
+          return null;
+        });
+        if (captureFailure && current()) continue;
         if (!current() || !outcome) throw new Error("cancelled");
         // Do not retain the rendered image or a book-sized array of machine text.
         appendCheckpoint(value, outcome.result);
         book = value; emit("checking");
         value = await refresh();
         if (value.accountBusy) throw new Error("account_busy");
+      }
+      if (failedPages.length) {
+        const partial: BookOcrState = { state:"failed", book, physicalPage:failedPages[0]!, errorCode:firstFailure, failedPages };
+        progress(partial);
+        return partial;
       }
       physicalPage = null; emit("completed");
       return { state: "completed", book, physicalPage };

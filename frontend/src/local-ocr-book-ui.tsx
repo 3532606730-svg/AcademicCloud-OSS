@@ -414,7 +414,10 @@ export function WholeBookOcr({ connection, document: sourceDocument, pageCount, 
   return <div className="local-ocr local-ocr-book">
     {enginesVisible && <section className="local-ocr__panel" aria-label={zh ? "整书私有OCR" : "Private whole-book OCR"}>
       {book && summary && <p>{zh ? `已保存 ${summary.processed}/${book.pageCount} 页 · 需核对 ${summary.issues.length} 页 · 无文字 ${summary.noText} 页` : `${summary.processed}/${book.pageCount} pages processed · ${summary.issues.length} need review · ${summary.noText} without text`}</p>}
-      {status && <p role="status">{failedPage ? (zh ? "停止在PDF第" + failedPage + "页。" : "Stopped at PDF page " + failedPage + ". ") : ""}{status}</p>}
+      {status && <p role="status">{!notice && !jobStatus && visible.failedPages?.length
+        ? (zh ? "无法生成图像的 PDF 页码为 " + visible.failedPages.join("、") + "。其余页面已处理，继续时仅重试未保存页。"
+          : "Could not capture PDF pages " + visible.failedPages.join(", ") + ". Other pages were processed. Resume to retry unsaved pages.")
+        : <>{failedPage ? (zh ? "停止在PDF第" + failedPage + "页。" : "Stopped at PDF page " + failedPage + ". ") : ""}{status}</>}</p>}
       {missing.length > 0 && !selectedCloudEngine && !serverRunning && <p>{zh ? `全书还需识别 ${missing.length} 页，从第 ${firstMissing} 页开始。` : `${missing.length} pages left in the book, starting at page ${firstMissing}.`}</p>}
       {missing.length > 0 && !serverRunning && deviceId && !nativeCloudResume && <p className="local-ocr__hint">{useBackground
         ? (zh ? "可关闭阅读器，请保持识别设备在线。" : "You can close the reader. Keep the device online.")

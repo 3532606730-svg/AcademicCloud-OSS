@@ -41,22 +41,27 @@ export class SqliteCatalogBatchHistory implements CatalogBatchHistoryRepository 
     const inserted = this.database.prepare(`INSERT INTO catalog_existing_jobs(batch_sequence,job_id)
       SELECT b.sequence,j.id FROM catalog_history_batches b JOIN derived_compute_jobs j ON j.scope_id=b.library_id
       WHERE b.actor_id=? AND b.library_id=? AND b.batch_id=? AND b.stopped_at IS NULL
-        AND j.id IN (SELECT value FROM json_each(?)) AND j.state IN ('queued','running')`)
+        AND j.id IN (SELECT value FROM json_each(?)) AND j.state IN ('queued','running') AND j.catalogue_stopped_at IS NULL`)
       .run(actorId,libraryId,batchId,JSON.stringify(jobIds));
     if (inserted.changes !== jobIds.length) throw new Error("catalogue_job_changed");
+  }
+  // Historical receipts can be inspected while upgrading a pre-133 database.
+  private hasJobStops() {
+    return !!this.database.prepare("SELECT 1 FROM pragma_table_info('derived_compute_jobs') WHERE name='catalogue_stopped_at'").get();
   }
   progress(actorId: string, libraryId: string, batchIds: string[]) {
     const byBatch = new Map<string, CataloguingStatus>();
     if (!batchIds.length) return byBatch;
-    const totals = `count(*) FILTER (WHERE j.state='queued') AS queued, count(*) FILTER (WHERE j.state='running') AS running,
+    const stop = this.hasJobStops() ? "j.catalogue_stopped_at" : "NULL";
+    const totals = `count(*) FILTER (WHERE j.state='queued' AND ${stop} IS NULL) AS queued, count(*) FILTER (WHERE j.state='running') AS running,
         count(*) FILTER (WHERE j.state='succeeded') AS succeeded,
         count(*) FILTER (WHERE ${timed}) AS samples,
         min(${startMs}) FILTER (WHERE ${timed}) AS firstStart,
         max(${finishMs}) FILTER (WHERE ${timed}) AS lastFinish,
         avg(${finishMs} - ${startMs}) FILTER (WHERE ${timed}) AS averageMs,
         ${outcomeTotals},
-        count(*) FILTER (WHERE j.state='failed') AS failed,
-        count(*) FILTER (WHERE j.state='failed' AND j.error_code='compute_authorization_changed' AND j.finished_at=owner.stopped_at) AS stopped`;
+        count(*) FILTER (WHERE j.state='failed' OR ${stop} IS NOT NULL) AS failed,
+        count(*) FILTER (WHERE ${stop} IS NOT NULL OR j.state='failed' AND j.error_code='compute_authorization_changed' AND j.finished_at=owner.stopped_at) AS stopped`;
     type Counts = {id:string; queued:number; running:number; succeeded:number; failed:number; stopped:number;
       samples:number; firstStart:number|null; lastFinish:number|null; averageMs:number|null;
       autoApplied:number; suggestions:number; noBibliography:number};
@@ -114,7 +119,7 @@ export class SqliteCatalogBatchHistory implements CatalogBatchHistoryRepository 
   attachJob(actorId: string, libraryId: string, batchId: string, jobId: string, attemptId: string): void {
     const batch = this.batch(actorId,libraryId,batchId);
     if (!batch || batch.stoppedAt || this.database.prepare(`UPDATE derived_compute_jobs SET catalog_batch_sequence=?
-      WHERE id=? AND active_attempt_id=? AND created_by_account_id=? AND scope_id=? AND state='queued' AND catalog_batch_sequence IS NULL`)
+      WHERE id=? AND active_attempt_id=? AND created_by_account_id=? AND scope_id=? AND state='queued' AND catalogue_stopped_at IS NULL AND catalog_batch_sequence IS NULL`)
       .run(batch.sequence,jobId,attemptId,actorId,libraryId).changes !== 1) throw new Error("catalogue_job_changed");
   }
   jobBatch(jobId: string, attemptId: string) {
@@ -127,7 +132,7 @@ export class SqliteCatalogBatchHistory implements CatalogBatchHistoryRepository 
     if (!batch || batch.stoppedAt !== null) return [];
     const jobs = this.database.prepare<[number],{jobId:string;attemptId:string;resourceId:string}>(`SELECT id AS jobId,
       active_attempt_id AS attemptId,resource_id AS resourceId FROM derived_compute_jobs
-      WHERE catalog_batch_sequence=? AND state IN ('queued','running') ORDER BY resource_id`).all(batch.sequence);
+      WHERE catalog_batch_sequence=? AND state IN ('queued','running') ${this.hasJobStops() ? "AND catalogue_stopped_at IS NULL" : ""} ORDER BY resource_id`).all(batch.sequence);
     // A review plan has no queue request. Close it to further selections even if every restore conflicts.
     this.database.prepare(`UPDATE catalog_history_batches SET stopped_at=? WHERE sequence=? AND
       (? OR NOT EXISTS(SELECT 1 FROM library_cataloguing_requests WHERE id=? AND account_id=? AND library_id=? AND submitted=1))`)

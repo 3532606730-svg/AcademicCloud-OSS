@@ -16,6 +16,8 @@ export const RESEARCH_MESSAGE_CHARS = 120_000;
 export const INLINE_ATTACHMENT_BYTES = 8 * 1024 * 1024;
 export const RESEARCH_ATTACHMENT_FORMATS = ["csv","tsv","txt","xlsx","bib","ris","json","md","docx","pdf"] as const;
 export interface ResearchAttachment {
+  /** Untrusted client observation only. Cannot select holdings or authorize writes. */
+  cataloguePreview?: { matched: number; flagged: number; notices: number };
   format: typeof RESEARCH_ATTACHMENT_FORMATS[number];
   text: string;
   profileRevision: number;
@@ -222,7 +224,7 @@ export interface RunEnvelope {
   desktopOcr?: import("./desktop-ocr.js").DesktopOcrReport;
   /** Explicit use of one retained OCR record for this Reader-page turn only. */
   submissionReview?: true;
-  attachment?: { digest: string; format: ResearchAttachment["format"]; bytes: number; records: number };
+  attachment?: { digest: string; format: ResearchAttachment["format"]; bytes: number; records: number; cataloguePreview?: NonNullable<ResearchAttachment["cataloguePreview"]> };
   retainedDesktopOcrId?: Id;
   /** Content of this authorized device page exists only in the active process. */
   devicePageOcr?: { digest: string; textBytes: number; truncated: boolean; correctionRevision?:number };

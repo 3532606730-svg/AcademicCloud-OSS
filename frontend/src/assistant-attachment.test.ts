@@ -48,6 +48,19 @@ it("reads visible cells across worksheets, preserving cached results and skippin
   expect(text).toContain('"[工作表 A,B]"\n42,,【公式无缓存值】');
   expect(text).toContain("最后一表");
 });
+it("reads relative and non-ASCII worksheet names without including external or hidden sheets",async()=>{
+  const names=["./worksheets/one.xml","/xl/worksheets/卷二.xml","worksheets/hidden.xml","worksheets/external.xml"];
+  const file=office("multi.xlsx",{
+    "xl/workbook.xml":'<workbook xmlns:r="urn:r"><sheets>'+names.map((_,i)=>'<sheet name="S'+i+'" r:id="r'+i+'" '+(i===2?'state="hidden"':'')+'/>').join("")+'</sheets></workbook>',
+    "xl/_rels/workbook.xml.rels":"<Relationships>"+names.map((target,i)=>'<Relationship Id="r'+i+'" Target="'+target+'" '+(i===3?'TargetMode="External"':'')+'/>').join("")+"</Relationships>",
+    ...Object.fromEntries(["one","卷二","hidden","external"].map(label=>["xl/worksheets/"+label+".xml",'<worksheet><row><c t="str"><v>'+label+'</v></c></row></worksheet>'])),
+  });
+  const {text}=await read(file);
+  expect(text).toContain("one");
+  expect(text).toContain("卷二");
+  expect(text).not.toMatch(/hidden|external/u);
+});
+
 it("reads large DOCX body text without sending hidden or deleted runs",async()=>{
   const file=office("large.docx",{"word/document.xml":'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:rPr><w:vanish/></w:rPr><w:t>secret</w:t></w:r><w:del><w:r><w:t>secret</w:t></w:r></w:del></w:p>' +
     '<w:p><w:r><w:t>大文稿</w:t></w:r></w:p>'.repeat(14000)+'</w:body></w:document>'});

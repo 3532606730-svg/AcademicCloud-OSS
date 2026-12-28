@@ -68,6 +68,17 @@ function* records(text: string, delimiter: string) {
 
 const norm = (s: string) => s.normalize("NFKC").trim().toLowerCase().replace(/\s+/gu, " ");
 
+// Column identity is a format check. Never infer a write request from prose.
+export function hasCatalogueHeader(file: ExtractedTable): boolean {
+  for (const {cells,invalid} of records(file.text, file.format === "tsv" ? "\t" : ",")) {
+    if (invalid || cells.length < 2) continue;
+    const keys = cells.map(cell => fields.get(norm(cell).replace(/[\s_-]/gu, "")));
+    if (keys.includes("title") && keys.some(key => key && key !== "title")) return true;
+    if (file.format !== "xlsx") return false;
+  }
+  return false;
+}
+
 export async function matchCatalogueTable(file: File | ExtractedTable, holdings: LibraryHolding[], signal: AbortSignal, zh: boolean):
   Promise<{ rows: Row[]; notes: string[]; verified: Set<string> }> {
   signal.throwIfAborted();
@@ -89,6 +100,7 @@ export async function matchCatalogueTable(file: File | ExtractedTable, holdings:
   }
   const matches = new Map<string, { row: Row; explicit: boolean; location: string }[]>();
   let sheet = "", number = 0;
+  let columnLabels: string[] = [];
   let columns: Partial<Record<Field, number>> | undefined;
   for (const record of records(text, format === "tsv" ? "\t" : ",")) {
     signal.throwIfAborted();
@@ -119,6 +131,7 @@ export async function matchCatalogueTable(file: File | ExtractedTable, holdings:
           (zh ? "缺少题名列，已跳过" : "Missing title column, skipped"));
         continue;
       }
+      columnLabels = cells;
       columns = header;
       continue;
     }
@@ -127,9 +140,20 @@ export async function matchCatalogueTable(file: File | ExtractedTable, holdings:
       const value = cells[columns[key]!];
       if (value) data[key] = value;
     }
-    if (Object.values(data).some(v => /^(【公式无缓存值】|【单元格无法读取】|\[Formula without cached value\]|\[Unreadable cell\])$/u.test(v))) {
-      warn(zh ? "存在无法读取的单元格" : "Unreadable cell");
-      continue;
+    // A broken optional formula is not a reason to discard the rest of a
+    // citation. Missing identity checks must never silently become weaker.
+    const unreadable = (Object.keys(data) as Field[]).filter(key =>
+      /^(【公式无缓存值】|【单元格无法读取】|\[Formula without cached value\]|\[Unreadable cell\])$/u.test(data[key]!));
+    if (unreadable.length) {
+      const labels = unreadable.map(key => columnLabels[columns![key]!]).join("、");
+      if (unreadable.some(key => ["filename","title","expectedBytes","sha256","kind"].includes(key))) {
+        warn((zh ? "无法核对，已跳过该行。请检查列 " : "Cannot verify row. Check columns ") + labels);
+        continue;
+      }
+      for (const key of unreadable) delete data[key];
+      const issue = (zh ? "未读取这些列，已保留其余字段。请检查 " : "Other fields retained. Check unreadable columns ") + labels;
+      warn(issue);
+      data.reviewNote = [data.reviewNote, issue].filter(Boolean).join(" · ");
     }
     const { filename, title, expectedBytes, ...optional } = data;
     if (!title) { warn(zh ? "缺少题名" : "Missing title"); continue; }

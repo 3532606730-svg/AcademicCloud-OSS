@@ -671,7 +671,7 @@ export interface MetadataSuggestionRun {
 export interface MetadataSuggestionResponse {
   run: MetadataSuggestionRun | null;
 }
-export type DerivedMetadataJobState = DerivedComputeJobState;
+export type DerivedMetadataJobState = DerivedComputeJobState | "stopped";
 export type DerivedMetadataJobErrorCode = DerivedComputeErrorCode;
 export interface DerivedMetadataJob extends Omit<DerivedJobSummary, "kind" | "queuePriority" | "origin"> {
   kind: "metadata_suggestion";
@@ -679,6 +679,7 @@ export interface DerivedMetadataJob extends Omit<DerivedJobSummary, "kind" | "qu
   origin?: DerivedJobOrigin;
 }
 export type MetadataCataloguingState =
+  | "stopped"
   | "not_run"
   | "queued"
   | "running"

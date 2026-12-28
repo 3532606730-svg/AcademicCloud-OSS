@@ -245,7 +245,14 @@ function envelope(v: unknown): asserts v is RunEnvelope {
   if (v.webEnabled !== undefined) bool(v.webEnabled);
   const scope = v.scope;
   if (v.attachment !== undefined) {
-    exact(v.attachment,["digest","format","records","bytes"]);
+    exact(v.attachment,["digest","format","records","bytes"],["cataloguePreview"]);
+    if (v.attachment.cataloguePreview!==undefined) {
+      const preview=v.attachment.cataloguePreview;
+      exact(preview,["matched","flagged","notices"]);
+      num(preview.matched); num(preview.flagged,0,preview.matched); num(preview.notices);
+      if ((scope.kind!=="auto" && scope.kind!=="library") || !["csv","xlsx","tsv"].includes(String(v.attachment.format))
+        || preview.matched>Number(v.attachment.records)) fail("invalid_input");
+    }
     str(v.attachment.digest,64);
     if (!SHA.test(v.attachment.digest) || !["auto","none","library","project","objects"].includes(scope.kind)
       || v.submissionReview || v.devicePageOcr || v.retainedDesktopOcrId || v.desktopOcr) fail("invalid_input");

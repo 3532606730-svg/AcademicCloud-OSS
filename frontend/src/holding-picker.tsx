@@ -41,10 +41,14 @@ export function useHoldingSearch(api: AcademicCloudApi, libraryId: string, zh: b
           fileId:row.fileId, title:row.catalogueDisplayTitle || row.canonicalTitle || row.displayName, mediaType:row.mediaType
         }), nextCursor:page.nextCursor};
       }
-      if (available?.length) return {items:available.slice(0,50).map(choice),nextCursor:null};
+      // The workspace supplies only the loaded rows, possibly in another sort order.
       if (api.listLibraryHoldingsSorted) {
         const page = await api.listLibraryHoldingsSorted(libraryId,"newest",cursor,signal);
         return {items:page.holdings.map(choice),nextCursor:page.nextCursor};
+      }
+      if (available?.length) {
+        const start = Number(cursor), end = start + 50;
+        return {items:available.slice(start,end).map(choice), nextCursor:end < available.length ? String(end) : null};
       }
       return {items:(await api.listLibraryHoldings(libraryId,signal)).map(choice),nextCursor:null};
     }

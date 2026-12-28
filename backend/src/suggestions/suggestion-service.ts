@@ -1051,7 +1051,10 @@ export class SuggestionService {
         // Dispatching it again here would race a concurrent request or sweep
         // across the provider-accepted/Core-receipt boundary.
         dispatch = false;
-      } else if (existing?.state === "failed" && existing.activeAttemptId) {
+      } else if (existing?.state === "stopped" && options.origin && options.origin !== "interactive") {
+        job = existing;
+        dispatch = false;
+      } else if ((existing?.state === "failed" || existing?.state === "stopped") && existing.activeAttemptId) {
         // GitHub may queue a clean runner and build/verify its pinned OCR
         // runtime before claiming the source. The worker capability is minted
         // only at claim time; this durable deadline bounds the entire provider

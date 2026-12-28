@@ -82,8 +82,8 @@ export async function worksheet(data: Uint8Array<ArrayBuffer>, signal: AbortSign
     try {
       const rid = Array.from(sheet.attributes).find(a => a.localName === "id")?.value;
       const target = links.find(link => link.getAttribute("Id") === rid && (link.getAttribute("TargetMode") ?? "Internal")==="Internal")
-        ?.getAttribute("Target")?.replace(/^\/xl\//u,"");
-      if (!target || !/^worksheets\/[\w.-]+\.xml$/u.test(target)) throw new Error("sheet");
+        ?.getAttribute("Target")?.replace(/^(?:\/xl\/|\.\/)/u,"");
+      if (!target || !/^worksheets\/[\p{L}\p{M}\p{N}_.-]+\.xml$/u.test(target)) throw new Error("sheet");
       const result = sheetText(xml(await part(target)),shared,zh);
       if (result.text) sections.push((sheets.length>1 ? csvCell("[" + label + "]") + "\n" : "") + result.text);
       else notes.push(label + (zh ? " 无可见文字" : " contains no visible text"));

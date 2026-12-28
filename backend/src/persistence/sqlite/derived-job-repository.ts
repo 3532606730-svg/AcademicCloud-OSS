@@ -12,6 +12,7 @@ interface JobRow {
   input_version: string;
   idempotency_key: string;
   state: DerivedComputeJobState;
+  catalogue_stopped_at: string | null;
   progress: number;
   attempts: number;
   active_attempt_id: string | null;
@@ -36,7 +37,7 @@ interface JobRow {
 }
 
 const SELECT = `
-SELECT id, kind, scope_id, resource_id, input_version, idempotency_key, state, progress,
+SELECT id, kind, scope_id, resource_id, input_version, idempotency_key, catalogue_stopped_at, state, progress,
   attempts, active_attempt_id, provider, provider_job_id, capability_token_hash,
   capability_expires_at, compute_worker_id, lease_expires_at, last_heartbeat_at,
   result_ref, result_digest, error_code, created_by_account_id,
@@ -55,7 +56,7 @@ function map(row: JobRow): DerivedJobRecord {
     resourceId: row.resource_id,
     inputVersion: row.input_version,
     idempotencyKey: row.idempotency_key,
-    state: row.state,
+    state: row.catalogue_stopped_at ? "stopped" : row.state,
     progress: row.progress,
     attempts: row.attempts,
     activeAttemptId: row.active_attempt_id,
@@ -73,7 +74,7 @@ function map(row: JobRow): DerivedJobRecord {
     createdAt: new Date(row.created_at),
     updatedAt: new Date(row.updated_at),
     startedAt: date(row.started_at),
-    finishedAt: date(row.finished_at),
+    finishedAt: date(row.catalogue_stopped_at ?? row.finished_at),
     deadlineAt: new Date(row.deadline_at),
     queuePriority: row.queue_priority,
     origin: row.origin,
@@ -125,7 +126,7 @@ export class SqliteDerivedJobRepository implements DerivedJobRepository {
       -- A newly queued/running generation is the current user-visible state.
       -- Terminal history remains available through the job-id endpoint, but an
       -- old failure must never mask a newer retry.
-      ORDER BY CASE WHEN state IN ('queued', 'running') THEN 0 ELSE 1 END,
+      ORDER BY CASE WHEN state IN ('queued', 'running') AND catalogue_stopped_at IS NULL THEN 0 ELSE 1 END,
         created_at DESC, id DESC
       LIMIT 1
     `).get(kind, scopeId, resourceId);
@@ -143,7 +144,7 @@ export class SqliteDerivedJobRepository implements DerivedJobRepository {
   findLatestMany(kind: "metadata_suggestion", scopeId: string, resourceIds: string[]): DerivedJobRecord[] {
     if (resourceIds.length === 0) return [];
     const rows = this.database.prepare<[string, string, string], JobRow>(`
-      SELECT id, kind, scope_id, resource_id, input_version, idempotency_key, state, progress,
+      SELECT id, kind, scope_id, resource_id, input_version, idempotency_key, catalogue_stopped_at, state, progress,
         attempts, active_attempt_id, provider, provider_job_id, capability_token_hash,
         capability_expires_at, compute_worker_id, lease_expires_at, last_heartbeat_at,
         result_ref, result_digest, error_code, created_by_account_id,
@@ -152,7 +153,7 @@ export class SqliteDerivedJobRepository implements DerivedJobRepository {
         SELECT derived_compute_jobs.*,
           ROW_NUMBER() OVER (
             PARTITION BY resource_id
-            ORDER BY CASE WHEN state IN ('queued', 'running') THEN 0 ELSE 1 END,
+            ORDER BY CASE WHEN state IN ('queued', 'running') AND catalogue_stopped_at IS NULL THEN 0 ELSE 1 END,
               created_at DESC, id DESC
           ) AS current_rank
         FROM derived_compute_jobs
@@ -164,11 +165,23 @@ export class SqliteDerivedJobRepository implements DerivedJobRepository {
     return rows.map(map);
   }
 
+  stopQueuedCatalogue(actorId: string, libraryId: string, resourceId: string, inputVersion: string, now: Date): number {
+    // Record a separate stop, not a compute failure. A worker that already
+    // claimed its lease must finish independently of the catalogue write.
+    return this.database.prepare(`
+      UPDATE derived_compute_jobs
+      SET catalogue_stopped_at = ?, updated_at = ?
+      WHERE kind = 'metadata_suggestion' AND scope_id = ? AND resource_id = ?
+        AND input_version = ? AND created_by_account_id = ? AND state = 'queued' AND catalogue_stopped_at IS NULL
+        AND lease_expires_at IS NULL AND compute_worker_id IS NULL
+    `).run(now.toISOString(), now.toISOString(), libraryId, resourceId, inputVersion, actorId).changes;
+  }
+
   listUndispatched(limit: number): DerivedJobRecord[] {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error("invalid derived job limit");
     return this.database.prepare<[number], JobRow>(`
       ${SELECT}
-      WHERE state = 'queued' AND provider_job_id IS NULL
+      WHERE state = 'queued' AND catalogue_stopped_at IS NULL AND provider_job_id IS NULL
       ORDER BY queue_priority ASC, created_at ASC, id ASC
       LIMIT ?
     `).all(limit).map(map);
@@ -178,7 +191,7 @@ export class SqliteDerivedJobRepository implements DerivedJobRepository {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error("invalid derived job limit");
     return this.database.prepare<[string, number], JobRow>(`
       ${SELECT}
-      WHERE state = 'queued' AND provider = 'local_pull' AND provider_job_id IS NOT NULL
+      WHERE state = 'queued' AND catalogue_stopped_at IS NULL AND provider = 'local_pull' AND provider_job_id IS NOT NULL
         AND id NOT IN (SELECT value FROM json_each(?))
       ORDER BY queue_priority ASC, created_at ASC, id ASC
       LIMIT ?
@@ -199,13 +212,13 @@ export class SqliteDerivedJobRepository implements DerivedJobRepository {
   retry(jobId: string, expectedAttemptId: string, nextAttemptId: string, now: Date, deadlineAt: Date): DerivedJobRecord | null {
     const result = this.database.prepare(`
       UPDATE derived_compute_jobs
-      SET state = 'queued', progress = 0, attempts = attempts + 1,
+      SET state = 'queued', catalogue_stopped_at = NULL, progress = 0, attempts = attempts + 1,
         active_attempt_id = ?, provider = NULL, provider_job_id = NULL,
         capability_token_hash = NULL, capability_expires_at = NULL,
         compute_worker_id = NULL, lease_expires_at = NULL, last_heartbeat_at = NULL,
         result_ref = NULL, result_digest = NULL, error_code = NULL,
         updated_at = ?, started_at = NULL, finished_at = NULL, deadline_at = ?
-      WHERE id = ? AND state = 'failed' AND active_attempt_id = ?
+      WHERE id = ? AND (state = 'failed' OR catalogue_stopped_at IS NOT NULL) AND active_attempt_id = ?
     `).run(nextAttemptId, now.toISOString(), deadlineAt.toISOString(), jobId, expectedAttemptId);
     return result.changes === 1 ? this.findById(jobId) : null;
   }
@@ -214,7 +227,7 @@ export class SqliteDerivedJobRepository implements DerivedJobRepository {
     const result = this.database.prepare(`
       UPDATE derived_compute_jobs
       SET provider = ?, provider_job_id = ?, updated_at = ?
-      WHERE id = ? AND state = 'queued' AND active_attempt_id = ?
+      WHERE id = ? AND state = 'queued' AND catalogue_stopped_at IS NULL AND active_attempt_id = ?
         AND provider_job_id IS NULL
     `).run(provider, providerJobId, now.toISOString(), jobId, attemptId);
     return result.changes === 1 ? this.findById(jobId) : null;
@@ -225,7 +238,7 @@ export class SqliteDerivedJobRepository implements DerivedJobRepository {
       UPDATE derived_compute_jobs
       SET state = 'running', progress = 5, capability_token_hash = ?, capability_expires_at = ?,
         updated_at = ?, started_at = ?, finished_at = NULL
-      WHERE id = ? AND state = 'queued' AND active_attempt_id = ?
+      WHERE id = ? AND state = 'queued' AND catalogue_stopped_at IS NULL AND active_attempt_id = ?
         AND deadline_at > ?
     `).run(
       capabilityTokenHash,
@@ -254,7 +267,7 @@ export class SqliteDerivedJobRepository implements DerivedJobRepository {
       SET state = 'running', progress = 5, capability_token_hash = ?, capability_expires_at = ?,
         compute_worker_id = ?, lease_expires_at = ?, last_heartbeat_at = ?,
         updated_at = ?, started_at = COALESCE(started_at,?), deadline_at = COALESCE(?,deadline_at), finished_at = NULL
-      WHERE id = ? AND state = 'queued' AND active_attempt_id = ?
+      WHERE id = ? AND state = 'queued' AND catalogue_stopped_at IS NULL AND active_attempt_id = ?
         AND provider = 'local_pull' AND provider_job_id IS NOT NULL
     `).run(
       capabilityTokenHash,
@@ -342,7 +355,7 @@ export class SqliteDerivedJobRepository implements DerivedJobRepository {
       UPDATE derived_compute_jobs
       SET state = 'failed', progress = CASE WHEN progress > 99 THEN 99 ELSE progress END,
         error_code = ?, updated_at = ?, finished_at = ?, lease_expires_at = NULL
-      WHERE id = ? AND state IN ('queued', 'running') AND active_attempt_id = ?
+      WHERE id = ? AND state IN ('queued', 'running') AND catalogue_stopped_at IS NULL AND active_attempt_id = ?
     `).run(errorCode, now.toISOString(), now.toISOString(), jobId, attemptId);
     return result.changes === 1 ? this.findById(jobId) : null;
   }
@@ -352,7 +365,7 @@ export class SqliteDerivedJobRepository implements DerivedJobRepository {
       UPDATE derived_compute_jobs
       SET state = 'failed', progress = CASE WHEN progress > 99 THEN 99 ELSE progress END,
         error_code = 'compute_timeout', updated_at = ?, finished_at = ?, lease_expires_at = NULL
-      WHERE state IN ('queued', 'running') AND deadline_at <= ?
+      WHERE state IN ('queued', 'running') AND catalogue_stopped_at IS NULL AND deadline_at <= ?
         AND provider IS NOT 'local_pull'
     `).run(now.toISOString(), now.toISOString(), now.toISOString()).changes;
   }

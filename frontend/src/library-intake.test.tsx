@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { webcrypto } from "node:crypto";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { type AcademicCloudApi } from "./api.ts";
@@ -78,4 +78,21 @@ it("batches once per destination, preserves names and handles, and keeps rejecte
   fireEvent.click(screen.getByText("Save 1 privately in the cloud"));
   expect(batch).toHaveBeenLastCalledWith([{ file: privateFile, handle: null }], true);
   expect(single).not.toHaveBeenCalled();
+});
+
+it("names an unreadable bibliography, continues with the next file and retains only the failed file", async () => {
+  const broken = new File(["TY  - BOOK"], "missing.ris");
+  vi.spyOn(broken, "text").mockRejectedValue(new Error("unreadable"));
+  const valid = new File(["TY  - BOOK\nTI  - Source\nER  -"], "valid.ris");
+  const importBibliography = vi.fn().mockResolvedValue({ parsedCount: 1, importedCount: 1, duplicateCount: 0, skippedCount: 0, nextOffset: null });
+  const api = { v1Workstation: { importBibliography }, manuscripts: { listProjects: async () => [{ id: "p", title: "Only project" }] } } as unknown as AcademicCloudApi;
+  const sources = [broken, valid].map(file => ({file, handle:null, path:file.name}));
+  render(<LanguageProvider><LibraryIntake api={api} initialSelection={Promise.resolve({ sources, unreadable: [] })} onUpload={vi.fn()} onClose={vi.fn()}/></LanguageProvider>);
+  const button = await screen.findByRole("button", { name: "Parse & Import" });
+  await waitFor(() => expect(button).toBeEnabled());
+  fireEvent.click(button);
+  expect(await screen.findByRole("alert")).toHaveTextContent("missing.ris · Could not read the file");
+  expect(screen.getByLabelText("Use for missing.ris")).toBeVisible();
+  expect(screen.queryByLabelText("Use for valid.ris")).toBeNull();
+  expect(importBibliography).toHaveBeenCalledOnce();
 });

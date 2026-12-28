@@ -20,7 +20,7 @@ export interface DerivedJobRecord {
   resourceId: string;
   inputVersion: string;
   idempotencyKey: string;
-  state: DerivedComputeJobState;
+  state: DerivedComputeJobState | "stopped";
   progress: number;
   attempts: number;
   activeAttemptId: string | null;
@@ -48,7 +48,7 @@ export interface DerivedJobSummary {
   id: string;
   kind: DerivedComputeJobKind;
   resourceId: string;
-  state: DerivedComputeJobState;
+  state: DerivedComputeJobState | "stopped";
   progress: number;
   attempts: number;
   resultRef: string | null;

@@ -59,6 +59,18 @@ it("keeps a partial page on a stalled read, then continues without a whole-docum
   } finally { vi.useRealTimers(); }
 });
 
+it("does not count invisible scan artifacts as readable text",async()=>{
+  const doc={numPages:2,getPage:async(n:number)=>({cleanup(){},streamTextContent(){
+    return new ReadableStream({start(controller){
+      controller.enqueue({items:[{str:n===1?"\u200b\u200e\u0002":"文字"}]});controller.close();
+    }});
+  }})} as unknown as PDFDocumentProxy;
+  const result=await extractPdfPages(doc,new AbortController().signal,false);
+  expect(result.text).not.toContain("[Page 1]");
+  expect(result.notes[0]).toContain("1 of 2");
+  await expect(extractPdfPages({...doc,numPages:1} as PDFDocumentProxy,new AbortController().signal,false)).rejects.toThrow("empty");
+});
+
 it("keeps readable glyphs and separates empty, corrupt and partial pages in original page order",async()=>{
   const doc={numPages:9,getPage:async(n:number)=>{
     if (n===3) throw new Error("broken page");

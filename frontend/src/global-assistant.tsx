@@ -19,6 +19,7 @@ import { ArrowLeftIcon, CloseIcon, GlobeIcon, PanelRightIcon, PlusIcon, Sparkles
 import { ResearchTitle } from "./research-title.tsx";
 import type { AgentTurnInput } from "./agent-session.ts";
 import { useAssistantAttachment } from "./assistant-attachment-input.tsx";
+import type { ExtractedTable } from "./catalogue-table.ts";
 import { CatalogueTableImport } from "./catalogue-table-import.tsx";
 import { AgentConversation, useAgentSession } from "./agent-conversation.tsx";
 import { AgentConversationList } from "./agent-conversation-list.tsx";
@@ -250,6 +251,18 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
     allowed: !review && !savedSearch && ["auto","general","library","project","writingProject"].includes(scope),
     locked: composerLocked || modelBusy || readingDeviceOcr, limit: composerLimit,
   });
+  const tableContext = JSON.stringify([accountId, agent.state?.conversation.conversationId, context.module,
+    context.libraryId, context.selectedHoldings, scope, searchKey, !!context.catalogueApplied, broker.request?.id]);
+  const [tableReport, setTableReport] = useState<{key:string; file:ExtractedTable;
+    summary:{matched:number;flagged:number;notices:number}} | null>(null);
+  const [sentTable,setSentTable] = useState<{key:string;file:ExtractedTable} | null>(null);
+  useLayoutEffect(() => { setTableReport(null); setSentTable(null); }, [tableContext]);
+  useLayoutEffect(() => { if (attachment.draft) setSentTable(null); }, [attachment.draft]);
+  const table = attachment.table ?? (!attachment.draft && sentTable?.key === tableContext ? sentTable.file : undefined);
+  const canMatch = !review && !savedSearch && !scopeChanged && (scope === "auto" || scope === "library") &&
+    context.module === "library" && context.libraryId && context.catalogueApplied && !context.catalogSelectionIssue &&
+    context.selectedHoldings?.length !== 0 && api.previewCatalogueTable && api.discoverLibraryCatalogue && api.applyCatalogBatchResults;
+  const localMatch = canMatch && tableReport?.key === tableContext && tableReport.file === attachment.table ? tableReport.summary : undefined;
   const toolFree = noDocument && !effectiveWebEnabled && !attachment.draft;
   const reviewBlocked=!!review && (!reviewDestination || !toolFree || review.grant.signal.aborted ||
     (!reviewLocal && review.consent!==reviewDestination));
@@ -723,14 +736,17 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
     setNotice("");
     if (mode !== "auto") frozen.assistantMode = mode;
     const accepted = submitTurn({ message: asked, workspace: frozen, scope: explicit, profileId: agentProfileId, thinkingMode,
-      ...(attachment.contents && activeProfile ? { attachment: { ...attachment.contents,
+      ...(attachment.contents && activeProfile ? { attachment: { ...attachment.contents, ...(localMatch && {cataloguePreview:localMatch}),
         profileRevision: activeProfile.revision, credentialRevision: activeProfile.credentialRevision } } : {}),
       ...(automatic ? { automatic } : {}), ...(effectiveWebEnabled ? { webEnabled: true } : {}),
       ...(review && activeProfile ? {submissionReview:{profileRevision:activeProfile.revision,credentialRevision:activeProfile.credentialRevision}} : {}),
       ...(deviceReport ? { desktopOcr: deviceReport } : {}),
       ...(retainedForTurn && activeProfile ? { retainedDesktopOcr: { id: retainedForTurn.id, profileRevision: activeProfile.revision } } : {}),
       ...(devicePageOcr ? { devicePageOcr } : {}) }, () => {
-      if (attachment.contents) attachment.clear();
+      if (attachment.contents) {
+        if (attachment.table && localMatch) setSentTable({key:tableContext,file:attachment.table});
+        attachment.clear();
+      }
       if (review) setReview(current=>current===review?null:current);
       else if (savedSearch) setSearchDraft(current => current.trim() === asked ? "" : current);
       else if (!deviceForTurn) clearCommittedDraft(asked);
@@ -968,11 +984,11 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
           : t("正在核对模型可用性…", "Checking model availability…")}
       </small>}
       <div className="ga-composer">
-        {attachment.table && !review && !savedSearch && !scopeChanged && (scope === "auto" || scope === "library") &&
-          context.module === "library" && context.libraryId && context.catalogueApplied && !context.catalogSelectionIssue &&
-          context.selectedHoldings?.length !== 0 && api.previewCatalogueTable && api.discoverLibraryCatalogue && api.applyCatalogBatchResults &&
-          <CatalogueTableImport key={JSON.stringify([accountId,context.libraryId,searchKey])} attachment={attachment.table}
+        {table && canMatch && context.libraryId && context.catalogueApplied &&
+          <CatalogueTableImport key={tableContext} attachment={table}
             api={api} libraryId={context.libraryId} selected={context.selectedHoldings} zh={zh}
+            onPreview={(file,summary)=>setTableReport(summary ? {key:tableContext,file,summary} : null)}
+            {...(!attachment.table && {onDismiss:()=>{ setSentTable(null); setTableReport(null); }})}
             busy={composerLocked || modelBusy || readingDeviceOcr} onBusy={setCatalogueBusy} onApplied={context.catalogueApplied}/>}
         {attachment.card}
         <textarea onPaste={attachment.events.onPaste} dir="auto" ref={composer} aria-label={t("给研究助手的消息", "Message the research assistant")} rows={2} maxLength={composerLimit} placeholder={activeMode === "deep"
@@ -1015,7 +1031,7 @@ export default function GlobalAssistant({ accountId, api, applyWidth }: { accoun
           </label>
           {(scope === "library" || scope === "auto") && <small className="ga-disclosure">{desktopHost()?.localCore
             ? t("所选模型可按问题读取你有权访问的资料，包括你在这台电脑上识别或校订过的页面。", "The model can read materials you have access to as needed for your question, including pages you recognised or corrected on this computer.")
-            : t("所选模型可按问题读取你有权访问的资料。", "The model can read materials you have access to as needed for your question.")} {t("盘点未编目馆藏时，可读取最多 500 项题名、来源和识别状态。", "An inventory can include up to 500 uncatalogued titles, source references and processing states.")}</small>}
+            : t("所选模型可按问题读取你有权访问的资料。", "The model can read materials you have access to as needed for your question.")} {t("盘点未编目馆藏时，可分批读取题名、来源和识别状态。", "An inventory can read uncatalogued titles, source references and processing states in batches.")}</small>}
           {scope === "auto" && context.projectId && <small className="ga-disclosure">{t("自动范围会向所选模型提供当前写作项目的记忆摘要。", "Automatic scope shares a memory summary of the current writing project with the selected model.")}</small>}
         {agentProfileId && (availability?.modes ? <ThinkingModeControl options={availability.modes} value={thinkingMode} disabled={composerLocked || modelBusy}
           onChange={mode => setAgentThinking({ profileId: agentProfileId, mode })} {...(context.openSettings ? { onSettings: context.openSettings } : {})}

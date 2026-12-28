@@ -558,6 +558,10 @@ export class CatalogBatchService {
             .map(field => ({field:field.field,before:field.currentValue ?? null,after:field.proposedValue ?? null}));
           if (selection.materialType) changes.push({ field: "materialType", before: null, after: selection.materialType });
           recordCatalogChange(repositories,actor.id,planId,library.ownerDomainId,holding,appliedFile,before,this.#now(),changes);
+          if (planned.tableSourceId) {
+            repositories.derivedJobs.stopQueuedCatalogue(actor.id, libraryId, file.id,
+              catalogSourceIdentity(file).sourceFingerprint, this.#now());
+          }
           if (suggestion) {
             if (!repositories.suggestions.updateStatus(library.ownerDomainId, suggestion.runId, suggestion.status, "accepted")) {
               throw new CatalogBatchError("conflict");

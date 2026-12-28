@@ -91,10 +91,13 @@ export async function researchDialogue(store: ResearchAgentStore, principal: Res
       providerAnswer = withoutReaderReceiptIds(answer.content, receipts);
       if (previous.status !== "completed") providerAnswer = (providerAnswer.trimEnd() + "\n" + UNFINISHED).trimStart();
       if (receipts.length > remainingReceipts) return false;
-      remainingReceipts -= receipts.length;
       if (authorizeHistory && !await authorizeHistory(previous)) return false;
-      for (const receipt of receipts) await recheck(principal, previous, current, receipt);
       if (withheld.size && inheritedWithheldDialogue(store.privateCheckpoint(principal, answer.runId), withheld)) return false;
+      // Spend the bounded recheck budget only on reads actually attempted.
+      for (const receipt of receipts) {
+        remainingReceipts--;
+        await recheck(principal, previous, current, receipt);
+      }
       pairs.push({ question: question.content, answer: providerAnswer });
       return true;
     };

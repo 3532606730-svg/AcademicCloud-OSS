@@ -232,6 +232,7 @@ function uploadPhaseKey(phase: UploadPhase) {
 
 function metadataActivityStateKey(state: MetadataCataloguingState) {
   switch (state) {
+    case "stopped": return "metadata.suggestions.state.stopped" as const;
     case "queued": return "activity.metadataQueued" as const;
     case "running": return "activity.metadataProcessing" as const;
     case "failed": return "activity.metadataFailed" as const;

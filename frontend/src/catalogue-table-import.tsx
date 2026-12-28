@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { AcademicCloudApi, LibraryHolding, MaterialType } from "./api.ts";
 import type { CatalogTableRow } from "../../backend/src/contracts/catalogue.ts";
-import { matchCatalogueTable, type ExtractedTable } from "./catalogue-table.ts";
+import { hasCatalogueHeader, matchCatalogueTable, type ExtractedTable } from "./catalogue-table.ts";
 import type { SelectedHolding } from "../../backend/src/drive/document-source.ts";
 import { describeError } from "./i18n.ts";
 
@@ -20,10 +20,12 @@ type Match = Awaited<ReturnType<typeof matchCatalogueTable>>["rows"][number] & P
 type Props = {
   api: AcademicCloudApi; libraryId: string; selected: readonly (LibraryHolding | SelectedHolding)[] | undefined;
   attachment?: ExtractedTable;
+  onPreview?: (file: ExtractedTable, summary: { matched: number; flagged: number; notices: number } | undefined) => void;
+  onDismiss?: () => void;
   zh: boolean; busy: boolean; onBusy: (busy: boolean) => void; onApplied: () => void;
 };
 
-export function CatalogueTableImport({api, libraryId, selected, zh, busy, onBusy, onApplied, attachment}: Props) {
+export function CatalogueTableImport({api, libraryId, selected, zh, busy, onBusy, onApplied, attachment, onPreview, onDismiss}: Props) {
   const [verified,setVerified] = useState(new Set<string>());
   const [rows, setRows] = useState<Match[]>([]);
   const [notes, setNotes] = useState<string[]>([]);
@@ -33,10 +35,22 @@ export function CatalogueTableImport({api, libraryId, selected, zh, busy, onBusy
   const [excluded, setExcluded] = useState(new Set<string>());
   const pending = useRef<AbortController | null>(null);
   const t = (cn: string, en: string) => zh ? cn : en;
+  const auto = useRef(false);
+  const selectionKey = JSON.stringify(selected);
   useEffect(() => {
+    auto.current = false;
     setRows([]); setNotes([]); setStatus(""); setExcluded(new Set()); setPage(0);
-    return () => pending.current?.abort();
-  }, [api, libraryId, selected, attachment]);
+    return () => {
+      pending.current?.abort();
+      pending.current = null;
+      onBusy(false);
+    };
+  }, [api, libraryId, selectionKey, attachment]);
+  useEffect(() => {
+    if (!attachment || busy || auto.current || pending.current) return;
+    auto.current = true;
+    if (hasCatalogueHeader(attachment)) void run(signal => load(attachment, signal));
+  }, [api, libraryId, selectionKey, attachment, busy]);
   const flagged = rows.filter(row => !!row.reviewNote);
   const chosen = rows.filter(row => !excluded.has(row.resourceId));
   const suggested = (row: Match) => category(row.kind) || (!row.kind && row.journal ? "article" : undefined);
@@ -62,6 +76,7 @@ export function CatalogueTableImport({api, libraryId, selected, zh, busy, onBusy
   }
 
   async function load(file: File | ExtractedTable, signal: AbortSignal) {
+    if (attachment) onPreview?.(attachment, undefined);
     setRows([]); setNotes([]); setPage(0); setExcluded(new Set()); setFallback("");
     const files = new Map<string, LibraryHolding>();
     const scope = selected && new Map(selected.map(item => ["file" in item ? item.file.id : item.resourceId, item]));
@@ -87,10 +102,14 @@ export function CatalogueTableImport({api, libraryId, selected, zh, busy, onBusy
     setRows(match.rows.map(row => ({...row, sourceId: files.get(row.resourceId)?.sourceId ?? null})));
     setNotes(match.notes);
     setVerified(match.verified);
+    if (attachment) onPreview?.(attachment, {
+      matched:match.rows.length, flagged:match.rows.filter(row => !!row.reviewNote).length, notices:match.notes.length,
+    });
     setStatus(t("已匹配 " + match.rows.length + " 份，尚未写入。", match.rows.length + " matched. Nothing written."));
   }
 
   async function apply(signal: AbortSignal) {
+    if (attachment) onPreview?.(attachment, undefined);
     let saved = 0;
     const completed = new Set<string>();
     const reasons = {
@@ -138,9 +157,10 @@ export function CatalogueTableImport({api, libraryId, selected, zh, busy, onBusy
   }
 
   const body = <>
+    {onDismiss && <button type="button" disabled={busy} onClick={onDismiss}>{t("收起本次题录预览","Dismiss bibliography preview")}</button>}
     <p>{selected ? t("只匹配本批勾选的未编目 PDF。", "Only checked uncatalogued PDFs in this batch.") :
       t("匹配整个馆藏中未编目的 PDF。", "Match uncatalogued PDFs in this Library.")}
-      {t("支持 Excel、CSV、TSV。首行填文件名、题名、作者、年份、出版社、类型。题名必填，缺文件名时用题名匹配。不会重跑 AI 或修改原文件。",
+      {t("支持 Excel、CSV、TSV。支持刊名、卷期、页码、DOI、作者和译校等列。题名必填，缺文件名时用题名匹配。不会重跑 AI 或修改原文件。",
         " Use XLSX, CSV or TSV with Filename, Title, Author, Year, Publisher and Type. Title is required and used when Filename is blank. No AI or file changes.")}</p>
     {attachment ? <button type="button" className="button button--primary" disabled={busy || selected?.length === 0}
       onClick={() => void run(signal => load(attachment, signal))}>{t("整表匹配并预览编目", "Match entire table and preview")}</button> :

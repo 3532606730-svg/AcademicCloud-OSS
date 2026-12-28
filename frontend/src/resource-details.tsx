@@ -276,6 +276,7 @@ const SUGGESTION_SOURCE_KEYS: Record<BibliographicEvidenceSourceType, MessageKey
 };
 const CATALOGUING_STATE_KEYS: Record<MetadataCataloguingState, MessageKey> = {
   not_run: "metadata.suggestions.state.notRun",
+  stopped: "metadata.suggestions.state.stopped",
   queued: "metadata.suggestions.state.queued",
   running: "metadata.suggestions.state.running",
   failed: "metadata.suggestions.state.failed",
@@ -286,6 +287,7 @@ const CATALOGUING_STATE_KEYS: Record<MetadataCataloguingState, MessageKey> = {
 };
 const CATALOGUING_SUMMARY_LABELS: Record<MetadataCataloguingState, readonly [string, string]> = {
   not_run: ["未编目", "Not catalogued"],
+  stopped: ["已停止", "Stopped"],
   queued: ["已排队", "Queued"],
   running: ["处理中", "In progress"],
   failed: ["需要处理", "Needs attention"],

@@ -23,6 +23,7 @@ export class SuggestionError extends Error {
 export const METADATA_CATALOGUING_BATCH_MAX_ITEMS = 100;
 
 export type MetadataCataloguingState =
+  | "stopped"
   | "not_run"
   | "queued"
   | "running"
@@ -44,6 +45,7 @@ export function deriveMetadataCataloguingState(
     "id" | "status" | "pageCount" | "pageIndices" | "windowComplete" | "candidateCount" | "nonFilenameCandidateCount" | "aiReviewable" | "applied"
   > | null,
 ): MetadataCataloguingState {
+  if (job?.state === "stopped") return "stopped";
   if (job?.state === "queued") return "queued";
   if (job?.state === "running") return "running";
   // The newest generation is authoritative. A stale lightweight or accepted

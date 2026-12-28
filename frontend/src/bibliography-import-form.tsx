@@ -52,7 +52,9 @@ export function BibliographyImportForm({ api, projectId, zh, onImported, files, 
       const label = file?.name ?? t("粘贴内容", "Pasted reference");
       const state = cursors.current.get(file) ?? { first: 0, offset: 0, valid: 0, invalid: [] as number[], large: [] as number[] };
       try {
-        const raw = file ? (await file.text()).trim() : input.trim();
+        const raw = file ? (await file.text().catch(() => {
+          throw new ImportInputError(t("无法读取文件，请检查文件位置和读取权限后重试。", "Could not read the file. Check its location and read permissions, then retry."));
+        })).trim() : input.trim();
         if (!current() || stopRequested.current) break;
         const structured = /^[{[@]/u.test(raw) || /^TY\s*-\s*/mu.test(raw);
         const identifier = !structured && raw && !raw.includes("\n");

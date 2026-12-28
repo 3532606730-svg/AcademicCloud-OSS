@@ -58,11 +58,13 @@ export async function extractPdfPages(document: PDFDocumentProxy, signal: AbortS
     // text and report the damaged page instead of rejecting the entire file.
     const raw = segments.join("");
     const text = raw.replaceAll("\0", " ").toWellFormed();
-    if (text.trim()) {
+    // Some scans contain only positioning controls. Don't count a generated
+    // page heading as readable content or strip marks from actual passages.
+    if (/[^\s\p{Cc}\p{Cf}]/u.test(text)) {
       if (interruptedPage || text !== raw) partial.push(n);
       pages[n-1] = (zh ? "【第 " + n + " 页】" : "[Page " + n + "]") + "\n" + text;
     } else {
-      (interruptedPage || text !== raw ? failed : blank).push(n);
+      (interruptedPage ? failed : blank).push(n);
     }
   }
   // Bound open page streams independently of book length. Slow pages leave

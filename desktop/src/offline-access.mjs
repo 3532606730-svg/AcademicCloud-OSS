@@ -11,6 +11,7 @@ export function coreUnavailable(error) {
   const raw = String(error?.code ?? error?.cause?.code ?? error?.message ?? "");
   // Fetch can resolve after headers and then lose the socket during json().
   if (["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "ENETUNREACH", "EHOSTUNREACH",
+    "EAI_AGAIN", "ENOTFOUND", "ENETDOWN", "UND_ERR_HEADERS_TIMEOUT",
     "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_BODY_TIMEOUT"].includes(raw)) return true;
   const code = raw.match(/\bERR_[A-Z0-9_]+\b/u)?.[0];
   return networkError.test(code ?? "") || error?.name === "TimeoutError";

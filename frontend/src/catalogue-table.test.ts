@@ -48,3 +48,14 @@ it("matches 3000 TSV records without generating absent fields", async () => {
   expect(notes).toEqual([]);
   expect(rows.at(-1)).toEqual({ row: 3001, title: "Work 2999", author: "A\tB", resourceId: "2999", filename: "Work 2999.pdf" });
 });
+
+it("keeps a partial citation but never drops an unreadable identity check", async () => {
+  const text="文件名,题名,刊名,年,字节数\na.pdf,甲,期刊,【公式无缓存值】,42\nb.pdf,乙,期刊,2018,【单元格无法读取】";
+  const files=holdings("a.pdf","b.pdf");
+  files.forEach(({file})=>Object.assign(file,{sizeBytes:42}));
+  const {rows,notes}=await matchCatalogueTable({text,format:"csv",notes:[]},files,signal,true);
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({title:"甲",journal:"期刊",reviewNote:expect.stringContaining("年")});
+  expect(rows[0]?.year).toBeUndefined();
+  expect(notes[1]).toMatch(/第 3 行.*字节数/);
+});

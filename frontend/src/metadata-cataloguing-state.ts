@@ -24,6 +24,7 @@ export function deriveMetadataCataloguingState({
   fieldAuthorities = [],
   authoritativeState = null,
 }: MetadataCataloguingProjectionInput): MetadataCataloguingState {
+  if (job?.state === "stopped") return "stopped";
   if (job?.state === "queued") return "queued";
   if (job?.state === "running") return "running";
   if (job?.state === "failed") return "failed";

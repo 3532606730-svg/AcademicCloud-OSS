@@ -29,7 +29,7 @@ function* rows({format,text}:File) {
   if(start<text.length) yield [start,text.length] as const;
 }
 export function describeAttachment(file:ResearchAttachment):Meta {
-  if (!file || typeof file!=="object" || Object.keys(file).length!==4 ||
+  if (!file || typeof file!=="object" || Object.keys(file).some(key=>!["format","text","profileRevision","credentialRevision","cataloguePreview"].includes(key)) ||
       !RESEARCH_ATTACHMENT_FORMATS.includes(file.format) || typeof file.text!=="string" ||
       !file.text.trim() || !file.text.isWellFormed() || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/u.test(file.text) ||
       !Number.isSafeInteger(file.profileRevision) ||
@@ -37,7 +37,11 @@ export function describeAttachment(file:ResearchAttachment):Meta {
     throw new ResearchAgentStoreError("invalid_input");
   let records=0;
   for (const _ of rows(file)) records++;
-  return {digest:digest(file.text),format:file.format,bytes:Buffer.byteLength(file.text),records};
+  const p=file.cataloguePreview;
+  if (p!==undefined && (!p || !["csv","tsv","xlsx"].includes(file.format) || Object.keys(p).length!==3 ||
+      ![p.matched,p.flagged,p.notices].every(n=>Number.isSafeInteger(n) && n>=0) ||
+      p.matched>records || p.flagged>p.matched)) throw new ResearchAgentStoreError("invalid_input");
+  return {digest:digest(file.text),format:file.format,bytes:Buffer.byteLength(file.text),records,...(p && {cataloguePreview:p})};
 }
 const schema:Json={type:"object",additionalProperties:false,properties:{
   query:{type:"string",minLength:1,maxLength:2048,description:"Optional literal substring, case insensitive. Searches the entire file."},
