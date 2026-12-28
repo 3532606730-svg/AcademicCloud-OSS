@@ -51,6 +51,8 @@ import {
 } from "./internal-resource-exclusions.js";
 
 const PDF_MEDIA_TYPE = "application/pdf";
+// Concurrent object metadata reads, not a limit on the number of approvals.
+const SOURCE_CHECK_WINDOW = 16;
 const EXPORT_CAPABILITY_BYTES = 32;
 const EXPORT_CAPABILITY_MILLISECONDS = 24 * 60 * 60 * 1_000;
 const MAX_ACTIVE_EXPORT_CAPABILITIES = 8;
@@ -143,6 +145,18 @@ function changedBibliographyLabels(left: BibliographicProfile | null, right: Bib
     if (canonicalCatalogJson(before?.[key]) !== canonicalCatalogJson(right[key])) labels.push(key);
   }
   return labels;
+}
+
+function hasRequiredAcknowledgements(item: CatalogPreviewItem, selection: CatalogApplySelection): boolean {
+  const required = item.requiresAcknowledgement;
+  return (!required.humanConflict || selection.acknowledgeHumanConflict === true)
+    && (!required.clear || selection.acknowledgeClear === true)
+    && (!required.evidence || selection.acknowledgeEvidence === true);
+}
+
+function hasExpectedTypeChoice(planned: PlannedItem, selection: CatalogApplySelection): boolean {
+  const needsType = Boolean(planned.suggestion && planned.nextMetadata?.materialType === null);
+  return needsType === (selection.materialType !== undefined);
 }
 
 function publicCounts(items: CatalogPreviewItem[]): CatalogPreview["counts"] {
@@ -519,7 +533,7 @@ export class CatalogBatchService {
     this.#requireOwnerManager(actor, libraryId, this.#persistence.repositories);
     if (!plan) throw new CatalogBatchError("plan_expired");
     if (plan.actorId !== actor.id || plan.libraryId !== libraryId) throw new CatalogBatchError("not_found");
-    const write = (selection: CatalogApplySelection): CatalogApplyResult => this.#persistence.runInTransaction(repositories => {
+    const write = (selection: CatalogApplySelection, verified?: StorageObjectMetadata): CatalogApplyResult => this.#persistence.runInTransaction(repositories => {
       const library = this.#requireOwnerManager(actor, libraryId, repositories);
       const planned = plan.items.get(selection.resourceId);
       const item = planned?.public;
@@ -534,8 +548,7 @@ export class CatalogBatchService {
       if (item.category === "stale") throw new CatalogBatchError("stale");
       if (item.category === "collision") return { resourceId: item.resourceId, status: "collision" as const, displayName: item.currentFilename };
       if (item.category === "unknown" || item.category === "excluded") throw new CatalogBatchError("invalid_input");
-      const needsType = Boolean(planned.suggestion && planned.nextMetadata?.materialType === null);
-      if (needsType !== (selection.materialType !== undefined)) throw new CatalogBatchError("invalid_input");
+      if (!hasExpectedTypeChoice(planned, selection)) throw new CatalogBatchError("invalid_input");
       const holding = repositories.libraries.findHoldingByFile(libraryId, item.resourceId);
       const file = holding ? repositories.files.findByDomainId(library.ownerDomainId, item.resourceId) : null;
       if (!holding || !file || file.state !== "active") throw new CatalogBatchError("stale");
@@ -547,9 +560,7 @@ export class CatalogBatchService {
         throw new CatalogBatchError("stale");
       }
       if (item.category === "unchanged") return { resourceId: item.resourceId, status: "unchanged" as const, displayName: item.currentFilename };
-      if (item.requiresAcknowledgement.humanConflict && selection.acknowledgeHumanConflict !== true
-        || item.requiresAcknowledgement.clear && selection.acknowledgeClear !== true
-        || item.requiresAcknowledgement.evidence && selection.acknowledgeEvidence !== true) {
+      if (!hasRequiredAcknowledgements(item, selection)) {
         return { resourceId: item.resourceId, status: "acknowledgement_required" as const, displayName: item.currentFilename };
       }
       if (item.renameStatus === "proposed" && item.proposedFilename) {
@@ -566,6 +577,11 @@ export class CatalogBatchService {
       }
       const suggestion = planned.suggestion;
       if (suggestion) {
+        // A different client can change the plan, source or record during a HEAD request.
+        if (this.#plans.get(planId) !== plan || plan.expiresAt <= this.#now() ||
+          !verified || verified.objectKey !== file.objectKey || !objectMatchesFile(verified, file)) {
+          throw new CatalogBatchError("stale");
+        }
         const source = repositories.files.findCurrentDocumentSource(item.resourceId);
         const latest = currentSuggestion(repositories, holding, file, library.ownerDomainId);
         if (source?.sourceId !== suggestion.sourceId || !sourceMatchesFile(source, file) ||
@@ -609,22 +625,44 @@ export class CatalogBatchService {
       return results;
     }
     const results: CatalogApplyResult[] = [];
-    for (const selection of selected) {
-      try {
-        const target = plan.items.get(selection.resourceId);
-        if (target?.suggestion && target.file && !plan.completed.has(selection.resourceId)
-          && target.public.category === "review" && selection.acknowledgeEvidence === true) {
-          if (target.public.previewVersion !== selection.previewVersion) throw new CatalogBatchError("stale");
-          const object = await this.#storage.statObject(target.file.objectKey);
-          if (this.#plans.get(planId) !== plan || plan.expiresAt <= this.#now()) throw new CatalogBatchError("stale");
-          if (!objectMatchesFile(object, target.file)) throw new CatalogBatchError("stale");
+    // Preserve input order and keep all storage waits outside SQLite transactions.
+    // Manual imports have no object checks and keep their per-row commit behaviour.
+    const needsCheck = (selection: CatalogApplySelection) => {
+      const target = plan.items.get(selection.resourceId);
+      if (!target?.suggestion || !target.file || plan.completed.has(selection.resourceId)
+        || target.public.category !== "review" || target.public.previewVersion !== selection.previewVersion
+        || !hasRequiredAcknowledgements(target.public, selection) || !hasExpectedTypeChoice(target, selection)) return null;
+      return target.file.objectKey;
+    };
+    for (let start = 0; start < selected.length; start += SOURCE_CHECK_WINDOW) {
+      const group = selected.slice(start, start + SOURCE_CHECK_WINDOW);
+      const keys = group.map(needsCheck);
+      if (!keys.some(Boolean)) {
+        for (const selection of group) {
+          try {
+            const result = write(selection);
+            publish(selection, result);
+            results.push(result);
+          } catch (error) { results.push(failure(selection, error)); }
         }
-        const result = write(selection);
-        publish(selection, result);
-        results.push(result);
-      } catch (error) {
-        results.push(failure(selection, error));
+        continue;
       }
+      try {
+        const repositories = this.#persistence.repositories;
+        this.#requireOwnerManager(actor, libraryId, repositories);
+        if (this.#plans.get(planId) !== plan || plan.expiresAt <= this.#now() ||
+          repositories.catalogBatchHistory.batch(actor.id, libraryId, planId)?.stoppedAt) throw new CatalogBatchError("stale");
+      } catch (error) {
+        results.push(...selected.slice(start).map(selection => failure(selection, error)));
+        break;
+      }
+      const checks = await Promise.allSettled(keys.map(async key => key ? this.#storage.statObject(key) : null));
+      const checked = group.map((selection, index) => ({ selection, check: checks[index]! }));
+      const committed = this.#commitGroups(checked,
+        ({selection, check}) => check.status === "rejected" ? failure(selection, check.reason) : write(selection, check.value ?? undefined),
+        ({selection}, error) => failure(selection, error));
+      committed.forEach((result, index) => publish(group[index]!, result));
+      results.push(...committed);
     }
     return results;
   }
