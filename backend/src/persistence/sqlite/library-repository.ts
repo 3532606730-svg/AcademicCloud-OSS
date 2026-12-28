@@ -1,6 +1,6 @@
 import { foldHistoricalVariants } from "@academiccloud/compute-contracts/han-fold";
 import { TEXT_LIMITS } from "../../retrieval/document-text-model.js";
-import {ACTIVE_CATALOGUE_HOLDINGS, RECYCLED_CATALOGUE_HOLDINGS} from "./library-holdings.js";
+import {ACTIVE_CATALOGUE_HOLDINGS, CHRONOLOGICAL_HOLDINGS, RECYCLED_CATALOGUE_HOLDINGS} from "./library-holdings.js";
 import type { CatalogueMatchRow, LibraryRepository } from "../../library/repositories.js";
 import { exactSearchRank, normalizeForMatch, type HoldingCursor, type PreparedSearch, type SearchSortKey } from "../../library/search.js";
 import { matchesCombinedSearch, searchTextOrder, searchTextFromOrder } from "../../library/search-projection.js";
@@ -254,25 +254,15 @@ interface SortedAfterParameters {
   limit: number;
 }
 
-/**
- * Keyset continuation clause for one sort direction. `terms` lists the ORDER BY
- * expressions in order; the clause compares them lexicographically against the
- * cursor's primary/secondary/fileId parts. A two-term sort leaves the third
- * comparison out entirely.
- */
+type SortedStatement = BetterSqlite3.Statement<SortedAfterParameters, HoldingRow>;
+interface SortedStatements {first: SortedStatement; after: SortedStatement}
+
+const timeOrder = ["scholarly_artifacts.created_at", "scholarly_artifacts.id", "files.id"];
 function sortedAfterClause(direction: "asc" | "desc", terms: string[]): string {
   const compare = direction === "asc" ? ">" : "<";
-  const clauses = [
-    `@afterPrimary IS NULL`,
-    `${terms[0]} ${compare} @afterPrimary`,
-    `(${terms[0]} = @afterPrimary AND ${terms[1]} ${compare} @afterSecondary)`,
-  ];
-  if (terms.length > 2) {
-    clauses.push(
-      `(${terms[0]} = @afterPrimary AND ${terms[1]} = @afterSecondary AND ${terms[2]} ${compare} @afterFileId)`,
-    );
-  }
-  return `AND (${clauses.join(" OR ")})`;
+  const params = ["@afterPrimary", "@afterSecondary", "@afterFileId"].slice(0, terms.length);
+  // SQLite can seek to the tuple. A nullable "OR" here would scan earlier pages again.
+  return `AND (${terms.join(", ")}) ${compare} (${params.join(", ")})`;
 }
 
 export class SqliteLibraryRepository implements LibraryRepository {
@@ -293,7 +283,8 @@ export class SqliteLibraryRepository implements LibraryRepository {
   readonly #listRecycledHoldings;
   readonly #findRecycledHoldingByFile;
   readonly #verifyRecycledHoldingExclusive;
-  readonly #listSorted: ReadonlyMap<LibraryHoldingSort, BetterSqlite3.Statement<SortedAfterParameters, HoldingRow>>;
+  readonly #listSorted: ReadonlyMap<LibraryHoldingSort, SortedStatements>;
+  #titles?: {libraryId: string; keys: Map<string, string>; characters: number} | undefined;
   readonly #searchProjection: SqliteSearchProjection;
   readonly #searchStatements = new Map<string, BetterSqlite3.Statement<Record<string, string | number | null>, HoldingRow & { match_rank: number; catalogue_order?: string }>>();
 
@@ -303,6 +294,20 @@ export class SqliteLibraryRepository implements LibraryRepository {
     database.function("pinyin_key", { deterministic: true }, (value: unknown) => (
       typeof value === "string" ? pinyinSortKey(value) : ""
     ));
+    // Cache only the pure transliteration for a single library scroll. Every page
+    // still gets its authorized rows and the exact current titles from SQLite.
+    database.function("catalogue_pinyin", { deterministic: true }, (title: string) => {
+      const cache = this.#titles;
+      const known = cache?.keys.get(title);
+      if (known !== undefined) return known;
+      const key = pinyinSortKey(title);
+      // Bound memory, never the number of records returned.
+      if (cache && cache.characters < 2_000_000 && cache.keys.size < 20_000) {
+        cache.keys.set(title, key);
+        cache.characters += title.length + key.length;
+      }
+      return key;
+    });
     database.function("search_han_fold", { deterministic: true }, foldHistoricalVariants);
     database.function("search_normalize", { deterministic: true }, (value: string) => normalizeForMatch(value));
     database.function("search_text_order", { deterministic: true }, (value: string) => searchTextOrder(value));
@@ -381,17 +386,17 @@ export class SqliteLibraryRepository implements LibraryRepository {
     this.#deleteMembership = database.prepare<[string, string]>(`
       DELETE FROM library_memberships WHERE library_id = ? AND account_id = ?
     `);
-    const sorted = new Map<LibraryHoldingSort, BetterSqlite3.Statement<SortedAfterParameters, HoldingRow>>();
+    const sorted = new Map<LibraryHoldingSort, SortedStatements>();
     const sortedSpecs: ReadonlyArray<{
       sort: LibraryHoldingSort;
       direction: "asc" | "desc";
       /** ORDER BY expressions, first = cursor primary, second = cursor secondary, optional third = file identity. */
       terms: string[];
     }> = [
-      { sort: "newest", direction: "desc", terms: ["scholarly_artifacts.created_at", "scholarly_artifacts.id"] },
-      { sort: "oldest", direction: "asc", terms: ["scholarly_artifacts.created_at", "scholarly_artifacts.id"] },
-      { sort: "title_asc", direction: "asc", terms: [`pinyin_key(${effectiveTitle})`, effectiveTitle, "files.id"] },
-      { sort: "title_desc", direction: "desc", terms: [`pinyin_key(${effectiveTitle})`, effectiveTitle, "files.id"] },
+      { sort: "newest", direction: "desc", terms: timeOrder },
+      { sort: "oldest", direction: "asc", terms: timeOrder },
+      { sort: "title_asc", direction: "asc", terms: [`catalogue_pinyin(${effectiveTitle})`, effectiveTitle, "files.id"] },
+      { sort: "title_desc", direction: "desc", terms: [`catalogue_pinyin(${effectiveTitle})`, effectiveTitle, "files.id"] },
       { sort: "size_asc", direction: "asc", terms: ["files.size_bytes", "files.id"] },
       { sort: "size_desc", direction: "desc", terms: ["files.size_bytes", "files.id"] },
       ...CATALOGUE_SORTS.map((sort) => ({
@@ -402,14 +407,15 @@ export class SqliteLibraryRepository implements LibraryRepository {
     for (const spec of sortedSpecs) {
       const order = spec.direction.toUpperCase();
       const orderTail = spec.terms.map((term) => `${term} ${order}`).join(", ");
-      sorted.set(spec.sort, database.prepare<SortedAfterParameters, HoldingRow>(`
+      const from = spec.terms === timeOrder ? CHRONOLOGICAL_HOLDINGS : ACTIVE_CATALOGUE_HOLDINGS;
+      const prepare = (after: string) => database.prepare<SortedAfterParameters, HoldingRow>(`
         SELECT ${holdingColumns}
-        ${ACTIVE_CATALOGUE_HOLDINGS}
-        WHERE libraries.id = @libraryId
-        ${sortedAfterClause(spec.direction, spec.terms)}
+        ${from}
+        WHERE libraries.id = @libraryId ${after}
         ORDER BY ${orderTail}
         LIMIT @limit
-      `));
+      `);
+      sorted.set(spec.sort, {first: prepare(""), after: prepare(sortedAfterClause(spec.direction, spec.terms))});
     }
     this.#listSorted = sorted;
     this.#findHoldingByFile = database.prepare<[string, string], HoldingRow>(`
@@ -635,20 +641,20 @@ export class SqliteLibraryRepository implements LibraryRepository {
   }
 
   // Import only compares catalogue identity. Avoid hydrating authors, notes and OCR/index state.
-  catalogueMatchRows(libraryId: string, after: { primary: string; secondary: string } | null, limit: number) {
-    return this.database.prepare<{libraryId:string; at:string|null; id:string|null; limit:number}, CatalogueMatchRow>(`
+  catalogueMatchRows(libraryId: string, after: { primary: string; secondary: string; fileId: string } | null, limit: number) {
+    return this.database.prepare<SortedAfterParameters, CatalogueMatchRow>(`
       SELECT files.id, files.display_name AS displayName, files.size_bytes AS sizeBytes, files.media_type AS mediaType,
         scholarly_artifacts.id AS artifactId, scholarly_artifacts.created_at AS createdAt,
         scholarly_artifact_versions.id AS versionId, current.source_id AS sourceId,
         scholarly_record_metadata.canonical_title AS canonicalTitle, profile.material_class AS materialClass
-      ${ACTIVE_CATALOGUE_HOLDINGS}
+      ${CHRONOLOGICAL_HOLDINGS}
       LEFT JOIN scholarly_bibliographic_profiles profile ON profile.record_id=scholarly_records.id
         AND profile.owner_domain_id=libraries.owner_domain_id
       LEFT JOIN document_current_sources current ON current.file_id=files.id
       WHERE libraries.id=@libraryId AND files.media_type='application/pdf' COLLATE NOCASE
-        AND (@at IS NULL OR (scholarly_artifacts.created_at, scholarly_artifacts.id) < (@at,@id))
-      ORDER BY scholarly_artifacts.created_at DESC, scholarly_artifacts.id DESC LIMIT @limit
-    `).all({libraryId, at:after?.primary ?? null, id:after?.secondary ?? null, limit});
+        ${after ? sortedAfterClause("desc",timeOrder) : ""}
+      ORDER BY scholarly_artifacts.created_at DESC, scholarly_artifacts.id DESC, files.id DESC LIMIT @limit
+    `).all({libraryId, afterPrimary:after?.primary ?? null, afterSecondary:after?.secondary ?? null, afterFileId:after?.fileId || null, limit});
   }
 
   catalogueProcessing(libraryId: string, accountId: string, fileIds: readonly string[]) {
@@ -662,8 +668,8 @@ export class SqliteLibraryRepository implements LibraryRepository {
         WHERE page.file_id=files.id AND page.source_id=current.source_id AND page.physical_page<=${TEXT_LIMITS.maxPages}
         AND page.derivation IN ('native_text','ocr_machine')
         AND NOT EXISTS (SELECT 1 FROM derived_page_text_dirty dirty WHERE dirty.page_rowid=page.rowid)) AS sharedIndex
-      FROM json_each(@ids) ids JOIN files ON files.id=ids.value AND files.state='active'
-      JOIN libraries ON libraries.id=@libraryId AND libraries.owner_domain_id=files.owner_domain_id
+      FROM json_each(@ids) ids CROSS JOIN files ON files.id=ids.value AND files.state='active'
+      CROSS JOIN libraries ON libraries.id=@libraryId AND libraries.owner_domain_id=files.owner_domain_id
       LEFT JOIN document_current_sources current ON current.file_id=files.id`);
     return this.#catalogueProcessing.all({ libraryId, accountId, ids: JSON.stringify(fileIds) });
   }
@@ -698,17 +704,23 @@ export class SqliteLibraryRepository implements LibraryRepository {
     after: { primary: string; secondary: string; fileId: string } | null,
     limit: number,
   ): LibraryHolding[] {
-    const statement = this.#listSorted.get(sort)!;
+    const statement = this.#listSorted.get(sort)![after ? "after" : "first"];
+    if (this.#titles?.libraryId !== libraryId || !after) this.#titles = undefined;
+    if (sort === "title_asc" || sort === "title_desc") {
+      this.#titles ??= {libraryId, keys:new Map(), characters:0};
+    }
     const primary: string | number | null = sort === "size_asc" || sort === "size_desc"
       ? after ? Number(after.primary) : null
       : after ? isCatalogueSort(sort) ? searchTextOrder(after.primary) : after.primary : null;
-    return statement.all({
+    const page = statement.all({
       libraryId,
       afterPrimary: primary,
       afterSecondary: after ? isCatalogueSort(sort) ? searchTextOrder(after.secondary) : after.secondary : null,
       afterFileId: after?.fileId || null,
       limit,
-    }).map(toHolding);
+    });
+    if (page.length < limit) this.#titles = undefined;
+    return page.map(toHolding);
   }
 
   findHoldingByFile(libraryId: string, fileId: string): LibraryHolding | null {

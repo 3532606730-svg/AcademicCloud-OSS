@@ -57,12 +57,15 @@ function holdingEffectiveTitle(holding: LibraryHolding): string {
     : holding.file.displayName;
 }
 
-function holdingSortCursorFor(sort: LibraryHoldingSort, holding: LibraryHolding, view: LibraryHoldingView): HoldingSortCursor {
+function holdingSortCursorFor(sort: LibraryHoldingSort, holding: LibraryHolding, view: LibraryHoldingView, next: LibraryHolding): HoldingSortCursor {
   if (isCatalogueSort(sort)) return { sort, primary: catalogueSortKey(sort, view), secondary: holding.file.id, fileId: "" };
   switch (sort) {
     case "newest":
     case "oldest":
-      return { sort, primary: holding.artifactCreatedAt.toISOString(), secondary: holding.artifactId, fileId: "" };
+      // Preserve existing continuations (including signed Agent page fingerprints)
+      // unless this page actually ends between two files of the same artifact.
+      return { sort, primary: holding.artifactCreatedAt.toISOString(), secondary: holding.artifactId,
+        fileId: next.artifactId === holding.artifactId ? holding.file.id : "" };
     case "title_asc":
     case "title_desc": {
       const title = holdingEffectiveTitle(holding);
@@ -630,7 +633,7 @@ export class LibraryService {
       let nextCursor: string | null = null;
       if (hasMore && visible.length > 0) {
         const last = visible[visible.length - 1]!;
-        nextCursor = encodeHoldingSortCursor(holdingSortCursorFor(sort, last, projected[projected.length - 1]!));
+        nextCursor = encodeHoldingSortCursor(holdingSortCursorFor(sort, last, projected[projected.length - 1]!, page[limit]!));
       }
       return {
         holdings: projected,
@@ -650,7 +653,8 @@ export class LibraryService {
       const rows = repositories.libraries.catalogueMatchRows(libraryId, after, limit + 1);
       const last = rows[limit - 1];
       const nextCursor = rows.length > limit && last ? encodeHoldingSortCursor({
-        sort:"newest", primary:last.createdAt, secondary:last.artifactId, fileId:"",
+        sort:"newest", primary:last.createdAt, secondary:last.artifactId,
+        fileId:rows[limit]!.artifactId === last.artifactId ? last.id : "",
       }) : null;
       const entries = rows.slice(0, limit).filter(row => catalogueCompleteness(row) === "uncatalogued")
         .map(({id, displayName, sizeBytes, mediaType, artifactId, versionId, sourceId}) => ({

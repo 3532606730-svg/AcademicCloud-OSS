@@ -47,7 +47,7 @@ export interface LibraryRepository {
     after: { primary: string; secondary: string; fileId: string } | null,
     limit: number,
   ): LibraryHolding[];
-  catalogueMatchRows(libraryId: string, after: { primary: string; secondary: string } | null, limit: number): CatalogueMatchRow[];
+  catalogueMatchRows(libraryId: string, after: { primary: string; secondary: string; fileId: string } | null, limit: number): CatalogueMatchRow[];
   catalogueProcessing(libraryId: string, accountId: string, fileIds: readonly string[]): Array<{
     fileId: string; sourceId: string | null; sharedOcr: number; ownOcr: number; sharedIndex: number;
   }>;

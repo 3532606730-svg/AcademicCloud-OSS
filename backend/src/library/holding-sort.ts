@@ -71,10 +71,12 @@ export function decodeHoldingSortCursor(
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
   const candidate = parsed as Record<string, unknown>;
   if (candidate.sort !== sort) return null;
-  if (typeof candidate.primary !== "string" || candidate.primary.length < 1 || candidate.primary.length > 4096) return null;
+  if (typeof candidate.primary !== "string" || (!candidate.primary && !sort.startsWith("title_")) || candidate.primary.length > 4096) return null;
   if (typeof candidate.secondary !== "string" || candidate.secondary.length < 1 || candidate.secondary.length > 4096) return null;
+  // Older time cursors end at the artifact. New ones also locate the file within it.
+  const chronological = sort === "newest" || sort === "oldest";
   const expectsFileId = CURSOR_SORT_FIELDS[sort].usesFileId;
-  if (expectsFileId) {
+  if (expectsFileId || (chronological && candidate.fileId !== "")) {
     if (typeof candidate.fileId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/u.test(candidate.fileId)) return null;
   } else if (typeof candidate.fileId !== "string") {
     return null;
@@ -83,6 +85,6 @@ export function decodeHoldingSortCursor(
     sort,
     primary: candidate.primary,
     secondary: candidate.secondary,
-    fileId: expectsFileId ? candidate.fileId : "",
+    fileId: expectsFileId || chronological ? candidate.fileId : "",
   };
 }
